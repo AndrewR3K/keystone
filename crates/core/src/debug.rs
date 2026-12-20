@@ -1314,7 +1314,7 @@ fn build_v8_url_regex(abs_path: &Path) -> String {
             out.push_str("[/\\\\]");
         } else if ch == ' ' {
             out.push_str("(?: |%20)");
-        } else if cfg!(windows) && ch.is_ascii_alphabetic() {
+        } else if (cfg!(windows) || cfg!(target_os = "macos")) && ch.is_ascii_alphabetic() {
             out.push('[');
             out.push(ch.to_ascii_lowercase());
             out.push(ch.to_ascii_uppercase());
@@ -1360,7 +1360,8 @@ fn url_to_rel_path(url: &str, root: &str) -> String {
     let mut s = url.trim().to_string();
     if let Some(rest) = s.strip_prefix("file:///") {
         s = rest.to_string();
-        if !cfg!(windows) && !s.starts_with('/') {
+        let looks_like_drive = s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
+        if !looks_like_drive && !s.starts_with('/') {
             s = format!("/{}", s);
         }
     }
@@ -1658,7 +1659,12 @@ mod tests {
             url_to_rel_path("file:///C:/Users/dev/My%20App/src/index.mjs", "C:\\Users\\dev\\My App"),
             "src/index.mjs"
         );
+        assert_eq!(
+            url_to_rel_path("file:///Users/dev/My%20App/src/index.mjs", "/Users/dev/My App"),
+            "src/index.mjs"
+        );
         assert_eq!(abs_to_rel_path("C:\\repo\\main.py", "C:\\repo"), "main.py");
+        assert_eq!(abs_to_rel_path("/Users/dev/repo/main.py", "/Users/dev/repo"), "main.py");
     }
 
     #[test]
@@ -1667,7 +1673,13 @@ mod tests {
         assert!(!pat.contains("(?i)"), "V8 RegExp rejects PCRE (?i) flags");
         let re = regex::Regex::new(&pat).expect("valid regex");
         assert!(re.is_match("file:///C:/Users/dev/Feather%20Framework/__ks_dbg_verify.mjs"));
-        assert!(re.is_match("file:///c:/users/dev/feather%20framework/__ks_dbg_verify.mjs"));
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            assert!(re.is_match("file:///c:/users/dev/feather%20framework/__ks_dbg_verify.mjs"));
+        }
         assert!(re.is_match("C:\\Users\\dev\\Feather Framework\\__ks_dbg_verify.mjs"));
+
+        let mac_pat = build_v8_url_regex(Path::new("/Users/dev/My App/index.mjs"));
+        let mac_re = regex::Regex::new(&mac_pat).expect("valid mac regex");
+        assert!(mac_re.is_match("file:///Users/dev/My%20App/index.mjs"));
     }
 }
