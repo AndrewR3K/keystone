@@ -331,50 +331,53 @@ async fn browser_eval(app: AppHandle, id: String, script: String) -> Result<Valu
 /// and return base64 + dimensions so multimodal agents can inspect layout visually.
 #[tauri::command]
 async fn browser_screenshot(app: AppHandle, id: String, full_page: Option<bool>) -> Result<Value, String> {
-    let label = browser_label(&id)?;
-    let wv = app.get_webview(&label).ok_or_else(|| "No active browser page loaded in this tab".to_string())?;
-    let rt = app.state::<Arc<BrowserRuntime>>().inner().clone();
-    let b64 = {
-        #[cfg(windows)]
-        {
-            let mut params = json!({
-                "format": "png",
-                "fromSurface": true,
-            });
-            if full_page.unwrap_or(false) {
-                params["captureBeyondViewport"] = Value::Bool(true);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = (app, id, full_page);
+        return Err("In-app browser screenshots are supported on Windows and macOS.".into());
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let label = browser_label(&id)?;
+        let wv = app.get_webview(&label).ok_or_else(|| "No active browser page loaded in this tab".to_string())?;
+        let rt = app.state::<Arc<BrowserRuntime>>().inner().clone();
+        let b64: String = {
+            #[cfg(windows)]
+            {
+                let mut params = json!({
+                    "format": "png",
+                    "fromSurface": true,
+                });
+                if full_page.unwrap_or(false) {
+                    params["captureBeyondViewport"] = Value::Bool(true);
+                }
+                let res = browser_cdp::cdp_call(&wv, "Page.captureScreenshot", params, Duration::from_secs(10)).await?;
+                res.get("data")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or("WebView2 returned an empty screenshot")?
+                    .to_string()
             }
-            let res = browser_cdp::cdp_call(&wv, "Page.captureScreenshot", params, Duration::from_secs(10)).await?;
-            res.get("data")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or("WebView2 returned an empty screenshot")?
-                .to_string()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = full_page;
-            browser_cdp::macos_capture_png(&wv, Duration::from_secs(10)).await?
-        }
-        #[cfg(all(not(windows), not(target_os = "macos")))]
-        {
-            let _ = (wv, full_page);
-            return Err("In-app browser screenshots are supported on Windows and macOS.".into());
-        }
-    };
-    let (path, bytes, width, height) = rt.save_screenshot_png(&id, &b64)?;
-    let nav = rt.nav_snapshot(&id);
-    Ok(json!({
-        "tab_id": id,
-        "path": path.to_string_lossy(),
-        "mime": "image/png",
-        "width": width,
-        "height": height,
-        "bytes": bytes,
-        "url": nav["url"],
-        "title": nav["title"],
-        "base64": b64,
-    }))
+            #[cfg(target_os = "macos")]
+            {
+                let _ = full_page;
+                browser_cdp::macos_capture_png(&wv, Duration::from_secs(10)).await?
+            }
+        };
+        let (path, bytes, width, height) = rt.save_screenshot_png(&id, &b64)?;
+        let nav = rt.nav_snapshot(&id);
+        Ok(json!({
+            "tab_id": id,
+            "path": path.to_string_lossy(),
+            "mime": "image/png",
+            "width": width,
+            "height": height,
+            "bytes": bytes,
+            "url": nav["url"],
+            "title": nav["title"],
+            "base64": b64,
+        }))
+    }
 }
 
 /// Read captured console logs, uncaught JS exceptions, and browser log entries for a tab.

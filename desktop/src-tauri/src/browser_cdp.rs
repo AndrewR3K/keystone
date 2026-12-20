@@ -837,16 +837,16 @@ pub async fn macos_capture_png(wv: &Webview, timeout: Duration) -> Result<String
                 let _ = sender.send(Err("WKWebView returned an empty snapshot".into()));
                 return;
             }
-            let png_res: Result<Vec<u8>, String> = unsafe {
+            let png_res: Result<Vec<u8>, String> = (|| unsafe {
                 let ns_img: &NSImage = &*img;
-                let tiff = ns_img.TIFFRepresentation().ok_or("Could not read snapshot TIFF data")?;
-                let rep = NSBitmapImageRep::imageRepWithData(&tiff).ok_or("Could not build bitmap rep")?;
+                let tiff = ns_img.TIFFRepresentation().ok_or_else(|| "Could not read snapshot TIFF data".to_string())?;
+                let rep = NSBitmapImageRep::imageRepWithData(&tiff).ok_or_else(|| "Could not build bitmap rep".to_string())?;
                 let props: objc2::rc::Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> = NSDictionary::new();
                 let png = rep
                     .representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
-                    .ok_or("Could not encode snapshot PNG")?;
+                    .ok_or_else(|| "Could not encode snapshot PNG".to_string())?;
                 Ok(png.to_vec())
-            };
+            })();
             let _ = sender.send(png_res);
         });
         unsafe {
