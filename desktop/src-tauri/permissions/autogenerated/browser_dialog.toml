@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-dialog"
+description = "Enables the browser_dialog command without any pre-configured scope."
+commands.allow = ["browser_dialog"]
+
+[[permission]]
+identifier = "deny-browser-dialog"
+description = "Denies the browser_dialog command without any pre-configured scope."
+commands.deny = ["browser_dialog"]

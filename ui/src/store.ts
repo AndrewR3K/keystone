@@ -1,0 +1,758 @@
+import { reactive, computed } from 'vue'
+import { api } from './api'
+import { toast } from './ui'
+
+export interface ModelInfo {
+  id: string
+  label: string
+  tier: string
+  ctx: number
+  badge?: string
+  input_per_m?: number
+  output_per_m?: number
+  cache_read_per_m?: number
+  price_label?: string
+  price_source?: string
+}
+
+export interface PowerStatus {
+  mode: 'while_running' | 'always' | 'off'
+  keep_display: boolean
+  tray_on_close: boolean
+  awake_active: boolean
+  display_active: boolean
+  running_threads: number
+  locked_safe: boolean
+  platform: string
+}
+
+export interface ComputerStatus {
+  supported: boolean
+  platform: string
+  enabled: boolean
+  paused: boolean
+  cursor_overlay?: boolean
+  cursor_mode?: 'independent' | 'strict' | 'shared'
+  agent_cursor?: { screen_x: number; screen_y: number } | null
+  monitors: { index: number; x: number; y: number; width: number; height: number; primary: boolean }[]
+  last_shot: any
+  history: { id: string; ts: number; action: string; summary: string; ok: boolean; error?: string; shot_url?: string }[]
+}
+
+export interface OpenRouterStatus {
+  configured: boolean
+  source: string
+  base_url: string
+  pinned_models: string[]
+  catalog_count: number
+  catalog_updated_at: number
+}
+
+export interface UpdateConfig {
+  repo: string
+  manifest_url: string
+  channel: 'stable' | 'beta' | string
+  auto_check: boolean
+  auto_download: boolean
+  public_key: string
+  has_github_token: boolean
+  configured: boolean
+}
+
+export interface ReleaseInfo {
+  version: string
+  channel: string
+  pub_date: string
+  notes: string
+  html_url: string
+  asset_url: string
+  asset_name: string
+  asset_kind: string
+  sha256: string
+  signature: string
+  size: number
+  cli_url: string
+  cli_sha256: string
+  cli_signature: string
+  is_api_asset: boolean
+}
+
+export interface UpdateSnapshot {
+  state: 'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'ready' | 'applying' | 'error' | string
+  current_version: string
+  platform: string
+  target_kind: 'desktop' | 'cli' | string
+  config: UpdateConfig
+  latest: ReleaseInfo | null
+  downloaded_bytes: number
+  total_bytes: number
+  percent: number
+  staged_path: string
+  staged_cli_path: string
+  checked_at: number
+  error: string
+  verified_sha256: boolean
+  verified_signature: boolean
+}
+
+export const EFFORT_LABEL: Record<string, string> = {
+  '': 'Default',
+  default: 'Default',
+  none: 'Off',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+  max: 'Max',
+}
+
+export const EFFORT_HINT: Record<string, string> = {
+  none: 'Minimal / no extended thinking',
+  low: 'Fast answers, light reasoning',
+  medium: 'Balanced depth & speed',
+  high: 'Deep reasoning for complex work',
+  xhigh: 'Extended deep reasoning',
+  max: 'Peak thinking budget',
+}
+
+export function seatSupportsEffort(seatId: string): boolean {
+  return ['claude', 'codex', 'antigravity', 'copilot', 'openrouter'].includes(seatId)
+}
+
+export function effortLevelsForSeat(seatId: string): string[] {
+  switch (seatId) {
+    case 'claude':
+    case 'copilot':
+      return ['low', 'medium', 'high', 'xhigh', 'max']
+    case 'codex':
+      return ['low', 'medium', 'high', 'xhigh']
+    case 'antigravity':
+      return ['none', 'low', 'medium', 'high', 'xhigh', 'max']
+    case 'openrouter':
+      return ['none', 'low', 'medium', 'high', 'xhigh']
+    default:
+      return []
+  }
+}
+
+export function defaultEffortForTier(tier: string): string {
+  if (tier === 'light') return 'low'
+  if (tier === 'deep') return 'high'
+  return 'medium'
+}
+export interface Seat {
+  id: string
+  name: string
+  vendor: string
+  kind: 'agent' | 'chat' | 'tool'
+  installed: boolean
+  path: string
+  version: string
+  note: string
+  verified: boolean
+  models: ModelInfo[]
+  install_hint: string
+  /** Hidden by the user: listed under Seats, left out of pickers. */
+  hidden: boolean
+  install: SeatSetup
+  uninstall: SeatSetup
+  docs_url: string
+  /** Whether the CLI is signed in and able to answer, as far as Keystone can tell. */
+  auth: { state: 'ok' | 'none' | 'unknown' | ''; need: '' | 'signin' | 'server' | 'model'; detail: string }
+  /** Setup steps the engine can run for this seat in a terminal. */
+  actions: string[]
+}
+/** What a seat still needs before it can answer, if anything. */
+export function seatNeed(s: Seat): '' | 'install' | 'signin' | 'server' | 'model' {
+  if (s.kind === 'tool') return ''
+  if (!s.installed) return 'install'
+  return s.auth?.state === 'none' ? s.auth.need || 'signin' : ''
+}
+/** One thing Keystone can do to a seat's CLI: the fixed command, or why it can't. */
+export interface SeatSetup {
+  available: boolean
+  command: string
+  reason: string
+}
+/** An install or removal started from the Seats screen. */
+export interface SetupJob {
+  seat: string
+  action: 'install' | 'uninstall'
+  command: string
+  state: 'running' | 'ok' | 'failed'
+  log: string
+  message: string
+  started_ms: number
+  finished_ms: number
+}
+export interface Project {
+  id: string
+  path: string
+  name: string
+  opened_at: number
+  pinned?: boolean
+}
+export interface Thread {
+  id: string
+  project_id: string
+  title: string
+  seat: string
+  model: string
+  last_model: string
+  tier: string
+  effort?: string
+  mode: string
+  cli_session: string
+  pinned: boolean
+  created_at: number
+  updated_at: number
+  turns: number
+  requests: number
+  ctx_tokens: number
+  ctx_window: number
+  tok_in: number
+  tok_cache_read: number
+  tok_cache_write: number
+  tok_out: number
+  cost_usd: number
+  seed: string
+  parent_id: string
+  worktree_path?: string
+  worktree_branch?: string
+  running: boolean
+}
+
+// The desktop shell loads the UI with ?shell=desktop; remembered for the life of the window.
+if (new URLSearchParams(location.search).get('shell') === 'desktop') sessionStorage.setItem('ks.shell', 'desktop')
+export const inDesktopShell = sessionStorage.getItem('ks.shell') === 'desktop'
+
+export type View = 'workspace' | 'code' | 'browser' | 'audit' | 'memory' | 'diet' | 'seats'
+
+export type SettingsTab = 'seats' | 'models' | 'voice' | 'guardrails' | 'integrations' | 'automations' | 'general'
+
+export interface SettingsTabMeta {
+  id: SettingsTab
+  group: 'Agents & AI' | 'Workflow & Tools' | 'Application'
+  label: string
+  subtitle: string
+  icon: string
+  words: string
+}
+
+export const SETTINGS_TABS: SettingsTabMeta[] = [
+  {
+    id: 'seats',
+    group: 'Agents & AI',
+    label: 'Agents & seats',
+    subtitle: 'Manage local agent CLIs, sign-in status, rate-limit windows, and discovered models.',
+    icon: 'bot',
+    words: 'seats cli claude codex antigravity agy neon carbon hydrogen orchestrator gemini copilot openrouter ollama install uninstall sign in auth path models tools',
+  },
+  {
+    id: 'models',
+    group: 'Agents & AI',
+    label: 'Models & budgets',
+    subtitle: 'Configure Smart Tier model & reasoning effort routing, image generation models, thread context budgets, and API-equivalent prices.',
+    icon: 'sliders',
+    words: 'smart tier routing light standard deep effort reasoning thinking level low medium high xhigh max context budget tokens turns lean mode model prices cost image generate nano banana gpt-image media dall-e',
+  },
+  {
+    id: 'voice',
+    group: 'Agents & AI',
+    label: 'Voice & live',
+    subtitle: 'Configure offline neural speech, dictation, spoken replies, and optional real-time Live Voice providers.',
+    icon: 'audio-lines',
+    words: 'voice live audio speech dictation stt tts piper whisper gemini openai realtime api key microphone',
+  },
+  {
+    id: 'guardrails',
+    group: 'Workflow & Tools',
+    label: 'Guardrails & skills',
+    subtitle: 'Toggle runtime safety guardrails, built-in skills, and custom global or project-scoped rules.',
+    icon: 'shield',
+    words: 'guardrails safety hooks rules skills deslop reviewer changelog formatters custom skill.md path',
+  },
+  {
+    id: 'integrations',
+    group: 'Workflow & Tools',
+    label: 'Extensions, MCP & browser',
+    subtitle: 'Manage official Microsoft 365 & Notion MCP connectors, VS Code plugins, custom MCP servers, and the built-in browser.',
+    icon: 'plug',
+    words: 'extensions plugins vscode vue nuxt azurite tailwind pyright pylance rust-analyzer better comments lsp mcp servers stdio http external browser chrome lighthouse audit performance devtools computer use desktop screen mouse keyboard outlook email mail calendar teams microsoft workiq agent365 notion official',
+  },
+  {
+    id: 'automations',
+    group: 'Workflow & Tools',
+    label: 'Automations',
+    subtitle: 'Schedule recurring background prompts per project while Keystone is open.',
+    icon: 'schedule',
+    words: 'automations schedule recurring cron nightly daily background prompts interval',
+  },
+  {
+    id: 'general',
+    group: 'Application',
+    label: 'General',
+    subtitle: 'Appearance theme, automatic live updates, system tray, keyboard shortcuts, and local storage.',
+    icon: 'settings',
+    words: 'general appearance theme dark light system shortcuts version data folder storage about tray background sleep awake lock power updates auto update live release github actions channel beta stable download install signature ed25519',
+  },
+]
+
+export const NAV_SECTIONS: { id: View; label: string; icon: string }[] = [
+  { id: 'workspace', label: 'Workspace', icon: 'chat' },
+  { id: 'code', label: 'Code', icon: 'code' },
+  { id: 'browser', label: 'Browser', icon: 'globe' },
+  { id: 'audit', label: 'Spend audit', icon: 'bars' },
+  { id: 'memory', label: 'Memory', icon: 'memory' },
+  { id: 'diet', label: 'Repo diet', icon: 'diet' },
+]
+
+export interface NavEntry {
+  view: View
+  projectId: string
+  threadId: string
+}
+
+export const navHistory = reactive({
+  stack: [] as NavEntry[],
+  index: -1,
+  traversing: false,
+})
+
+function sameEntry(a: NavEntry | undefined, b: NavEntry): boolean {
+  return !!a && a.view === b.view && a.projectId === b.projectId && a.threadId === b.threadId
+}
+
+export function pushHistory() {
+  if (!state.ready || navHistory.traversing) return
+  const entry: NavEntry = { view: state.view, projectId: state.projectId, threadId: state.threadId }
+  if (sameEntry(navHistory.stack[navHistory.index], entry)) return
+  navHistory.stack.splice(navHistory.index + 1)
+  navHistory.stack.push(entry)
+  if (navHistory.stack.length > 50) navHistory.stack.shift()
+  navHistory.index = navHistory.stack.length - 1
+}
+
+export const canGoBack = computed(() => navHistory.index > 0)
+export const canGoForward = computed(() => navHistory.index >= 0 && navHistory.index < navHistory.stack.length - 1)
+
+function describeEntry(e: NavEntry | undefined): string {
+  if (!e) return ''
+  if (e.view === 'workspace') {
+    const t = e.projectId === state.projectId ? state.threads.find((x) => x.id === e.threadId) : null
+    if (t?.title) return t.title
+    const p = state.projects.find((x) => x.id === e.projectId)
+    return p ? p.name : 'Workspace'
+  }
+  if (e.view === 'seats') return 'Settings'
+  return NAV_SECTIONS.find((s) => s.id === e.view)?.label || e.view
+}
+
+export const backTargetLabel = computed(() => (canGoBack.value ? describeEntry(navHistory.stack[navHistory.index - 1]) : ''))
+export const forwardTargetLabel = computed(() => (canGoForward.value ? describeEntry(navHistory.stack[navHistory.index + 1]) : ''))
+
+async function restoreEntry(entry: NavEntry) {
+  navHistory.traversing = true
+  try {
+    state.view = entry.view
+    location.hash = entry.view === 'seats' ? `settings/${state.settingsTab}` : entry.view
+    if (entry.projectId && entry.projectId !== state.projectId && state.projects.some((p) => p.id === entry.projectId)) {
+      await selectProject(entry.projectId)
+    }
+    if (entry.view === 'workspace') {
+      if (!entry.threadId || state.threads.some((t) => t.id === entry.threadId)) {
+        state.threadId = entry.threadId
+        if (state.projectId) localStorage.setItem('ks.thread.' + state.projectId, entry.threadId)
+      }
+    }
+  } finally {
+    navHistory.traversing = false
+  }
+}
+
+export async function goBack() {
+  if (!canGoBack.value) return
+  navHistory.index -= 1
+  await restoreEntry(navHistory.stack[navHistory.index])
+}
+
+export async function goForward() {
+  if (!canGoForward.value) return
+  navHistory.index += 1
+  await restoreEntry(navHistory.stack[navHistory.index])
+}
+
+export const state = reactive({
+  ready: false,
+  bootError: '',
+  version: '',
+  dataDir: '',
+  seats: [] as Seat[],
+  limits: {} as Record<string, any>,
+  setup: {} as Record<string, SetupJob>,
+  voice: null as any,
+  power: {
+    mode: 'while_running',
+    keep_display: false,
+    tray_on_close: true,
+    awake_active: false,
+    display_active: false,
+    running_threads: 0,
+    locked_safe: true,
+    platform: 'windows',
+  } as PowerStatus,
+  computer: null as ComputerStatus | null,
+  openrouter: null as OpenRouterStatus | null,
+  updates: null as UpdateSnapshot | null,
+  projects: [] as Project[],
+  settings: {} as Record<string, string>,
+  view: 'workspace' as View,
+  settingsTab: (SETTINGS_TABS.some((t) => t.id === sessionStorage.getItem('ks.settings.tab'))
+    ? (sessionStorage.getItem('ks.settings.tab') as SettingsTab)
+    : 'seats') as SettingsTab,
+  projectId: '',
+  threads: [] as Thread[],
+  threadId: '',
+  threadsLoading: false,
+  /** False while the engine cannot be reached (the long-poll keeps retrying). */
+  online: true,
+})
+
+export { toast } from './ui'
+
+export function projectById(id: string) {
+  return state.projects.find((p) => p.id === id) || null
+}
+export const project = computed(() => state.projects.find((p) => p.id === state.projectId) || null)
+export const currentThread = computed(() => state.threads.find((t) => t.id === state.threadId) || null)
+export const usableSeats = computed(() => state.seats.filter((s) => s.kind !== 'tool' && s.installed && !s.hidden))
+export function seatById(id: string) {
+  return state.seats.find((s) => s.id === id)
+}
+
+export function setting(key: string, fallback = ''): string {
+  const v = state.settings[key]
+  return v === undefined || v === '' ? fallback : v
+}
+export function settingBool(key: string, fallback: boolean): boolean {
+  const v = state.settings[key]
+  if (v === 'true' || v === '1') return true
+  if (v === 'false' || v === '0') return false
+  return fallback
+}
+export async function saveSettings(patch: Record<string, string | number | boolean>) {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(patch)) out[k] = String(v)
+  state.settings = await api.put('settings', out)
+}
+
+export async function boot() {
+  state.bootError = ''
+  try {
+    const s = await api.get('state')
+    state.version = s.version
+    state.dataDir = s.data_dir
+    state.seats = s.seats
+    state.limits = s.limits || {}
+    state.setup = s.setup || {}
+    state.voice = s.voice || null
+    if (s.power) state.power = s.power
+    if (s.computer) state.computer = s.computer
+    if (s.openrouter) state.openrouter = s.openrouter
+    if (s.updates) state.updates = s.updates
+    state.projects = s.projects
+    state.settings = s.settings
+    state.threadsLoading = true
+    try {
+      await loadThreads()
+    } finally {
+      state.threadsLoading = false
+    }
+    const lastThread = localStorage.getItem('ks.lastThread')
+    const foundThread = lastThread ? state.threads.find((t) => t.id === lastThread) : null
+    if (foundThread) {
+      state.threadId = foundThread.id
+      state.projectId = foundThread.project_id || ''
+    } else {
+      const lastProj = localStorage.getItem('ks.project')
+      const pick = state.projects.find((p) => p.id === lastProj)
+      state.projectId = pick ? pick.id : ''
+      state.threadId = ''
+    }
+    state.ready = true
+    navHistory.stack = [{ view: state.view, projectId: state.projectId, threadId: state.threadId }]
+    navHistory.index = 0
+  } catch (e: any) {
+    state.bootError = e?.message || String(e)
+  }
+}
+
+export async function refreshSeats(force = false) {
+  const r = await api.get('seats' + (force ? '?refresh=1' : ''))
+  state.seats = r.seats
+  state.limits = r.limits || {}
+  state.setup = r.setup || {}
+}
+
+export async function refreshPower() {
+  try {
+    state.power = await api.get('power')
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function updatePower(patch: Partial<{ mode: 'while_running' | 'always' | 'off'; keep_display: boolean; tray_on_close: boolean }>) {
+  state.power = await api.post('power', patch)
+  if (patch.mode !== undefined) state.settings['power.keep_awake'] = patch.mode
+  if (patch.keep_display !== undefined) state.settings['power.keep_display'] = String(patch.keep_display)
+  if (patch.tray_on_close !== undefined) state.settings['app.tray_on_close'] = String(patch.tray_on_close)
+  return state.power
+}
+
+export async function refreshComputer() {
+  try {
+    state.computer = await api.get('computer/status')
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function toggleComputerPause(paused?: boolean) {
+  state.computer = await api.post('computer/pause', paused === undefined ? {} : { paused })
+  return state.computer
+}
+
+let updatePollTimer: number | null = null
+export function stopUpdatePoll() {
+  if (updatePollTimer !== null) {
+    window.clearInterval(updatePollTimer)
+    updatePollTimer = null
+  }
+}
+
+export async function refreshUpdates() {
+  try {
+    state.updates = await api.get('updates')
+    if (state.updates?.state === 'downloading' && updatePollTimer === null) {
+      startUpdatePoll()
+    } else if (state.updates?.state !== 'downloading') {
+      stopUpdatePoll()
+    }
+  } catch {
+    /* ignore */
+  }
+  return state.updates
+}
+
+function startUpdatePoll() {
+  stopUpdatePoll()
+  updatePollTimer = window.setInterval(async () => {
+    try {
+      const snap: UpdateSnapshot = await api.get('updates')
+      state.updates = snap
+      if (snap.state !== 'downloading') {
+        stopUpdatePoll()
+        if (snap.state === 'ready') {
+          toast(`Keystone v${snap.latest?.version || ''} verified and ready to install`, 'success', { duration: 4000 })
+        } else if (snap.state === 'error' && snap.error) {
+          toast(snap.error, 'error')
+        }
+      }
+    } catch {
+      stopUpdatePoll()
+    }
+  }, 450)
+}
+
+export async function saveUpdateConfig(patch: Record<string, unknown>) {
+  state.updates = await api.put('updates/config', patch)
+  return state.updates
+}
+
+export async function checkForUpdates(silent = false) {
+  try {
+    const snap: UpdateSnapshot = await api.post('updates/check', {})
+    state.updates = snap
+    if (!silent) {
+      if (!snap.config.configured) {
+        toast('Configure your GitHub repository (owner/repo) first', 'info')
+      } else if (snap.state === 'available' && snap.latest) {
+        toast(`Keystone v${snap.latest.version} is available`, 'success', { duration: 3500 })
+      } else if (snap.state === 'ready' && snap.latest) {
+        toast(`Keystone v${snap.latest.version} is ready to install`, 'success', { duration: 3500 })
+      } else if (snap.state === 'up_to_date') {
+        toast(`Keystone v${snap.current_version} is up to date`, 'success', { duration: 2200 })
+      }
+    }
+    return snap
+  } catch (e: any) {
+    await refreshUpdates()
+    if (!silent) toast(e.message || 'Update check failed', 'error')
+    return state.updates
+  }
+}
+
+export async function downloadUpdate() {
+  try {
+    const snap: UpdateSnapshot = await api.post('updates/download', {})
+    state.updates = snap
+    if (snap.state === 'downloading') startUpdatePoll()
+    return snap
+  } catch (e: any) {
+    await refreshUpdates()
+    toast(e.message || 'Update download failed', 'error')
+    return state.updates
+  }
+}
+
+export async function applyUpdateNow() {
+  try {
+    const res = await api.post('updates/apply', {})
+    toast(`Restarting Keystone to install v${res.version || state.updates?.latest?.version || ''}…`, 'success', { duration: 6000 })
+    if (state.updates) state.updates = { ...state.updates, state: 'applying' }
+    return res
+  } catch (e: any) {
+    toast(e.message || 'Could not apply update', 'error')
+    return null
+  }
+}
+
+export async function loadThreads() {
+  const list: Thread[] = await api.get('threads')
+  state.threads = list.filter((t) => !hiddenThreads.has(t.id))
+}
+/** Threads deleted with Undo still pending: gone from view, not yet from disk. */
+export const hiddenThreads = new Set<string>()
+
+export async function selectProject(id: string) {
+  state.projectId = id
+  localStorage.setItem('ks.project', id)
+  if (!state.threads.length) {
+    state.threadsLoading = true
+    try {
+      await loadThreads()
+    } finally {
+      state.threadsLoading = false
+    }
+  }
+  const cur = currentThread.value
+  if (cur && cur.project_id === id) {
+    pushHistory()
+    return
+  }
+  const last = localStorage.getItem('ks.thread.' + (id || '_free'))
+  const match = last ? state.threads.find((t) => t.id === last && t.project_id === id) : null
+  if (match) {
+    state.threadId = match.id
+    localStorage.setItem('ks.lastThread', match.id)
+  } else {
+    state.threadId = ''
+    localStorage.removeItem('ks.lastThread')
+  }
+  pushHistory()
+}
+
+export function selectThread(id: string) {
+  state.threadId = id
+  if (id) {
+    const t = state.threads.find((x) => x.id === id)
+    if (t) {
+      state.projectId = t.project_id || ''
+      localStorage.setItem('ks.project', state.projectId)
+      localStorage.setItem('ks.thread.' + (state.projectId || '_free'), id)
+    }
+    localStorage.setItem('ks.lastThread', id)
+  } else {
+    localStorage.removeItem('ks.lastThread')
+  }
+  pushHistory()
+}
+
+/** Start a fresh chat (defaults to unassigned / no workspace unless a projectId is given). */
+export function startNewChat(projectId = '') {
+  state.projectId = projectId
+  state.threadId = ''
+  localStorage.setItem('ks.project', projectId)
+  localStorage.removeItem('ks.lastThread')
+  pushHistory()
+}
+
+export async function pinProject(id: string, pinned: boolean) {
+  const updated: Project = await api.patch(`projects/${id}`, { pinned })
+  const i = state.projects.findIndex((p) => p.id === id)
+  if (i >= 0) state.projects[i] = updated
+  state.projects.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.opened_at || 0) - (a.opened_at || 0))
+  return updated
+}
+
+export async function addProject(path: string) {
+  const p: Project = await api.post('projects', { path })
+  const i = state.projects.findIndex((x) => x.id === p.id)
+  if (i >= 0) state.projects[i] = p
+  else state.projects.unshift(p)
+  state.projects.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.opened_at || 0) - (a.opened_at || 0))
+  // If user is on a blank new chat, assign this workspace cleanly without losing their draft!
+  if (!state.threadId) {
+    state.projectId = p.id
+    localStorage.setItem('ks.project', p.id)
+    pushHistory()
+  } else {
+    await selectProject(p.id)
+  }
+  return p
+}
+
+export async function createProject(opts: { parent: string; name: string; git_init: boolean; readme: boolean; gitignore: boolean }) {
+  const p: Project = await api.post('projects/create', opts)
+  const i = state.projects.findIndex((x) => x.id === p.id)
+  if (i >= 0) state.projects[i] = p
+  else state.projects.unshift(p)
+  state.projects.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.opened_at || 0) - (a.opened_at || 0))
+  if (!state.threadId) {
+    state.projectId = p.id
+    localStorage.setItem('ks.project', p.id)
+    pushHistory()
+  } else {
+    await selectProject(p.id)
+  }
+  return p
+}
+
+export function patchThread(t: Thread) {
+  const i = state.threads.findIndex((x) => x.id === t.id)
+  if (i >= 0) state.threads[i] = t
+  else state.threads.unshift(t)
+}
+
+export function go(view: View) {
+  state.view = view
+  location.hash = view === 'seats' ? `settings/${state.settingsTab}` : view
+  pushHistory()
+}
+
+export function setSettingsTab(tab: SettingsTab) {
+  state.settingsTab = tab
+  sessionStorage.setItem('ks.settings.tab', tab)
+  if (state.view === 'seats') {
+    const nextHash = `#settings/${tab}`
+    if (location.hash !== nextHash) history.replaceState(null, '', nextHash)
+  }
+}
+
+export function openSettings(tab?: SettingsTab) {
+  if (tab) {
+    state.settingsTab = tab
+    sessionStorage.setItem('ks.settings.tab', tab)
+  }
+  go('seats')
+}
+
+/** Show a project folder, or a file inside it, in the system file manager. */
+export async function reveal(projectId: string, file = '') {
+  try {
+    await api.post('reveal', { project_id: projectId, file })
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}

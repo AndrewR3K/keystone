@@ -1,0 +1,17 @@
+target/
+node_modules/
+ui/dist/
+desktop/src-tauri/gen/
+dist-stage/
+release-artifacts/
+bin/
+*.log
+*.pfx
+*.p12
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

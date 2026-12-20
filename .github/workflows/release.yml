@@ -1,0 +1,334 @@
+name: Release Keystone
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.2.0 or 0.2.0-beta.1)"
+        required: true
+        type: string
+      channel:
+        description: "Release channel"
+        required: true
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
+      sign_windows:
+        description: "Sign Windows artifacts with Microsoft Artifact Signing (requires Azure OIDC federation)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      channel: ${{ steps.meta.outputs.channel }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      sign_windows: ${{ steps.meta.outputs.sign_windows }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW="${{ inputs.version }}"
+            CHANNEL="${{ inputs.channel }}"
+            SIGN_WIN="${{ inputs.sign_windows }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+            SIGN_WIN="true"
+            if [[ "$RAW" == *-* ]]; then
+              CHANNEL="beta"
+            else
+              CHANNEL="stable"
+            fi
+          fi
+          VERSION="${RAW#v}"
+          VERSION="${VERSION#V}"
+          TAG="v${VERSION}"
+          if [ "$CHANNEL" = "beta" ] || [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "sign_windows=${SIGN_WIN}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            build_desktop: true
+            bundle_tauri: true
+          - os: macos-latest
+            platform: darwin-aarch64
+            target: aarch64-apple-darwin
+            ext: ""
+            build_desktop: true
+            bundle_tauri: true
+          - os: macos-latest
+            platform: darwin-x86_64
+            target: x86_64-apple-darwin
+            ext: ""
+            build_desktop: true
+            bundle_tauri: true
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            build_desktop: true
+            bundle_tauri: false
+
+    runs-on: ${{ matrix.os }}
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      KEYSTONE_UPDATE_REPO: ${{ github.repository }}
+      KEYSTONE_UPDATE_PUBKEY: ${{ vars.KEYSTONE_UPDATE_PUBKEY }}
+      SIGNING_ENDPOINT: ${{ vars.SIGNING_ENDPOINT }}
+      SIGNING_ACCOUNT: ${{ vars.SIGNING_ACCOUNT }}
+      SIGNING_PROFILE: ${{ vars.SIGNING_PROFILE }}
+      SIGNING_PUBLISHER: ${{ vars.SIGNING_PUBLISHER }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Sync release version into Cargo.toml and tauri.conf.json
+        run: node scripts/generate-update-manifest.mjs --sync-version "${{ needs.prepare.outputs.version }}"
+
+      - name: Build embedded UI bundle
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Run core unit tests
+        if: matrix.platform != 'darwin-x86_64'
+        run: cargo test -p keystone-core
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          if [ "${{ matrix.build_desktop }}" = "true" ]; then
+            cargo build --release --target "${{ matrix.target }}" -p keystone -p keystone-desktop
+          else
+            cargo build --release --target "${{ matrix.target }}" -p keystone
+          fi
+
+      - name: Check Windows Microsoft Artifact Signing readiness
+        id: win_sign
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ready = (
+            '${{ needs.prepare.outputs.sign_windows }}' -eq 'true' -and
+            ![string]::IsNullOrWhiteSpace('${{ vars.AZURE_CLIENT_ID }}') -and
+            ![string]::IsNullOrWhiteSpace('${{ vars.AZURE_TENANT_ID }}') -and
+            ![string]::IsNullOrWhiteSpace('${{ vars.AZURE_SUBSCRIPTION_ID }}') -and
+            ![string]::IsNullOrWhiteSpace($env:SIGNING_ENDPOINT) -and
+            ![string]::IsNullOrWhiteSpace($env:SIGNING_ACCOUNT) -and
+            ![string]::IsNullOrWhiteSpace($env:SIGNING_PROFILE) -and
+            ![string]::IsNullOrWhiteSpace($env:SIGNING_PUBLISHER)
+          )
+          echo "enabled=$($ready.ToString().ToLower())" >> "$env:GITHUB_OUTPUT"
+
+      - name: Prepare Microsoft Artifact Signing tools (Windows)
+        if: runner.os == 'Windows' && steps.win_sign.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          ./scripts/release/configure-signing.ps1 -Directory "$env:RUNNER_TEMP/keystone-signing"
+
+      - name: Sign in to Azure for Microsoft Artifact Signing (OIDC)
+        if: runner.os == 'Windows' && steps.win_sign.outputs.enabled == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build Windows NSIS installer (with Microsoft Artifact Signing when enabled)
+        if: runner.os == 'Windows' && matrix.bundle_tauri == true
+        shell: pwsh
+        run: |
+          $bundleArgs = @('@tauri-apps/cli@2', 'bundle', '--bundles', 'nsis', '--target', '${{ matrix.target }}')
+          if ('${{ steps.win_sign.outputs.enabled }}' -eq 'true') {
+            $bundleArgs += @('--config', "$env:RUNNER_TEMP/keystone-signing/sign.json")
+          }
+          Push-Location desktop/src-tauri
+          try {
+            npx --yes @bundleArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Sign standalone Windows binaries & verify Authenticode publisher
+        if: runner.os == 'Windows' && steps.win_sign.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $cli = "target/${{ matrix.target }}/release/keystone.exe"
+          $desk = "target/${{ matrix.target }}/release/keystone-desktop.exe"
+          & "$env:RUNNER_TEMP/keystone-signing/sign-file.ps1" -Files @($cli, $desk)
+          $nsis = @(Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle/nsis" -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+          $toCheck = @($cli, $desk) + $nsis
+          ./scripts/release/check-publisher.ps1 -Paths $toCheck -Publisher $env:SIGNING_PUBLISHER
+
+      - name: Build macOS .app and .dmg bundles
+        if: runner.os == 'macOS' && matrix.bundle_tauri == true
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          cd desktop/src-tauri
+          npx --yes @tauri-apps/cli@2 bundle --bundles dmg,app --target "${{ matrix.target }}"
+
+      - name: Stage normalized platform artifacts
+        shell: bash
+        run: |
+          mkdir -p dist-stage
+          REL="target/${{ matrix.target }}/release"
+          cp "${REL}/keystone${{ matrix.ext }}" "dist-stage/keystone-${{ matrix.platform }}${{ matrix.ext }}"
+          if [ "${{ matrix.build_desktop }}" = "true" ] && [ -f "${REL}/keystone-desktop${{ matrix.ext }}" ]; then
+            cp "${REL}/keystone-desktop${{ matrix.ext }}" "dist-stage/keystone-desktop-${{ matrix.platform }}${{ matrix.ext }}"
+          fi
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            for f in "${REL}"/bundle/nsis/*.exe; do
+              [ -f "$f" ] && cp "$f" "dist-stage/Keystone-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}-setup.exe"
+            done
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            for f in "${REL}"/bundle/dmg/*.dmg; do
+              [ -f "$f" ] && cp "$f" "dist-stage/Keystone-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.dmg"
+            done
+          fi
+          ls -lh dist-stage
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: keystone-${{ matrix.platform }}
+          path: dist-stage/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate release notes
+        shell: bash
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)
+          {
+            echo "## Keystone ${TAG}"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "### Changes since ${PREV_TAG}"
+              git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges || true
+            else
+              git log -n 25 --pretty=format:"- %s (%h)" --no-merges || true
+            fi
+            echo ""
+          } > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+
+      - name: Generate latest.json, SHA256SUMS.txt, and Ed25519 signatures
+        env:
+          KEYSTONE_SIGNING_PRIVATE_KEY: ${{ secrets.KEYSTONE_SIGNING_PRIVATE_KEY }}
+        run: |
+          node scripts/generate-update-manifest.mjs \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --channel "${{ needs.prepare.outputs.channel }}" \
+            --artifacts ./release-artifacts \
+            --out ./release-artifacts \
+            --notes-file ./RELEASE_NOTES.md
+          cat ./release-artifacts/latest.json
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          FLAGS=(--title "Keystone ${TAG}" --notes-file RELEASE_NOTES.md)
+          if [ "${{ needs.prepare.outputs.prerelease }}" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+            gh release edit "$TAG" "${FLAGS[@]}"
+          else
+            gh release create "$TAG" release-artifacts/* "${FLAGS[@]}"
+          fi

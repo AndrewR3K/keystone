@@ -1,0 +1,4369 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { api, qs } from '../api'
+import { state, project, projectById, usableSeats, seatById, selectProject, selectThread, startNewChat, pinProject, loadThreads, patchThread, hiddenThreads, reveal, go, openSettings, setting, saveSettings, EFFORT_LABEL, EFFORT_HINT, seatSupportsEffort, effortLevelsForSeat, type Project, type Thread } from '../store'
+import { toast, undoable, confirm, openMenu, copyText, act, onAct, overlays, openProjectPicker, kbd, panels, setCodeChat, toggleWsChanges, toggleWsSide, formatCodeRef, type CodeContextClip, type MenuItem } from '../ui'
+import { activeTab } from '../editor'
+import { tokens, money, duration, ago, shortModel, TIER_LABEL, MODE_LABEL } from '../format'
+import {
+  voiceState,
+  DictationSession,
+  speakText,
+  stopSpeaking,
+  voiceAutoSendEnabled,
+  refreshVoiceStatus,
+  installLocalVoicePack,
+  hasNeuralTtsReady,
+  localVoiceLabel,
+} from '../voice'
+import {
+  live,
+  startLiveSession,
+  stopLiveSession,
+  toggleLiveMute,
+  interruptLive,
+  sendTypedToNativeLive,
+  syncLiveTarget,
+  onSeatVoiceTurnEnd,
+  type LiveMode,
+} from '../liveVoice'
+import Icon from '../components/Icon.vue'
+import FileIcon from '../components/FileIcon.vue'
+import Markdown from '../components/Markdown.vue'
+import BudgetMeter from '../components/BudgetMeter.vue'
+import KeystoneMark from '../components/KeystoneMark.vue'
+
+const props = defineProps<{ docked?: boolean }>()
+
+interface Item {
+  kind: string
+  id?: string
+  seq: number
+  open?: boolean
+  streaming?: boolean
+  fresh?: boolean
+  [k: string]: any
+}
+
+// ---------------------------------------------------------------- thread stream
+const items = ref<Item[]>([])
+const byId = new Map<string, Item>()
+const thread = ref<Thread | null>(null)
+const scroller = ref<HTMLElement | null>(null)
+const loadingThread = ref(false)
+const atBottom = ref(true)
+const stopping = ref(false)
+let lastSeq = 0
+let ctl: AbortController | null = null
+
+function onScroll() {
+  const el = scroller.value
+  if (el) atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+}
+function scrollDown(force = false, smooth = false) {
+  nextTick(() => {
+    const el = scroller.value
+    if (!el || !(atBottom.value || force)) return
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
+    if (force) atBottom.value = true
+  })
+}
+
+// `fresh` marks items that arrive while you watch, so only they animate in (history does not).
+function apply(events: any[], fresh: boolean) {
+  for (const ev of events) {
+    if (ev.seq <= lastSeq) continue
+    lastSeq = ev.seq
+    const d = ev.data || {}
+    switch (ev.kind) {
+      case 'delta': {
+        const kind = d.k === 'thinking' ? 'thinking' : 'text'
+        let it = byId.get(d.id)
+        if (!it) {
+          it = reactive({ kind, id: d.id, seq: ev.seq, text: '', streaming: true, fresh }) as Item
+          byId.set(d.id, it)
+          items.value.push(it)
+        }
+        if (it.streaming) it.text += d.text
+        break
+      }
+      case 'text':
+      case 'thinking': {
+        const it = byId.get(d.id)
+        if (it) {
+          it.text = d.text
+          it.streaming = false
+        } else {
+          const n = reactive({ kind: ev.kind, id: d.id, seq: ev.seq, text: d.text, streaming: false, fresh }) as Item
+          byId.set(d.id, n)
+          items.value.push(n)
+        }
+        break
+      }
+      case 'tool': {
+        const key = 'tool:' + d.id
+        const it = byId.get(key)
+        if (it) Object.assign(it, d)
+        else {
+          const n = reactive({ kind: 'tool', seq: ev.seq, open: false, fresh, ...d }) as Item
+          byId.set(key, n)
+          items.value.push(n)
+        }
+        if (fresh && d.name) {
+          act('output:log', {
+            ts: ev.ts || Date.now(),
+            level: d.status === 'error' ? 'error' : 'info',
+            source: 'tool',
+            text: `${d.name}${d.summary ? ': ' + d.summary : ''} [${d.status || 'running'}]`,
+          })
+        }
+        break
+      }
+      case 'queue':
+        queued.value = Array.isArray(d.items) ? d.items : []
+        break
+      default:
+        items.value.push(reactive({ kind: ev.kind, seq: ev.seq, ts: ev.ts, fresh, ...d }) as Item)
+        if (fresh && (ev.kind === 'status' || ev.kind === 'error') && d.text) {
+          act('output:log', {
+            ts: ev.ts || Date.now(),
+            level: ev.kind === 'error' ? 'error' : 'info',
+            source: seat.value?.name || 'agent',
+            text: String(d.text),
+          })
+        }
+        if (ev.kind === 'turn_end') {
+          stopping.value = false
+          act('git:refresh')
+          loadThreads()
+          if (fresh) {
+            act('usage:refresh')
+            act('output:log', {
+              ts: ev.ts || Date.now(),
+              level: 'ok',
+              source: shortModel(d.model || '') || 'turn',
+              text: `Turn finished · ${d.requests || 1} req · ${duration(d.duration_ms || 0)}`,
+            })
+          }
+          if (fresh && live.activeMode === 'seat') {
+            const reply = lastAssistantText()
+            void onSeatVoiceTurnEnd(reply?.text || '', reply?.id || '')
+          }
+        }
+        if (ev.kind === 'handoff') loadThreads()
+    }
+  }
+  if (events.length) scrollDown()
+}
+
+async function openThread(id: string) {
+  ctl?.abort()
+  items.value = []
+  byId.clear()
+  lastSeq = 0
+  thread.value = null
+  atBottom.value = true
+  stopping.value = false
+  loadingThread.value = !!id
+  if (!id) return
+  const mine = new AbortController()
+  ctl = mine
+  thread.value = state.threads.find((t) => t.id === id) || null
+  let first = true
+  let failures = 0
+  while (!mine.signal.aborted) {
+    try {
+      const r = await api.get(`threads/${id}/events` + qs({ after: lastSeq, wait: first ? undefined : 1 }), mine.signal)
+      if (mine.signal.aborted) return
+      failures = 0
+      state.online = true
+      if (!r.thread) {
+        loadingThread.value = false
+        selectThread('')
+        return
+      }
+      thread.value = r.thread
+      if (Array.isArray(r.queue)) queued.value = r.queue
+      patchThread(r.thread)
+      apply(r.events, !first)
+      if (first) {
+        loadingThread.value = false
+        scrollDown(true)
+      }
+      first = false
+    } catch (e: any) {
+      if (mine.signal.aborted) return
+      if (++failures >= 2) state.online = false
+      await new Promise((res) => setTimeout(res, 1500))
+    }
+  }
+}
+watch(() => state.threadId, openThread, { immediate: true })
+onBeforeUnmount(() => ctl?.abort())
+
+// Consecutive tool calls collapse into one group so the conversation stays readable.
+const groups = computed(() => {
+  const out: { kind: string; key: string; fresh?: boolean; item?: Item; tools?: Item[] }[] = []
+  for (const it of items.value) {
+    if (it.kind === 'tool') {
+      const last = out[out.length - 1]
+      if (last && last.kind === 'tools') last.tools!.push(it)
+      else out.push({ kind: 'tools', key: 'g' + it.seq, fresh: it.fresh, tools: [it] })
+    } else {
+      out.push({ kind: it.kind, key: it.kind + ':' + (it.id || it.seq), fresh: it.fresh, item: it })
+    }
+  }
+  return out
+})
+const running = computed(() => !!thread.value?.running)
+
+// What the agent is doing right now, and for how long.
+const now = ref(Date.now())
+let tick = 0
+watch(
+  running,
+  (on) => {
+    window.clearInterval(tick)
+    if (on) {
+      now.value = Date.now()
+      tick = window.setInterval(() => (now.value = Date.now()), 1000)
+    }
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => window.clearInterval(tick))
+const activity = computed(() => {
+  for (let i = items.value.length - 1; i >= 0; i--) {
+    const it = items.value[i]
+    if (it.kind === 'user') break
+    if (it.kind === 'tool' && it.status === 'running') return 'Running ' + it.name
+    if (it.streaming) return it.kind === 'thinking' ? 'Thinking' : 'Writing'
+    if (it.kind === 'status' && it.text) return it.text
+  }
+  return 'Working'
+})
+const elapsed = computed(() => {
+  let started = 0
+  for (let i = items.value.length - 1; i >= 0; i--) {
+    if (items.value[i].kind === 'user') {
+      started = items.value[i].ts || 0
+      break
+    }
+  }
+  if (!started) return ''
+  const s = Math.max(0, Math.round((now.value - started) / 1000))
+  return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s'
+})
+
+// ---------------------------------------------------------------- composer
+const draft = reactive({
+  seat: localStorage.getItem('ks.seat') || '',
+  model: localStorage.getItem('ks.model') || 'auto',
+  effort: localStorage.getItem('ks.effort') || '',
+  mode: localStorage.getItem('ks.mode') || 'edit',
+})
+const text = ref('')
+const sending = ref(false)
+const input = ref<HTMLTextAreaElement | null>(null)
+const fileInput = ref<HTMLInputElement | null>(null)
+const dragOver = ref(false)
+interface Attachment {
+  id: string
+  name: string
+  kind: string
+  mime: string
+  size: number
+  path: string
+  url: string
+}
+const attachments = ref<Attachment[]>([])
+const uploading = ref(false)
+interface QueuedItem {
+  id: string
+  text: string
+  attachments?: Attachment[]
+}
+const queued = ref<QueuedItem[]>([])
+const queueing = ref(false)
+
+async function removeQueued(qid: string) {
+  if (!state.threadId) return
+  try {
+    const r = await api.del(`threads/${state.threadId}/queue/${qid}`)
+    queued.value = r.items || []
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+async function forkFrom(seq: number, includeTurn: boolean) {
+  if (!state.threadId) return
+  try {
+    const r = await api.post(`threads/${state.threadId}/fork`, { seq, include_turn: includeTurn })
+    if (r.thread) {
+      patchThread(r.thread)
+      await loadThreads()
+      selectThread(r.thread.id)
+      await nextTick()
+      if (r.draft_text) text.value = r.draft_text
+      focusComposer()
+      toast(includeTurn ? 'Forked thread from this turn' : 'Forked thread ready to edit and re-send', 'success', { duration: 2400 })
+    }
+  } catch (e: any) {
+    toast(e.message || 'Could not fork thread', 'error')
+  }
+}
+
+// Git worktree creation dialog for parallel isolated threads
+const wtDlg = ref<HTMLDialogElement | null>(null)
+const wtBranch = ref('')
+const wtBase = ref('')
+const wtBusy = ref(false)
+function openWorktreeDialog() {
+  if (!project.value) {
+    overlays.picker = true
+    return
+  }
+  wtBranch.value = ''
+  wtBase.value = ''
+  nextTick(() => wtDlg.value && !wtDlg.value.open && wtDlg.value.showModal())
+}
+async function createWorktreeThread() {
+  if (!project.value || !wtBranch.value.trim() || wtBusy.value) return
+  wtBusy.value = true
+  try {
+    const t: Thread = await api.post('threads', {
+      project_id: project.value.id,
+      seat: seatId.value,
+      model: draft.model,
+      effort: draft.effort,
+      mode: draft.mode,
+      worktree_branch: wtBranch.value.trim(),
+      worktree_base: wtBase.value.trim(),
+    })
+    wtDlg.value?.close()
+    patchThread(t)
+    await loadThreads()
+    selectThread(t.id)
+    toast(`Created worktree thread on ${t.worktree_branch}`, 'success', { duration: 2600 })
+    focusComposer()
+  } catch (e: any) {
+    toast(e.message || 'Could not create worktree', 'error')
+  } finally {
+    wtBusy.value = false
+  }
+}
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader()
+    fr.onload = () => resolve(String(fr.result || ''))
+    fr.onerror = () => reject(new Error('Could not read file'))
+    fr.readAsDataURL(file)
+  })
+}
+async function attachFiles(files: FileList | File[]) {
+  const list = Array.from(files)
+  if (!list.length) return
+  uploading.value = true
+  try {
+    for (const f of list.slice(0, 6)) {
+      if (f.size > 16 * 1024 * 1024) {
+        toast(`${f.name} is over 16 MB`, 'error')
+        continue
+      }
+      const dataUrl = await readAsDataUrl(f)
+      const up: Attachment = await api.post('uploads', {
+        name: f.name || `paste-${Date.now()}.png`,
+        mime: f.type || 'application/octet-stream',
+        data_base64: dataUrl,
+      })
+      attachments.value.push(up)
+    }
+  } catch (e: any) {
+    toast(e.message || 'Upload failed', 'error')
+  } finally {
+    uploading.value = false
+  }
+}
+function onPickFiles(e: Event) {
+  const el = e.target as HTMLInputElement
+  if (el.files?.length) void attachFiles(el.files)
+  el.value = ''
+}
+function onPaste(e: ClipboardEvent) {
+  const files = Array.from(e.clipboardData?.files || [])
+  if (files.length) {
+    e.preventDefault()
+    void attachFiles(files)
+  }
+}
+function onDropFiles(e: DragEvent) {
+  dragOver.value = false
+  const files = Array.from(e.dataTransfer?.files || [])
+  if (files.length) void attachFiles(files)
+}
+
+const seatId = computed(() => thread.value?.seat || draft.seat || usableSeats.value[0]?.id || '')
+const seat = computed(() => seatById(seatId.value))
+const model = computed(() => thread.value?.model || draft.model)
+const effort = computed(() => (thread.value ? (thread.value.effort ?? '') : draft.effort))
+const mode = computed(() => thread.value?.mode || draft.mode)
+const seatLocked = computed(() => running.value)
+const isAgent = computed(() => seat.value?.kind === 'agent')
+const isSmartTier = computed(() => isAgent.value && model.value === 'auto')
+const showEffortPicker = computed(() => !isSmartTier.value && seatSupportsEffort(seatId.value))
+const effortLabel = computed(() => EFFORT_LABEL[effort.value || ''] || effort.value)
+const modelLabel = computed(() => {
+  const m = model.value
+  if (isAgent.value && m === 'auto') return 'Smart Tier'
+  if (m === 'default') return 'CLI default'
+  const list = seat.value?.models || []
+  return list.find((x) => x.id === m)?.label || (m === 'auto' ? list[0]?.label : shortModel(m)) || 'Model'
+})
+
+watch(
+  usableSeats,
+  (list) => {
+    if (!list.some((s) => s.id === draft.seat)) {
+      const preferred = ['claude', 'codex', 'antigravity', 'gemini', 'copilot', 'openrouter', 'ollama'].find((id) => list.some((s) => s.id === id))
+      draft.seat = preferred || list[0]?.id || ''
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  [seatId, model, mode],
+  ([s, m, md]) => {
+    syncLiveTarget({ seat: s, model: m, mode: md })
+  },
+  { immediate: true },
+)
+
+watch(
+  () => state.projectId,
+  () => {
+    if (voiceState.liveActive) stopLiveSession()
+  },
+)
+
+watch(
+  () => [live.streamingUser, live.streamingAssistant],
+  ([u, a]) => {
+    if (u || a) scrollDown()
+  },
+)
+
+async function setSeat(id: string) {
+  if (running.value) {
+    toast('Stop the active turn before switching local agents.', 'info')
+    return
+  }
+  draft.seat = id
+  draft.model = 'auto'
+  localStorage.setItem('ks.seat', id)
+  if (thread.value && thread.value.seat !== id) {
+    await patch({ seat: id, model: 'auto' })
+  }
+}
+async function setModel(id: string) {
+  draft.model = id
+  localStorage.setItem('ks.model', id)
+  if (thread.value) await patch({ model: id })
+}
+async function setEffort(id: string) {
+  draft.effort = id
+  localStorage.setItem('ks.effort', id)
+  if (thread.value) await patch({ effort: id })
+}
+async function setMode(id: string) {
+  draft.mode = id
+  localStorage.setItem('ks.mode', id)
+  if (thread.value) await patch({ mode: id })
+}
+async function patch(body: Record<string, unknown>) {
+  if (!thread.value) return
+  try {
+    const t = await api.patch(`threads/${thread.value.id}`, body)
+    thread.value = t
+    patchThread(t)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+function seatMenu(e: MouseEvent) {
+  openMenu(e.currentTarget as HTMLElement, [
+    { heading: 'Agent for this thread' },
+    ...usableSeats.value.map((s): MenuItem => ({ label: s.name, hint: s.version.match(/\d+\.\d+(\.\d+)?/)?.[0] || '', checked: s.id === seatId.value, run: () => setSeat(s.id) })),
+    { sep: true },
+    { label: 'Manage seats', icon: 'bot', run: () => openSettings('seats') },
+  ])
+}
+function modelMenu(e: MouseEvent) {
+  const list = seat.value?.models || []
+  openMenu(e.currentTarget as HTMLElement, [
+    { heading: 'Model' },
+    isAgent.value && { label: 'Smart Tier', icon: 'bolt', hint: 'Picks per request', checked: model.value === 'auto', run: () => setModel('auto') },
+    ...list.map((m): MenuItem => {
+      const parts = [TIER_LABEL[m.tier] || '', m.badge || '', m.price_label || ''].filter(Boolean)
+      const hint = parts.join(' · ')
+      return { label: m.label, hint, checked: model.value === m.id || (!isAgent.value && model.value === 'auto' && m === list[0]), run: () => setModel(m.id) }
+    }),
+    isAgent.value && { label: 'CLI default', hint: 'Whatever the CLI picks', checked: model.value === 'default', run: () => setModel('default') },
+  ])
+}
+function effortMenu(e: MouseEvent) {
+  const levels = effortLevelsForSeat(seatId.value)
+  openMenu(e.currentTarget as HTMLElement, [
+    { heading: 'Reasoning effort' },
+    { label: 'Default', hint: 'Let the model / CLI decide', checked: !effort.value, run: () => setEffort('') },
+    ...levels.map(
+      (lvl): MenuItem => ({
+        label: EFFORT_LABEL[lvl] || lvl,
+        hint: EFFORT_HINT[lvl] || '',
+        checked: effort.value === lvl,
+        run: () => setEffort(lvl),
+      }),
+    ),
+    { sep: true },
+    { label: 'Configure Smart Tier effort…', icon: 'bolt', run: () => openSettings('models') },
+  ])
+}
+const MODE_HINT: Record<string, string> = { plan: 'Reads and proposes', edit: 'Can change files', full: 'Runs anything, no prompts' }
+function modeMenu(e: MouseEvent) {
+  openMenu(e.currentTarget as HTMLElement, [
+    { heading: 'Permissions' },
+    ...Object.entries(MODE_LABEL).map(([id, label]): MenuItem => ({ label, hint: MODE_HINT[id], checked: mode.value === id, run: () => setMode(id) })),
+  ])
+}
+
+// Default skills & reviewers enabled for the active project (repo skills override built-ins).
+interface SkillEntry {
+  id: string
+  title: string
+  skill_slug: string
+  effective: boolean
+  repo_override: string | null
+  quick_prompt: string | null
+}
+const activeSkills = ref<SkillEntry[]>([])
+const SKILL_ACTION_LABEL: Record<string, string> = {
+  deslop: 'Deslop local diff',
+  diff_reviewer: 'Review diff (read-only)',
+  dev_testing_guide: 'Write testing guide',
+  release_changelog: 'Write release changelog',
+}
+async function loadActiveSkills() {
+  if (!project.value) {
+    activeSkills.value = []
+    return
+  }
+  try {
+    const r = await api.get('guardrails' + qs({ project: project.value.id }))
+    activeSkills.value = (r.items || []).filter((x: any) => x.kind === 'skill' && x.effective && x.quick_prompt)
+  } catch {
+    activeSkills.value = []
+  }
+}
+watch(() => state.projectId, loadActiveSkills, { immediate: true })
+watch(() => state.view, (v) => v === 'workspace' && loadActiveSkills())
+
+function skillsMenu(e: MouseEvent) {
+  const items: (MenuItem | false | null)[] = [
+    { heading: 'Skills & workflows' },
+    ...activeSkills.value.map(
+      (s): MenuItem => ({
+        label: SKILL_ACTION_LABEL[s.id] || s.title,
+        icon: s.id === 'diff_reviewer' ? 'diff' : 'sparkles',
+        hint: s.repo_override ? 'Repo skill' : 'Built-in',
+        run: () => {
+          if (s.quick_prompt) useStarter(s.quick_prompt)
+        },
+      }),
+    ),
+    !activeSkills.value.length && { label: 'All default skills are turned off', disabled: true, run: () => {} },
+    { sep: true },
+    { label: 'Guardrails & skills settings', icon: 'shield', run: () => openSettings('guardrails') },
+  ]
+  openMenu(e.currentTarget as HTMLElement, items)
+}
+
+// Live Smart Tier preview: classified locally by the engine, no tokens spent.
+const route = ref<any>(null)
+let previewTimer = 0
+watch([text, seatId, model, () => state.threadId], () => {
+  window.clearTimeout(previewTimer)
+  if (model.value !== 'auto' || !isAgent.value || text.value.trim().length < 8) {
+    route.value = null
+    return
+  }
+  previewTimer = window.setTimeout(async () => {
+    try {
+      route.value = await api.post('tier/preview', { text: text.value, seat: seatId.value, thread_id: state.threadId })
+    } catch {
+      route.value = null
+    }
+  }, 300)
+})
+
+function autosize() {
+  const el = input.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = Math.min(el.scrollHeight, 260) + 'px'
+}
+
+// Unsent text survives switching threads and restarting the app.
+const draftKey = computed(() => 'ks.draft.' + (state.threadId || 'new'))
+watch(
+  draftKey,
+  (k) => {
+    text.value = localStorage.getItem(k) || ''
+  },
+  { immediate: true },
+)
+watch(text, (v) => {
+  if (v) localStorage.setItem(draftKey.value, v)
+  else localStorage.removeItem(draftKey.value)
+  nextTick(autosize)
+})
+
+// ---------------------------------------------------------------- code context clips (from Code / Markdown editor)
+const codeClips = ref<CodeContextClip[]>([])
+const activeCodeTab = computed(() => (props.docked && project.value ? activeTab(project.value.id) : null))
+const activeCodeAlreadyAttached = computed(() => {
+  const t = activeCodeTab.value
+  if (!t) return true
+  return codeClips.value.some((c) => c.path === t.path)
+})
+
+function clipFileName(path: string): string {
+  const parts = path.replace(/\\/g, '/').split('/')
+  return parts[parts.length - 1] || path
+}
+function clipLineLabel(c: CodeContextClip): string {
+  if (!c.startLine) return c.linesOnly ? '@File' : 'File'
+  const range = c.endLine && c.endLine !== c.startLine ? `L${c.startLine}–${c.endLine}` : `L${c.startLine}`
+  return c.linesOnly ? `@${range}` : range
+}
+function clipTooltip(c: CodeContextClip): string {
+  const header = formatCodeRef(c) + (c.linesOnly ? ' (line reference)' : '')
+  if (!c.code) return `${header} — click to jump in editor`
+  const preview = c.code.split(/\r?\n/).slice(0, 6).join('\n')
+  return `${header}\n${preview}${c.code.split(/\r?\n/).length > 6 ? '\n…' : ''}`
+}
+function addCodeClip(clip: CodeContextClip) {
+  const idx = codeClips.value.findIndex(
+    (x) => x.path === clip.path && x.startLine === clip.startLine && x.endLine === clip.endLine && !!x.linesOnly === !!clip.linesOnly,
+  )
+  if (idx >= 0) {
+    codeClips.value[idx] = clip
+  } else {
+    codeClips.value.push(clip)
+  }
+  // If starting a fresh unassigned chat, automatically link it to the code file's project so the agent can edit it.
+  if (clip.projectId && !state.projectId && (!thread.value || thread.value.turns === 0)) {
+    selectProject(clip.projectId)
+  }
+}
+function attachActiveCodeFile() {
+  const t = activeCodeTab.value
+  if (!t || !project.value) return
+  addCodeClip({
+    id: `${t.path}:0-0:ref:${Date.now()}`,
+    projectId: project.value.id,
+    path: t.path,
+    startLine: 0,
+    endLine: 0,
+    linesOnly: true,
+  })
+  focusComposer()
+}
+function jumpToClip(c: CodeContextClip) {
+  if (c.projectId && c.projectId !== state.projectId) selectProject(c.projectId)
+  go('code')
+  nextTick(() => {
+    act('code:open', c.path)
+    if (c.startLine > 0) {
+      window.setTimeout(() => act('debug:jump', { path: c.path, line: c.startLine, endLine: c.endLine }), 90)
+    }
+  })
+}
+function composeOutgoingText(raw: string, clips: CodeContextClip[]): string {
+  if (!clips.length) return raw
+  const blocks = clips.map((c) => {
+    const loc = formatCodeRef(c)
+    if (c.code && !c.linesOnly) {
+      const lines = c.code.split(/\r?\n/)
+      const start = c.startLine || 1
+      const numbered = lines.map((ln, i) => `${start + i}: ${ln}`).join('\n')
+      const fence = c.lang || ''
+      return `Context \`${loc}\`:\n\`\`\`${fence}\n${numbered}\n\`\`\``
+    }
+    return `Context reference: \`${loc}\``
+  })
+  return raw ? `${blocks.join('\n\n')}\n\n${raw}` : blocks.join('\n\n')
+}
+function dockedThreadMenu(e: MouseEvent) {
+  const curPid = project.value?.id || ''
+  const projThreads = curPid
+    ? state.threads.filter((t) => t.project_id === curPid).sort((a, b) => b.updated_at - a.updated_at).slice(0, 10)
+    : []
+  const otherThreads = state.threads
+    .filter((t) => !curPid || t.project_id !== curPid)
+    .sort((a, b) => b.updated_at - a.updated_at)
+    .slice(0, 8)
+  const items: (MenuItem | false | null)[] = [
+    {
+      label: project.value ? `New chat in ${project.value.name}` : 'New chat',
+      icon: 'new-thread',
+      run: () => newThread(project.value?.id || ''),
+    },
+    ...(projThreads.length
+      ? [
+          { sep: true } as MenuItem,
+          { heading: project.value?.name || 'Workspace chats' } as MenuItem,
+          ...projThreads.map((t) => ({
+            label: t.title || 'New chat',
+            icon: t.running ? 'bolt' : 'chat',
+            hint: t.running ? 'working' : ago(t.updated_at),
+            checked: t.id === state.threadId,
+            run: () => selectThread(t.id),
+          })),
+        ]
+      : []),
+    ...(otherThreads.length
+      ? [
+          { sep: true } as MenuItem,
+          { heading: 'Other chats' } as MenuItem,
+          ...otherThreads.map((t) => ({
+            label: t.title || 'New chat',
+            icon: 'chat',
+            hint: (t.project_id ? projectById(t.project_id)?.name : 'General') || '',
+            checked: t.id === state.threadId,
+            run: () => selectThread(t.id),
+          })),
+        ]
+      : []),
+  ]
+  openMenu(e.currentTarget as HTMLElement, items)
+}
+
+function focusComposer() {
+  nextTick(() => input.value?.focus())
+}
+async function send() {
+  const rawBody = text.value.trim()
+  const clips = [...codeClips.value]
+  const atts = [...attachments.value]
+  if ((!rawBody && !atts.length && !clips.length) || sending.value) return
+  const body = composeOutgoingText(rawBody, clips)
+  // When Gemini 4 Live or OpenAI Realtime is active in this thread, typed text goes straight into the live audio session.
+  if (!atts.length && (live.activeMode === 'gemini' || live.activeMode === 'openai') && voiceState.liveActive) {
+    const sent = await sendTypedToNativeLive(body)
+    if (sent) {
+      text.value = ''
+      codeClips.value = []
+      route.value = null
+      atBottom.value = true
+      return
+    }
+  }
+  // If this thread is already running, queue the follow-up message instead of blocking.
+  if (running.value && state.threadId) {
+    queueing.value = true
+    try {
+      const r = await api.post(`threads/${state.threadId}/queue`, { text: body, attachments: atts })
+      if (Array.isArray(r.items)) queued.value = r.items
+      text.value = ''
+      attachments.value = []
+      codeClips.value = []
+      toast('Follow-up queued — will send when the current turn finishes', 'success', { duration: 2200 })
+    } catch (e: any) {
+      toast(e.message, 'error')
+    } finally {
+      queueing.value = false
+    }
+    return
+  }
+  if (running.value) return
+  sending.value = true
+  try {
+    let id = state.threadId
+    if (!id) {
+      const t: Thread = await api.post('threads', { project_id: project.value?.id || '', seat: seatId.value, model: draft.model, effort: draft.effort, mode: draft.mode })
+      localStorage.removeItem(draftKey.value)
+      patchThread(t)
+      selectThread(t.id)
+      id = t.id
+      await nextTick()
+    }
+    await api.post(`threads/${id}/send`, { text: body, attachments: atts })
+    text.value = ''
+    attachments.value = []
+    codeClips.value = []
+    route.value = null
+    atBottom.value = true
+    if (thread.value) thread.value.running = true
+  } catch (e: any) {
+    if (!text.value) text.value = rawBody
+    if (!attachments.value.length && atts.length) attachments.value = atts
+    if (!codeClips.value.length && clips.length) codeClips.value = clips
+    toast(e.message, 'error')
+  } finally {
+    sending.value = false
+  }
+}
+function lastUserText(): string {
+  for (let i = items.value.length - 1; i >= 0; i--) if (items.value[i].kind === 'user') return items.value[i].text || ''
+  return ''
+}
+function onKey(e: KeyboardEvent) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault()
+    send()
+  } else if (e.key === 'ArrowUp' && !text.value) {
+    const last = lastUserText()
+    if (last) {
+      e.preventDefault()
+      text.value = last
+    }
+  } else if (e.key === 'Escape' && running.value) {
+    e.preventDefault()
+    stop()
+  }
+}
+async function stop() {
+  if (!thread.value || stopping.value) return
+  stopping.value = true
+  try {
+    await api.post(`threads/${thread.value.id}/cancel`)
+  } catch (e: any) {
+    stopping.value = false
+    toast(e.message, 'error')
+  }
+}
+// A handoff spends one more request at the thread's full context, so it asks first.
+async function handoff(t: Thread | null = thread.value) {
+  if (!t || t.running) return
+  const ok = await confirm({
+    title: 'Hand off this thread?',
+    body: `The agent writes a short brief of where things stand. That is one more request at the current ${tokens(t.ctx_tokens)} context. A fresh thread then opens with the brief and a near-empty context.`,
+    confirmLabel: 'Write the brief',
+  })
+  if (!ok) return
+  if (t.id !== state.threadId) {
+    selectThread(t.id)
+    await nextTick()
+  }
+  try {
+    await api.post(`threads/${t.id}/handoff`)
+    if (thread.value?.id === t.id) thread.value.running = true
+    atBottom.value = true
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+function newThread(projId = '') {
+  startNewChat(projId)
+  focusComposer()
+}
+function newThreadInProject(p: Project) {
+  collapsedProjects[p.id] = false
+  saveCollapsed()
+  startNewChat(p.id)
+  focusComposer()
+}
+function useStarter(prompt: string) {
+  text.value = prompt
+  focusComposer()
+}
+const repoStarters = [
+  { label: 'Map this repo', prompt: 'Give me a short map of this repo: the main modules, the entry points, and how to build and test it. Read as little as you need.' },
+  { label: 'Review my changes', prompt: 'Review my uncommitted changes. List real risks first, then smaller notes. Do not edit anything.' },
+  { label: 'Fix the failing tests', prompt: 'Run the test suite, find what fails, and make the smallest change that fixes it.' },
+]
+const generalStarters = [
+  { label: 'Brainstorm & plan', prompt: 'Help me think through a new project idea and outline the simplest architecture to get a first version working.' },
+  { label: 'Explain clearly', prompt: 'Break down a tricky concept or bug step by step with concrete examples.' },
+  { label: 'Draft a spec or doc', prompt: 'Help me write a crisp, structured plan or technical spec from a rough set of notes.' },
+]
+const activeStarters = computed(() => (project.value ? repoStarters : generalStarters))
+const isBlankCanvas = computed(() => !loadingThread.value && (!thread.value || (!items.value.length && !running.value)))
+
+async function assignWorkspace(targetProjectId: string, targetThread: Thread | null = thread.value) {
+  if (targetThread) {
+    if (targetThread.project_id === targetProjectId) return
+    if (targetThread.running) {
+      toast('Stop the active turn before changing workspace.', 'info')
+      return
+    }
+    try {
+      const updated: Thread = await api.patch(`threads/${targetThread.id}`, { project_id: targetProjectId })
+      patchThread(updated)
+      if (thread.value?.id === updated.id) {
+        thread.value = updated
+        state.projectId = updated.project_id || ''
+        localStorage.setItem('ks.project', state.projectId)
+      }
+      const pName = targetProjectId ? projectById(targetProjectId)?.name || 'workspace' : 'No workspace'
+      toast(`Workspace set to ${pName}`, 'success', { duration: 1800 })
+    } catch (e: any) {
+      toast(e?.message || 'Could not change workspace', 'error')
+    }
+    return
+  }
+  // Blank new chat: assign workspace right in place without clearing the typed draft!
+  state.projectId = targetProjectId
+  localStorage.setItem('ks.project', targetProjectId)
+  focusComposer()
+}
+
+function workspacePickerMenu(e: MouseEvent, targetThread: Thread | null = thread.value) {
+  const curId = targetThread ? targetThread.project_id : state.projectId
+  openMenu(e.currentTarget as HTMLElement, [
+    { heading: 'Workspace for this chat' },
+    {
+      label: 'No workspace (general chat)',
+      icon: 'chats',
+      hint: 'Runs without tying to a folder',
+      checked: !curId,
+      run: () => void assignWorkspace('', targetThread),
+    },
+    ...(state.projects.length ? [{ sep: true } as MenuItem, { heading: 'Workspaces' } as MenuItem] : []),
+    ...state.projects.map(
+      (p): MenuItem => ({
+        label: p.name,
+        icon: p.pinned ? 'pin' : 'folder',
+        hint: p.path.length > 34 ? '…' + p.path.slice(-32) : p.path,
+        checked: curId === p.id,
+        run: () => void assignWorkspace(p.id, targetThread),
+      }),
+    ),
+    { sep: true },
+    { label: 'New project…', icon: 'plus', run: () => openProjectPicker('create') },
+    { label: 'Add existing folder…', icon: 'folder-plus', run: () => openProjectPicker('open') },
+  ])
+}
+
+const overBudget = computed(() => {
+  const t = thread.value
+  if (!t) return false
+  const window = t.ctx_window || 200_000
+  const soft = Math.min(Number(setting('budget.ctx', '120000')), window * 0.6)
+  return t.ctx_tokens > soft || t.turns > Number(setting('budget.turns', '40'))
+})
+
+// Live git + context staleness check (branch switch, touched-file drift, idle + commits, or high budget).
+interface ThreadStaleness {
+  level: 'fresh' | 'warn' | 'stale'
+  reasons: string[]
+  recommend_handoff: boolean
+  branch_changed: boolean
+  current_branch: string
+  thread_branch: string
+  commits_behind: number
+  drifted_files: string[]
+  hours_idle: number
+  ctx_ratio: number
+}
+const staleness = ref<ThreadStaleness | null>(null)
+const staleDismissed = ref('')
+async function refreshStaleness() {
+  const id = state.threadId
+  if (!id || !thread.value || thread.value.turns === 0) {
+    staleness.value = null
+    return
+  }
+  try {
+    const r: ThreadStaleness = await api.get(`threads/${id}/staleness`)
+    if (state.threadId === id) staleness.value = r
+  } catch {
+    staleness.value = null
+  }
+}
+watch(() => [state.threadId, thread.value?.turns, running.value], () => {
+  if (!running.value) void refreshStaleness()
+}, { immediate: true })
+watch(() => state.threadId, () => {
+  staleDismissed.value = ''
+})
+const showStaleBar = computed(() => {
+  const st = staleness.value
+  if (!st || st.level === 'fresh' || !st.reasons.length || running.value) return false
+  if (staleDismissed.value === state.threadId) return false
+  return true
+})
+
+// ---------------------------------------------------------------- sidebar (workspaces, pinned, resize)
+const sideOpen = computed(() => panels.wsSide)
+const toggleSide = toggleWsSide
+const DEFAULT_SIDE_W = 268
+const sideW = ref(Math.min(520, Math.max(200, Number(localStorage.getItem('ks.ws.w')) || DEFAULT_SIDE_W)))
+const sideDragging = ref(false)
+function setSideWidth(px: number) {
+  sideW.value = Math.round(Math.min(520, Math.max(200, px)))
+  localStorage.setItem('ks.ws.w', String(sideW.value))
+}
+function startSideResize(e: PointerEvent) {
+  const startX = e.clientX
+  const startW = sideW.value
+  sideDragging.value = true
+  panels.browserDragging = true
+  const move = (ev: PointerEvent) => {
+    setSideWidth(startW + (ev.clientX - startX))
+  }
+  const up = () => {
+    sideDragging.value = false
+    panels.browserDragging = false
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    window.dispatchEvent(new Event('resize'))
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+function sideResizeKey(e: KeyboardEvent) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+  e.preventDefault()
+  setSideWidth(sideW.value + (e.key === 'ArrowRight' ? 24 : -24))
+}
+function resetSideWidth() {
+  setSideWidth(DEFAULT_SIDE_W)
+}
+const filter = ref('')
+const renaming = ref('')
+const renameText = ref('')
+const pinnedOpen = ref(localStorage.getItem('ks.side.pinnedClosed') !== '1')
+const collapsedProjects = reactive<Record<string, boolean>>(JSON.parse(localStorage.getItem('ks.side.collapsed') || '{}'))
+const showMoreProjects = reactive<Record<string, boolean>>({})
+
+function togglePinnedSection() {
+  pinnedOpen.value = !pinnedOpen.value
+  localStorage.setItem('ks.side.pinnedClosed', pinnedOpen.value ? '0' : '1')
+}
+function saveCollapsed() {
+  localStorage.setItem('ks.side.collapsed', JSON.stringify(collapsedProjects))
+}
+function toggleProjectExpand(id: string) {
+  collapsedProjects[id] = !collapsedProjects[id]
+  saveCollapsed()
+}
+function isProjectExpanded(id: string): boolean {
+  if (filter.value.trim()) return true
+  return !collapsedProjects[id]
+}
+
+const filterQuery = computed(() => filter.value.trim().toLowerCase())
+const matchesThread = (t: Thread) => {
+  const q = filterQuery.value
+  if (!q) return true
+  const pName = t.project_id ? projectById(t.project_id)?.name || '' : 'general'
+  return (t.title || 'new chat').toLowerCase().includes(q) || pName.toLowerCase().includes(q)
+}
+
+const pinnedProjects = computed(() => {
+  const q = filterQuery.value
+  return state.projects.filter((p) => p.pinned && (!q || p.name.toLowerCase().includes(q)))
+})
+const pinnedThreads = computed(() => state.threads.filter((t) => t.pinned && matchesThread(t)))
+const unassignedThreads = computed(() =>
+  state.threads
+    .filter((t) => !t.project_id && (!t.pinned || !!filterQuery.value) && matchesThread(t))
+    .sort((a, b) => b.updated_at - a.updated_at),
+)
+
+const projectGroups = computed(() => {
+  const q = filterQuery.value
+  return state.projects
+    .map((p) => {
+      const pMatches = !q || p.name.toLowerCase().includes(q)
+      const allForProj = state.threads
+        .filter((t) => t.project_id === p.id)
+        .sort((a, b) => b.updated_at - a.updated_at)
+      const matchedThreads = q && !pMatches ? allForProj.filter((t) => (t.title || 'new chat').toLowerCase().includes(q)) : allForProj
+      const hasRunning = allForProj.some((t) => t.running)
+      return { project: p, threads: matchedThreads, total: allForProj.length, hasRunning, visible: pMatches || matchedThreads.length > 0 }
+    })
+    .filter((g) => g.visible)
+})
+
+function visibleThreadsFor(group: { project: Project; threads: Thread[] }): Thread[] {
+  if (filterQuery.value || showMoreProjects[group.project.id]) return group.threads
+  return group.threads.slice(0, 5)
+}
+
+async function togglePinProject(p: Project) {
+  try {
+    const updated = await pinProject(p.id, !p.pinned)
+    toast(updated.pinned ? `Pinned ${p.name}` : `Unpinned ${p.name}`, 'info', { duration: 1500 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not update pin', 'error')
+  }
+}
+
+function focusProjectFromPinned(p: Project) {
+  collapsedProjects[p.id] = false
+  saveCollapsed()
+  void selectProject(p.id)
+}
+
+function startRename(t: Thread | null | undefined) {
+  if (!t) return
+  if (!sideOpen.value) toggleSide()
+  renaming.value = t.id
+  renameText.value = t.title
+  nextTick(() => {
+    const el = document.querySelector<HTMLInputElement>('.ws .rename')
+    el?.focus()
+    el?.select()
+  })
+}
+async function commitRename(t: Thread) {
+  if (renaming.value !== t.id) return
+  renaming.value = ''
+  const title = renameText.value.trim()
+  if (!title || title === t.title) return
+  try {
+    const u = await api.patch(`threads/${t.id}`, { title })
+    patchThread(u)
+    if (thread.value?.id === t.id) thread.value = u
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function togglePin(t: Thread) {
+  try {
+    const u = await api.patch(`threads/${t.id}`, { pinned: !t.pinned })
+    patchThread(u)
+    if (thread.value?.id === t.id) thread.value = u
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+// Delete is instant and undoable: the row leaves now, the engine is told when Undo expires.
+function removeThread(t: Thread) {
+  const wasOpen = state.threadId === t.id
+  hiddenThreads.add(t.id)
+  state.threads = state.threads.filter((x) => x.id !== t.id)
+  if (wasOpen) selectThread('')
+  undoable(
+    `Deleted "${(t.title || 'New chat').slice(0, 48)}"`,
+    async () => {
+      await api.del(`threads/${t.id}`)
+      hiddenThreads.delete(t.id)
+      localStorage.removeItem('ks.draft.' + t.id)
+    },
+    () => {
+      hiddenThreads.delete(t.id)
+      loadThreads().then(() => wasOpen && !state.threadId && selectThread(t.id))
+    },
+  )
+}
+function threadMenu(e: MouseEvent | HTMLElement, t: Thread) {
+  openMenu(e, [
+    t.id !== state.threadId && { label: 'Open', icon: 'chat', run: () => selectThread(t.id) },
+    { label: 'Rename', icon: 'edit', kbd: 'F2', run: () => startRename(t) },
+    { label: t.pinned ? 'Unpin chat' : 'Pin chat', icon: t.pinned ? 'unpin' : 'pin', run: () => togglePin(t) },
+    {
+      label: 'Assign workspace…',
+      icon: 'folder',
+      disabled: t.running,
+      run: () => {
+        const anchor = e instanceof HTMLElement ? e : (e.currentTarget as HTMLElement)
+        workspacePickerMenu({ currentTarget: anchor } as unknown as MouseEvent, t)
+      },
+    },
+    { label: 'Hand off to a fresh thread', icon: 'handoff', disabled: t.turns === 0 || t.running, run: () => handoff(t) },
+    { sep: true },
+    { label: 'Copy title', icon: 'copy', run: () => copyText(t.title || 'New chat') },
+    t.cli_session ? { label: 'Copy CLI session id', icon: 'terminal', run: () => copyText(t.cli_session, 'Session id copied') } : null,
+    { sep: true },
+    { label: 'Delete chat', icon: 'trash', danger: true, run: () => removeThread(t) },
+  ])
+}
+
+function projectRowMenu(e: MouseEvent | HTMLElement, p: Project) {
+  openMenu(e, [
+    { label: 'New chat in ' + p.name, icon: 'new-thread', run: () => newThreadInProject(p) },
+    {
+      label: 'New worktree chat…',
+      icon: 'branch',
+      run: () => {
+        state.projectId = p.id
+        openWorktreeDialog()
+      },
+    },
+    { label: p.pinned ? 'Unpin workspace' : 'Pin workspace', icon: p.pinned ? 'unpin' : 'pin', run: () => void togglePinProject(p) },
+    { sep: true },
+    { label: 'Show in file explorer', icon: 'reveal', run: () => reveal(p.id) },
+    { label: 'Copy path', icon: 'copy', run: () => copyText(p.path, 'Path copied') },
+    {
+      label: 'Run repo diet',
+      icon: 'sieve',
+      run: () => {
+        state.projectId = p.id
+        go('diet')
+      },
+    },
+    { sep: true },
+    { label: 'Remove from Keystone', icon: 'trash', danger: true, run: () => void removeProject(p) },
+  ])
+}
+
+async function removeProject(p: Project | null = project.value) {
+  if (!p) return
+  const n = state.threads.filter((t) => t.project_id === p.id).length
+  const ok = await confirm({
+    title: `Remove ${p.name} from Keystone?`,
+    body: `${n === 0 ? 'It has no chats here.' : n === 1 ? 'Its 1 chat is deleted from Keystone.' : `Its ${n} chats are deleted from Keystone.`} The folder and its files are not touched.`,
+    confirmLabel: 'Remove workspace',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.del(`projects/${p.id}`)
+  } catch (e: any) {
+    toast(e.message, 'error')
+    return
+  }
+  state.projects = state.projects.filter((x) => x.id !== p.id)
+  state.threads = state.threads.filter((t) => t.project_id !== p.id)
+  if (state.projectId === p.id) {
+    state.projectId = ''
+    state.threadId = ''
+  }
+  toast(`Removed ${p.name}`, 'success')
+}
+
+function mention(path: string) {
+  text.value = (text.value ? text.value.replace(/\s*$/, ' ') : '') + '`' + path + '` '
+  focusComposer()
+}
+
+// ---------------------------------------------------------------- message actions
+async function saveNote(body: string) {
+  if (!body.trim()) return
+  const title = (thread.value?.title || 'Note').slice(0, 80)
+  try {
+    await api.post('memories', { scope: project.value?.id || 'global', kind: 'note', title, body, tags: 'from-thread' })
+    toast(project.value ? 'Saved to project memory' : 'Saved to global memory', 'success', { action: { label: 'Open Memory', run: () => go('memory') } })
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+function pickedIn(e: MouseEvent): string {
+  const sel = window.getSelection()
+  const s = sel?.toString() || ''
+  if (!s.trim() || !sel?.anchorNode) return ''
+  return (e.currentTarget as HTMLElement).contains(sel.anchorNode) ? s : ''
+}
+function userMenu(e: MouseEvent, it: Item) {
+  const picked = pickedIn(e)
+  openMenu(e, [
+    picked ? { label: 'Copy selection', icon: 'copy', kbd: kbd('mod+c'), run: () => copyText(picked) } : null,
+    { label: 'Copy message', icon: 'copy', run: () => copyText(it.text) },
+    { label: 'Edit & fork from here', icon: 'fork', run: () => forkFrom(it.seq, false) },
+    { label: 'Fork thread after this turn', icon: 'branch', run: () => forkFrom(it.seq, true) },
+    { label: 'Reuse text in composer', icon: 'edit', run: () => useStarter(it.text) },
+  ])
+}
+function asstMenu(e: MouseEvent, it: Item) {
+  const picked = pickedIn(e)
+  const msgKey = String(it.id || it.seq)
+  const reading = voiceState.speaking && voiceState.speakingId === msgKey
+  openMenu(e, [
+    picked ? { label: 'Copy selection', icon: 'copy', kbd: kbd('mod+c'), run: () => copyText(picked) } : null,
+    picked ? { label: 'Save selection to memory', icon: 'save', run: () => saveNote(picked) } : null,
+    picked ? { sep: true } : null,
+    { label: reading ? 'Stop reading aloud' : 'Read reply aloud', icon: reading ? 'volume-x' : 'volume', disabled: !!it.streaming, run: () => toggleReadAloud(it) },
+    { label: 'Copy reply as Markdown', icon: 'copy', run: () => copyText(it.text) },
+    { label: 'Save reply to memory', icon: 'save', disabled: !!it.streaming, run: () => saveNote(it.text) },
+    { label: 'Quote in message', icon: 'enter', run: () => useStarter('> ' + (picked || it.text).trim().split('\n').join('\n> ') + '\n\n') },
+  ])
+}
+function toolMenu(e: MouseEvent, t: Item, group: Item[]) {
+  const allOpen = group.every((x) => x.open)
+  openMenu(e, [
+    { label: t.open ? 'Collapse' : 'Expand', icon: 'chevron', run: () => (t.open = !t.open) },
+    group.length > 1 ? { label: allOpen ? 'Collapse all in this group' : 'Expand all in this group', icon: 'down', run: () => group.forEach((x) => (x.open = !allOpen)) } : null,
+    { sep: true },
+    { label: 'Copy summary', icon: 'copy', disabled: !t.summary, run: () => copyText(t.summary) },
+    { label: 'Copy input', icon: 'copy', disabled: !t.input, run: () => copyText(t.input) },
+    { label: 'Copy output', icon: 'copy', disabled: !t.output, run: () => copyText(t.output) },
+  ])
+}
+function turnMenu(e: MouseEvent, it: Item) {
+  const line = [shortModel(it.model), `${it.requests} requests`, `${tokens(it.usage.cache_read)} cached`, `${tokens(it.usage.input + it.usage.cache_write)} new in`, `${tokens(it.usage.output)} out`, it.cost_usd !== undefined ? money(it.cost_usd) : '', duration(it.duration_ms)]
+    .filter(Boolean)
+    .join(', ')
+  openMenu(e, [
+    { label: 'Copy turn stats', icon: 'copy', run: () => copyText(line) },
+    { label: 'Open Spend audit', icon: 'bars', run: () => go('audit') },
+  ])
+}
+function toolTotal(tools: Item[]) {
+  return tools.reduce((a, t) => a + (t.output_tokens || 0), 0)
+}
+
+// ---------------------------------------------------------------- in-thread voice dictation & Live Voice
+let dictation: DictationSession | null = null
+const voiceBars = computed(() => {
+  const lvl = voiceState.micLevel
+  const weights = [0.45, 0.8, 1.0, 0.78, 0.5]
+  return weights.map((w, i) => Math.max(18, Math.min(100, Math.round((lvl * w + (voiceState.dictating ? 0.08 * ((i + 1) % 3) : 0)) * 100))))
+})
+const liveBars = computed(() => {
+  const speaking = live.phase === 'speaking'
+  const energy = speaking ? voiceState.outputLevel : live.muted ? 0 : voiceState.micLevel
+  const profile = [0.35, 0.65, 0.9, 1.0, 0.9, 0.65, 0.35]
+  return profile.map((p, idx) => {
+    const base = voiceState.liveActive && !live.muted ? 16 : 12
+    const ripple = live.phase === 'connecting' || live.phase === 'thinking' ? 16 + ((idx * 19) % 24) : 0
+    return Math.max(base, Math.min(100, Math.round(base + energy * p * 84 + ripple * 0.45)))
+  })
+})
+const liveElapsedText = computed(() => {
+  const s = live.elapsedSecs
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+})
+const liveStatusText = computed(() => {
+  switch (live.phase) {
+    case 'connecting':
+      return 'Connecting live audio…'
+    case 'listening':
+      return live.activeMode === 'seat' ? `Listening for ${seat.value?.name || 'agent'} — pause to send` : 'Listening — speak naturally'
+    case 'thinking':
+      return live.activeMode === 'seat' ? `${seat.value?.name || 'Agent'} is working…` : 'Thinking & checking project…'
+    case 'speaking':
+      return 'Speaking…'
+    case 'muted':
+      return 'Microphone muted'
+    case 'error':
+      return 'Voice connection error'
+    default:
+      return live.pausedForIdle ? 'Paused after inactivity' : 'Live Voice'
+  }
+})
+const liveModeLabel = computed(() => {
+  if (live.activeMode === 'gemini') return 'Gemini 4 Live'
+  if (live.activeMode === 'openai') return 'OpenAI Realtime'
+  if (live.activeMode === 'seat') return `${seat.value?.name || 'Seat'} · Live`
+  return 'Live'
+})
+
+function toggleReadAloud(it: Item) {
+  const key = String(it.id || it.seq)
+  if (voiceState.speaking && voiceState.speakingId === key) {
+    stopSpeaking()
+    return
+  }
+  void speakText(it.text || '', { id: key })
+}
+
+function lastAssistantText(): { id: string; text: string } | null {
+  for (let i = items.value.length - 1; i >= 0; i--) {
+    const it = items.value[i]
+    if (it.kind === 'user') break
+    if (it.kind === 'text' && it.text?.trim()) {
+      return { id: String(it.id || it.seq), text: it.text }
+    }
+  }
+  return null
+}
+
+function startDictation() {
+  if (voiceState.liveActive) {
+    toast('End or mute Live Voice before single-shot dictation.', 'info')
+    return
+  }
+  stopSpeaking()
+  dictation?.cancel()
+  const baseText = text.value
+  const d = new DictationSession({
+    autoStopOnSilence: false,
+    onInterim: () => {},
+    onError: (msg) => toast(msg, 'error'),
+    onFinal: async (spoken, engine) => {
+      const clean = spoken.trim()
+      if (!clean) return
+      text.value = baseText ? `${baseText.replace(/\s*$/, ' ')}${clean}` : clean
+      focusComposer()
+      if (voiceAutoSendEnabled() && !running.value && seat.value) {
+        await nextTick()
+        await send()
+      } else if (engine && engine !== 'browser') {
+        toast(`Transcribed with ${engine.replace('_', ' ')}`, 'info', { duration: 1800 })
+      }
+    },
+  })
+  dictation = d
+  void d.start()
+}
+
+function toggleDictation() {
+  if (voiceState.dictating) {
+    void dictation?.stop()
+  } else if (!voiceState.transcribing) {
+    startDictation()
+  }
+}
+
+function cancelDictation() {
+  dictation?.cancel()
+  dictation = null
+}
+
+const localVoiceOffer = ref(false)
+const skippedLocalOffer = ref(false)
+const localInstall = computed(() => voiceState.status?.local_pack?.install || null)
+const localPackReady = computed(() => !!voiceState.status?.local_pack?.ready)
+
+async function enableLocalVoiceAndStart(voiceId = '', autoStartSeat = true) {
+  localVoiceOffer.value = false
+  try {
+    const ok = await installLocalVoicePack(voiceId)
+    if (!ok) {
+      toast(localInstall.value?.error || 'Could not install local neural voice.', 'error')
+      return
+    }
+    const label = localVoiceLabel(voiceId)
+    toast(voiceId ? `Local neural voice ready (${label})` : 'Local neural voice ready (Piper + Whisper)', 'success')
+    if (autoStartSeat && !voiceState.liveActive) {
+      await beginLive('seat', true)
+    } else if (voiceState.liveActive && live.activeMode === 'seat') {
+      live.voice = `${label} · local`
+    }
+  } catch (e: any) {
+    toast(e?.message || 'Could not start local voice install.', 'error')
+  }
+}
+
+async function beginLive(chosenMode: LiveMode, forceStart = false) {
+  if (voiceState.dictating) cancelDictation()
+  if (chosenMode === 'seat' && !forceStart && !skippedLocalOffer.value && !voiceState.installing) {
+    const st = voiceState.status || (await refreshVoiceStatus())
+    if (!hasNeuralTtsReady(st)) {
+      localVoiceOffer.value = true
+      return
+    }
+  }
+  localVoiceOffer.value = false
+  localStorage.setItem('ks.voice.liveMode', chosenMode)
+  await startLiveSession({
+    mode: chosenMode,
+    target: { seat: seatId.value, model: model.value, mode: mode.value },
+    agentRunning: running.value,
+    onSeatSend: async (spoken) => {
+      text.value = spoken
+      await nextTick()
+      await send()
+    },
+  })
+}
+
+function toggleQuickLive() {
+  if (voiceState.liveActive || live.phase === 'connecting') {
+    stopLiveSession()
+    return
+  }
+  const last = localStorage.getItem('ks.voice.liveMode') as LiveMode | null
+  if (last === 'seat' || last === 'gemini' || last === 'openai') {
+    void beginLive(last)
+    return
+  }
+  // Default to the user's selected seat loop if no preference saved, or Gemini 4 Live if preferred in settings.
+  const pref = setting('voice.live_provider', 'auto')
+  if (pref === 'gemini' && voiceState.status?.gemini.configured) void beginLive('gemini')
+  else if (pref === 'openai' && voiceState.status?.openai.configured) void beginLive('openai')
+  else void beginLive('seat')
+}
+
+async function switchLiveSeat(id: string) {
+  const chosen = seatById(id)
+  if (!chosen) return
+  if (id !== seatId.value) {
+    await setSeat(id)
+    if (seatId.value !== id) return
+  }
+  if (voiceState.liveActive && live.activeMode === 'seat') {
+    toast(`Switched live voice to ${chosen.name}`, 'success', { duration: 1800 })
+  } else {
+    await beginLive('seat')
+  }
+}
+
+function liveMenu(e: MouseEvent) {
+  void refreshVoiceStatus()
+  const gemReady = !!voiceState.status?.gemini.configured
+  const oaiReady = !!voiceState.status?.openai.configured
+  const seats = usableSeats.value
+  openMenu(e.currentTarget as HTMLElement, [
+    { heading: 'Local seats (this machine)' },
+    ...(seats.length
+      ? seats.map((s): MenuItem => {
+          const isCur = s.id === seatId.value
+          const hint = isCur
+            ? `${modelLabel.value}${s.kind === 'agent' ? ' · ' + MODE_LABEL[mode.value] : ''}${localPackReady.value ? ' · offline neural' : ''}`
+            : s.kind === 'chat'
+              ? 'Local chat model'
+              : localPackReady.value
+                ? 'Local CLI · offline neural'
+                : 'Local CLI'
+          return {
+            label: `Talk to ${s.name}`,
+            icon: 'headphones',
+            hint,
+            checked: live.activeMode === 'seat' && voiceState.liveActive && isCur,
+            disabled: running.value && !isCur,
+            run: () => void switchLiveSeat(s.id),
+          }
+        })
+      : [{ label: 'No local seats installed', disabled: true, run: () => {} } as MenuItem]),
+    { sep: true },
+    { heading: 'Realtime audio APIs' },
+    {
+      label: 'Gemini 4 Live',
+      icon: 'audio-lines',
+      hint: gemReady ? 'Full-duplex · Ready' : 'Needs Gemini key',
+      checked: live.activeMode === 'gemini' && voiceState.liveActive,
+      run: () => void beginLive('gemini'),
+    },
+    {
+      label: 'OpenAI Realtime',
+      icon: 'radio',
+      hint: oaiReady ? 'Full-duplex · Ready' : 'Needs OpenAI key',
+      checked: live.activeMode === 'openai' && voiceState.liveActive,
+      run: () => void beginLive('openai'),
+    },
+    ...(!localPackReady.value
+      ? [
+          { sep: true } as MenuItem,
+          voiceState.installing
+            ? ({
+                label: 'Installing local neural voice…',
+                icon: 'download',
+                hint: `${localInstall.value?.percent || 0}%`,
+                disabled: true,
+                run: () => {},
+              } as MenuItem)
+            : ({
+                label: 'Enable local neural voice',
+                icon: 'download',
+                hint: '1 click · offline (~225 MB)',
+                run: () => void enableLocalVoiceAndStart('', true),
+              } as MenuItem),
+        ]
+      : []),
+    ...(voiceState.liveActive
+      ? [
+          { sep: true } as MenuItem,
+          { label: live.muted ? 'Unmute microphone' : 'Mute microphone', icon: live.muted ? 'mic' : 'mic-off', run: toggleLiveMute } as MenuItem,
+          { label: 'End live voice', icon: 'phone-off', danger: true, run: () => stopLiveSession() } as MenuItem,
+        ]
+      : []),
+    { sep: true },
+    { label: 'Voice & audio settings', icon: 'audio-lines', run: () => openSettings('voice') },
+  ])
+}
+
+function liveVoicePickerMenu(e: MouseEvent) {
+  const ttsPref = setting('voice.tts_engine', 'auto')
+  const effTts = ttsPref === 'auto' ? voiceState.status?.recommended_tts_provider || 'browser' : ttsPref
+  const useLocal = live.activeMode === 'seat' && effTts !== 'gemini' && effTts !== 'openai'
+
+  if (useLocal) {
+    const locals = voiceState.status?.local_pack?.available_voices || []
+    const curLocal = setting('voice.local_voice', 'en_US-lessac-medium')
+    const piperReady = !!voiceState.status?.local_pack?.piper_ready
+    openMenu(e.currentTarget as HTMLElement, [
+      { heading: 'Offline neural voices (Piper)' },
+      ...locals.map(
+        (v): MenuItem => ({
+          label: v.label,
+          hint: v.installed && piperReady ? v.hint || 'Installed' : '1-click download',
+          checked: piperReady && !!v.installed && curLocal === v.id,
+          run: async () => {
+            if (piperReady && v.installed) {
+              await saveSettings({ 'voice.local_voice': v.id, 'voice.tts_engine': 'auto' })
+              await refreshVoiceStatus()
+              live.voice = `${v.label} · local`
+              toast(`Voice set to ${v.label}`, 'success', { duration: 1600 })
+            } else {
+              void enableLocalVoiceAndStart(v.id, false)
+            }
+          },
+        }),
+      ),
+      { sep: true },
+      { label: 'All voice settings', icon: 'audio-lines', run: () => openSettings('voice') },
+    ])
+    return
+  }
+
+  const isOai = live.activeMode === 'openai' || (live.activeMode === 'seat' && effTts === 'openai')
+  const list = isOai ? voiceState.status?.openai_voices || [] : voiceState.status?.gemini_voices || []
+  const key = isOai ? 'voice.openai_voice' : 'voice.gemini_voice'
+  const cur = setting(key, isOai ? 'marin' : 'Kore')
+  openMenu(e.currentTarget as HTMLElement, [
+    { heading: isOai ? 'OpenAI neural voice' : 'Gemini neural voice' },
+    ...list.map(
+      (v): MenuItem => ({
+        label: v.label,
+        hint: v.hint || '',
+        checked: cur === v.id,
+        run: async () => {
+          await saveSettings({ [key]: v.id })
+          if (live.activeMode === 'gemini' || live.activeMode === 'openai') {
+            toast(`Switched voice to ${v.label} — reconnecting…`, 'info', { duration: 2000 })
+            await beginLive(live.activeMode)
+          } else {
+            live.voice = `${isOai ? 'OpenAI' : 'Gemini'} (${v.label})`
+            toast(`Voice set to ${v.label}`, 'success', { duration: 1600 })
+          }
+        },
+      }),
+    ),
+    { sep: true },
+    { label: 'All voice settings', icon: 'audio-lines', run: () => openSettings('voice') },
+  ])
+}
+
+onBeforeUnmount(() => {
+  dictation?.cancel()
+  dictation = null
+})
+
+// ---------------------------------------------------------------- commands from the palette and global keys
+const offs: (() => void)[] = []
+onMounted(() => {
+  offs.push(
+    onAct('thread:new', () => newThread('')),
+    onAct('project:add', () => openProjectPicker('open')),
+    onAct('project:create', () => openProjectPicker('create')),
+    onAct('project:reveal', () => project.value && reveal(project.value.id)),
+    onAct('thread:handoff', () => handoff()),
+    onAct('thread:rename', () => startRename(state.threads.find((t) => t.id === state.threadId))),
+    onAct('changes:toggle', () => toggleWsChanges()),
+    onAct('sidebar:toggle', toggleSide),
+    onAct('composer:focus', focusComposer),
+    onAct('composer:mention', (path: string) => mention(path)),
+    onAct('composer:prefill', (prompt: string) => {
+      if (typeof prompt === 'string') {
+        text.value = prompt
+        focusComposer()
+      }
+    }),
+    onAct('composer:attach', (att: Attachment) => {
+      if (att && att.path && !attachments.value.some((x) => x.path === att.path)) {
+        attachments.value.push(att)
+      }
+      focusComposer()
+    }),
+    onAct('composer:insert', (val: string) => {
+      text.value = text.value ? `${text.value.replace(/\s*$/, '\n\n')}${val}` : val
+      focusComposer()
+    }),
+    onAct('composer:add-code-context', (payload: { clip?: CodeContextClip; focus?: boolean; prompt?: string }) => {
+      if (payload?.clip) addCodeClip(payload.clip)
+      if (payload?.prompt && !text.value.trim()) text.value = payload.prompt
+      if (payload?.focus !== false) focusComposer()
+    }),
+    onAct('voice:dictate', toggleDictation),
+    onAct('voice:handsfree', () => void beginLive('seat')),
+    onAct('voice:live', toggleQuickLive),
+  )
+})
+onBeforeUnmount(() => offs.forEach((f) => f()))
+</script>
+
+<template>
+  <div
+    class="ws"
+    :class="{ 'side-closed': !sideOpen || props.docked, 'side-dragging': sideDragging, docked: props.docked }"
+    :style="{ '--side': !props.docked && sideOpen ? sideW + 'px' : '0px' }"
+  >
+    <!-- ------------------------------------------------------------ sidebar -->
+    <aside v-if="!props.docked" class="side" :inert="!sideOpen">
+      <div class="side-inner">
+        <!-- Top actions: New unassigned chat + Add workspace -->
+        <div class="side-top">
+          <button v-tip.bottom="'New chat (starts unassigned)  ' + kbd('alt+n')" class="btn new-chat-btn grow" @click="newThread('')">
+            <Icon name="new-thread" :size="15" /> New chat
+          </button>
+          <button v-tip.bottom="'Add or create a workspace'" class="icon-btn side-add-btn" aria-label="Add workspace" @click="openProjectPicker('open')">
+            <Icon name="folder-plus" :size="15" />
+          </button>
+        </div>
+
+        <!-- Search filter -->
+        <div class="side-tools">
+          <label class="filter grow">
+            <Icon name="search" :size="13" />
+            <input v-model="filter" type="text" placeholder="Search…" aria-label="Filter chats and workspaces" spellcheck="false" @keydown.esc.stop="filter = ''" />
+            <button v-if="filter" class="icon-btn" aria-label="Clear filter" @click="filter = ''"><Icon name="x" :size="12" /></button>
+          </label>
+        </div>
+
+        <div v-if="state.threadsLoading" class="threads" aria-hidden="true">
+          <div v-for="i in 6" :key="i" class="th-sk"><span class="sk" :style="{ width: 44 + ((i * 31) % 40) + '%' }"></span><span class="sk thin" style="width: 38%"></span></div>
+        </div>
+
+        <!-- Projects + Pinned + General tree view -->
+        <div v-else class="threads">
+          <!-- Pinned projects & chats -->
+          <div v-if="pinnedProjects.length || pinnedThreads.length" class="side-sec">
+            <button type="button" class="sec-head" @click="togglePinnedSection">
+              <span>Pinned</span>
+              <Icon name="chevron" :size="12" class="sec-chev" :class="{ open: pinnedOpen }" />
+            </button>
+            <template v-if="pinnedOpen">
+              <div v-for="p in pinnedProjects" :key="'pp:' + p.id" class="proj-row" :class="{ active: state.projectId === p.id && !state.threadId }" @contextmenu="projectRowMenu($event, p)">
+                <button type="button" class="proj-main" @click="focusProjectFromPinned(p)">
+                  <Icon name="folder" :size="14" class="proj-ic pinned" />
+                  <span class="truncate">{{ p.name }}</span>
+                </button>
+                <div class="row-acts">
+                  <button type="button" class="icon-btn row-act" v-tip="'New chat in ' + p.name" aria-label="New chat in workspace" @click.stop="newThreadInProject(p)">
+                    <Icon name="plus" :size="13" />
+                  </button>
+                  <button type="button" class="icon-btn row-act pinned" v-tip="'Unpin workspace'" aria-label="Unpin workspace" @click.stop="togglePinProject(p)">
+                    <Icon name="unpin" :size="13" />
+                  </button>
+                </div>
+              </div>
+
+              <div v-for="t in pinnedThreads" :key="'pt:' + t.id" class="th compact" :class="{ current: t.id === state.threadId }" @contextmenu="threadMenu($event, t)">
+                <input
+                  v-if="renaming === t.id"
+                  v-model="renameText"
+                  class="field rename"
+                  aria-label="Chat title"
+                  @keydown.enter="commitRename(t)"
+                  @keydown.esc.stop="renaming = ''"
+                  @blur="commitRename(t)"
+                />
+                <button v-else class="th-main single" @click="selectThread(t.id)" @dblclick="startRename(t)">
+                  <span v-if="t.running" class="dot live"></span>
+                  <Icon v-else :name="t.worktree_branch ? 'branch' : 'chat'" :size="13" class="th-ic" :class="{ wt: !!t.worktree_branch }" />
+                  <span class="th-title truncate">{{ t.title || 'New chat' }}</span>
+                </button>
+                <div v-if="renaming !== t.id" class="th-acts">
+                  <button class="icon-btn th-act pinned" v-tip="'Unpin chat'" aria-label="Unpin chat" @click.stop="togglePin(t)">
+                    <Icon name="unpin" :size="13" />
+                  </button>
+                  <button class="icon-btn th-act" aria-label="Chat actions" aria-haspopup="menu" @click.stop="threadMenu($event.currentTarget as HTMLElement, t)">
+                    <Icon name="more" :size="14" />
+                  </button>
+                </div>
+              </div>
+            </template>
+          </div>
+
+          <!-- Unassigned / General chats -->
+          <div v-if="unassignedThreads.length" class="side-sec">
+            <div class="sec-head static">
+              <span>General</span>
+              <span class="grow"></span>
+              <button type="button" class="icon-btn sec-add" v-tip="'New unassigned chat'" aria-label="New general chat" @click="newThread('')">
+                <Icon name="plus" :size="12" />
+              </button>
+            </div>
+            <div v-for="t in unassignedThreads" :key="t.id" class="th compact" :class="{ current: t.id === state.threadId }" @contextmenu="threadMenu($event, t)">
+              <input
+                v-if="renaming === t.id"
+                v-model="renameText"
+                class="field rename"
+                aria-label="Chat title"
+                @keydown.enter="commitRename(t)"
+                @keydown.esc.stop="renaming = ''"
+                @blur="commitRename(t)"
+              />
+              <button v-else class="th-main single" @click="selectThread(t.id)" @dblclick="startRename(t)">
+                <span v-if="t.running" class="dot live"></span>
+                <Icon v-else name="chat" :size="13" class="th-ic" />
+                <span class="th-title truncate">{{ t.title || 'New chat' }}</span>
+              </button>
+              <div v-if="renaming !== t.id" class="th-acts">
+                <button class="icon-btn th-act" :class="{ pinned: t.pinned }" v-tip="t.pinned ? 'Unpin' : 'Pin chat'" :aria-label="t.pinned ? 'Unpin chat' : 'Pin chat'" @click.stop="togglePin(t)">
+                  <Icon :name="t.pinned ? 'unpin' : 'pin'" :size="13" />
+                </button>
+                <button class="icon-btn th-act" aria-label="Chat actions" aria-haspopup="menu" @click.stop="threadMenu($event.currentTarget as HTMLElement, t)">
+                  <Icon name="more" :size="14" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- All Projects (Workspaces) -->
+          <div class="side-sec">
+            <div class="sec-head static">
+              <span>Projects</span>
+              <span class="grow"></span>
+              <button type="button" class="icon-btn sec-add" v-tip="'Add or create workspace'" aria-label="Add workspace" @click="openProjectPicker('open')">
+                <Icon name="plus" :size="12" />
+              </button>
+            </div>
+
+            <div v-for="g in projectGroups" :key="g.project.id" class="proj-group">
+              <div
+                class="proj-row"
+                :class="{ active: state.projectId === g.project.id && !state.threadId }"
+                @contextmenu="projectRowMenu($event, g.project)"
+              >
+                <button type="button" class="proj-main" :aria-expanded="isProjectExpanded(g.project.id)" @click="toggleProjectExpand(g.project.id)">
+                  <Icon :name="isProjectExpanded(g.project.id) ? 'reveal' : 'folder'" :size="14" class="proj-ic" />
+                  <span class="truncate">{{ g.project.name }}</span>
+                  <span v-if="g.hasRunning" class="dot live proj-live"></span>
+                  <span v-else-if="!isProjectExpanded(g.project.id) && g.total" class="proj-cnt num">{{ g.total }}</span>
+                </button>
+                <div class="row-acts">
+                  <button
+                    type="button"
+                    class="icon-btn row-act"
+                    :class="{ pinned: g.project.pinned }"
+                    v-tip="g.project.pinned ? 'Unpin workspace' : 'Pin workspace'"
+                    :aria-label="g.project.pinned ? 'Unpin workspace' : 'Pin workspace'"
+                    @click.stop="togglePinProject(g.project)"
+                  >
+                    <Icon :name="g.project.pinned ? 'unpin' : 'pin'" :size="13" />
+                  </button>
+                  <button type="button" class="icon-btn row-act" v-tip="'New chat in ' + g.project.name" aria-label="New chat in workspace" @click.stop="newThreadInProject(g.project)">
+                    <Icon name="plus" :size="13" />
+                  </button>
+                  <button type="button" class="icon-btn row-act" aria-label="Workspace actions" aria-haspopup="menu" @click.stop="projectRowMenu($event.currentTarget as HTMLElement, g.project)">
+                    <Icon name="more" :size="14" />
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="isProjectExpanded(g.project.id)" class="proj-threads">
+                <div v-for="t in visibleThreadsFor(g)" :key="t.id" class="th nested" :class="{ current: t.id === state.threadId }" @contextmenu="threadMenu($event, t)">
+                  <input
+                    v-if="renaming === t.id"
+                    v-model="renameText"
+                    class="field rename"
+                    aria-label="Chat title"
+                    @keydown.enter="commitRename(t)"
+                    @keydown.esc.stop="renaming = ''"
+                    @blur="commitRename(t)"
+                  />
+                  <button v-else class="th-main single" @click="selectThread(t.id)" @dblclick="startRename(t)">
+                    <span v-if="t.running" class="dot live"></span>
+                    <span class="th-title truncate">{{ t.title || 'New chat' }}</span>
+                  </button>
+                  <Icon v-if="renaming !== t.id && t.worktree_branch" name="branch" :size="13" class="th-wt-ic" />
+                  <div v-if="renaming !== t.id" class="th-acts">
+                    <button class="icon-btn th-act" :class="{ pinned: t.pinned }" v-tip="t.pinned ? 'Unpin' : 'Pin chat'" :aria-label="t.pinned ? 'Unpin chat' : 'Pin chat'" @click.stop="togglePin(t)">
+                      <Icon :name="t.pinned ? 'unpin' : 'pin'" :size="13" />
+                    </button>
+                    <button class="icon-btn th-act" aria-label="Chat actions" aria-haspopup="menu" @click.stop="threadMenu($event.currentTarget as HTMLElement, t)">
+                      <Icon name="more" :size="14" />
+                    </button>
+                  </div>
+                </div>
+                <button
+                  v-if="!filterQuery && g.threads.length > 5 && !showMoreProjects[g.project.id]"
+                  type="button"
+                  class="show-more-btn"
+                  @click="showMoreProjects[g.project.id] = true"
+                >
+                  Show more ({{ g.threads.length - 5 }})
+                </button>
+                <button
+                  v-else-if="!g.threads.length"
+                  type="button"
+                  class="proj-empty-btn"
+                  @click="newThreadInProject(g.project)"
+                >
+                  New chat in {{ g.project.name }}
+                </button>
+              </div>
+            </div>
+
+            <button v-if="!state.projects.length" type="button" class="add-first-proj" @click="openProjectPicker('open')">
+              <Icon name="folder-plus" :size="14" /> Add a project folder
+            </button>
+            <p v-else-if="filter && !projectGroups.length && !unassignedThreads.length && !pinnedThreads.length" class="faint small hint">
+              No chats or projects match "{{ filter }}".
+            </p>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div
+      v-if="!props.docked && sideOpen"
+      class="ws-resize"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize sidebar"
+      tabindex="0"
+      @pointerdown.prevent="startSideResize"
+      @keydown="sideResizeKey"
+      @dblclick="resetSideWidth"
+    ></div>
+
+    <!-- ------------------------------------------------------------ centre -->
+    <section class="center" :class="{ 'center-blank': isBlankCanvas }">
+      <!-- Compact docked header when Chat sits beside the Code editor -->
+      <header v-if="props.docked" class="docked-head">
+        <button
+          type="button"
+          class="docked-th-btn truncate"
+          aria-haspopup="menu"
+          v-tip.bottom="'Switch or start chat thread'"
+          @click="dockedThreadMenu"
+        >
+          <span v-if="running" class="dot live"></span>
+          <Icon v-else name="chat" :size="14" class="docked-ic" />
+          <span class="truncate">{{ thread?.title || 'Agent Chat' }}</span>
+          <Icon name="down" :size="12" class="faint" />
+        </button>
+        <span class="grow"></span>
+        <button
+          v-if="thread && thread.turns > 0"
+          type="button"
+          class="icon-btn"
+          :class="{ 'docked-handoff-hot': overBudget || staleness?.level === 'stale' }"
+          :disabled="running"
+          v-tip.bottom="'Hand off & distill into a fresh thread (' + tokens(thread.ctx_tokens) + ' context)'"
+          aria-label="Hand off thread"
+          @click="handoff()"
+        >
+          <Icon name="handoff" :size="14" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          v-tip.bottom="'New chat in ' + (project?.name || 'General')"
+          aria-label="New chat"
+          @click="newThread(project?.id || '')"
+        >
+          <Icon name="new-thread" :size="14" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          v-tip.bottom="'Open full Workspace view'"
+          aria-label="Expand chat to full workspace"
+          @click="go('workspace')"
+        >
+          <Icon name="maximize" :size="13" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          v-tip.bottom="'Hide chat panel  ' + kbd('mod+l')"
+          aria-label="Hide chat panel"
+          @click="setCodeChat(false)"
+        >
+          <Icon name="x" :size="14" />
+        </button>
+      </header>
+
+      <header v-if="!props.docked && thread && (thread.turns > 0 || thread.worktree_branch)" class="bar">
+        <div class="bar-title">
+          <button
+            type="button"
+            class="pill sm-pill"
+            v-tip.bottom="'Assign or change workspace for this chat'"
+            aria-haspopup="menu"
+            @click="workspacePickerMenu($event, thread)"
+          >
+            <Icon :name="project ? 'folder' : 'chats'" :size="12" />
+            <span class="truncate">{{ project ? project.name : 'No workspace' }}</span>
+            <Icon name="down" :size="11" />
+          </button>
+          <span v-if="thread.worktree_branch" v-tip.bottom="thread.worktree_path" class="chip good"><Icon name="branch" :size="12" /> {{ thread.worktree_branch }}</span>
+          <span v-if="thread.last_model" v-tip.bottom="'Model that ran the last turn'" class="chip">{{ shortModel(thread.last_model) }}</span>
+          <button class="icon-btn" aria-label="Chat actions" aria-haspopup="menu" @click="threadMenu($event.currentTarget as HTMLElement, thread)"><Icon name="more" /></button>
+        </div>
+        <div class="bar-right">
+          <BudgetMeter :thread="thread" />
+          <button v-tip.bottom="'Summarise this thread, promote durable decisions/gotchas to Memory, and continue in a fresh small context'" class="btn sm" :class="{ primary: overBudget || staleness?.level === 'stale' }" :disabled="running" @click="handoff()">
+            <Icon name="handoff" :size="14" /> Hand off
+          </button>
+        </div>
+      </header>
+
+      <!-- Stale context bar (visible in both full Workspace & docked Code+Chat when branch/files/budget drifted) -->
+      <div v-if="showStaleBar && staleness" class="stale-bar" :class="staleness.level" role="status">
+        <Icon name="warn" :size="14" />
+        <span class="stale-msg truncate" v-tip="staleness.reasons.join(' · ')">
+          <strong>{{ staleness.level === 'stale' ? 'Context may be stale:' : 'Heads up:' }}</strong>
+          {{ staleness.reasons[0] }}
+        </span>
+        <button type="button" class="btn sm primary" :disabled="running" @click="handoff()">
+          <Icon name="handoff" :size="12" /> Hand off &amp; distill
+        </button>
+        <button type="button" class="icon-btn" aria-label="Dismiss stale warning" @click="staleDismissed = state.threadId">
+          <Icon name="x" :size="13" />
+        </button>
+      </div>
+
+      <div v-if="!isBlankCanvas" class="stream-wrap">
+        <div ref="scroller" class="stream" @scroll.passive="onScroll">
+          <div class="col">
+            <!-- opening a thread -->
+            <div v-if="loadingThread" class="sk-thread" aria-label="Loading thread" role="status">
+              <span class="sk block u" style="width: 46%; height: 40px"></span>
+              <span class="sk" style="width: 88%"></span><span class="sk" style="width: 94%"></span><span class="sk" style="width: 61%"></span>
+              <span class="sk block" style="height: 64px"></span>
+              <span class="sk" style="width: 82%"></span><span class="sk" style="width: 43%"></span>
+            </div>
+
+            <details v-if="thread?.seed && thread.turns === 0 && !loadingThread" class="seed panel" open>
+              <summary><Icon name="book" /> Handoff brief from the previous thread, sent with your first message</summary>
+              <Markdown :text="thread.seed" :project-id="project?.id || ''" />
+            </details>
+
+            <template v-for="g in groups" :key="g.key">
+              <!-- user -->
+              <div v-if="g.kind === 'user'" class="user" :class="{ 'item-in': g.fresh }">
+                <div class="bubble" @contextmenu="userMenu($event, g.item!)">
+                  <div v-if="g.item!.attachments?.length" class="user-atts">
+                    <template v-for="a in g.item!.attachments" :key="a.id">
+                      <a v-if="a.kind === 'image'" :href="a.url" target="_blank" rel="noopener noreferrer" class="att-thumb">
+                        <img :src="a.url" :alt="a.name" loading="lazy" />
+                      </a>
+                      <video v-else-if="a.kind === 'video'" controls loading="lazy" preload="metadata" width="320" height="180" :src="a.url" class="att-video"></video>
+                      <audio v-else-if="a.kind === 'audio'" controls loading="lazy" preload="metadata" :src="a.url"></audio>
+                      <a v-else :href="a.url" target="_blank" rel="noopener noreferrer" class="chip"><Icon name="paperclip" :size="12" /> {{ a.name }}</a>
+                    </template>
+                  </div>
+                  <span v-if="g.item!.text">{{ g.item!.text }}</span>
+                </div>
+                <div class="user-meta small">
+                  <span v-if="g.item!.route" v-tip="(g.item!.route.reasons || []).join(', ')" class="chip accent">
+                    <Icon name="bolt" :size="12" /> Smart Tier: {{ TIER_LABEL[g.item!.route.tier] }} on {{ shortModel(g.item!.route.model) }}<template v-if="g.item!.route.effort"> · {{ EFFORT_LABEL[g.item!.route.effort] || g.item!.route.effort }}</template>
+                  </span>
+                  <span v-else-if="g.item!.model" class="chip">
+                    {{ shortModel(g.item!.model) }}<template v-if="g.item!.effort"> · {{ EFFORT_LABEL[g.item!.effort] || g.item!.effort }}</template>
+                  </span>
+                  <span
+                    v-if="g.item!.memories?.length"
+                    v-tip="g.item!.memories.map((m: any) => `${m.via ? '[' + m.via + '] ' : ''}${m.title}${m.stale ? ' (STALE)' : ''}`).join('\n')"
+                    class="chip"
+                    :class="{ warn: g.item!.memories.some((m: any) => m.stale) }"
+                  >
+                    <Icon name="memory" :size="12" /> {{ g.item!.memories.length }} memory {{ g.item!.memories.length === 1 ? 'note' : 'notes' }}, {{ tokens(g.item!.memory_tokens) }} tokens
+                  </span>
+                  <button v-tip="'Edit this prompt in a forked thread'" class="icon-btn user-fork-btn" aria-label="Edit and fork" @click="forkFrom(g.item!.seq, false)"><Icon name="fork" :size="12" /></button>
+                </div>
+                <p v-if="g.item!.route?.note" class="route-note small" :class="{ held: g.item!.route.held }">{{ g.item!.route.note }}</p>
+              </div>
+
+              <!-- assistant text -->
+              <div v-else-if="g.kind === 'text'" class="asst" :class="{ 'item-in': g.fresh }" @contextmenu="asstMenu($event, g.item!)">
+                <Markdown :text="g.item!.text" :project-id="project?.id || ''" />
+                <span v-if="g.item!.streaming" class="caret"></span>
+                <div v-else class="asst-actions">
+                  <button
+                    v-tip="voiceState.speaking && voiceState.speakingId === String(g.item!.id || g.item!.seq) ? 'Stop reading' : 'Read reply aloud'"
+                    class="icon-btn"
+                    :class="{ active: voiceState.speaking && voiceState.speakingId === String(g.item!.id || g.item!.seq) }"
+                    :aria-label="voiceState.speaking && voiceState.speakingId === String(g.item!.id || g.item!.seq) ? 'Stop reading' : 'Read reply aloud'"
+                    @click="toggleReadAloud(g.item!)"
+                  >
+                    <Icon :name="voiceState.speaking && voiceState.speakingId === String(g.item!.id || g.item!.seq) ? 'volume-x' : 'volume'" :size="14" />
+                  </button>
+                  <button v-tip="'Copy reply'" class="icon-btn" aria-label="Copy reply" @click="copyText(g.item!.text)"><Icon name="copy" :size="14" /></button>
+                  <button v-tip="'Save to memory'" class="icon-btn" aria-label="Save to memory" @click="saveNote(g.item!.text)"><Icon name="save" :size="14" /></button>
+                </div>
+              </div>
+
+              <!-- thinking -->
+              <details v-else-if="g.kind === 'thinking'" class="think" :class="{ 'item-in': g.fresh }">
+                <summary><Icon name="brain" :size="14" /> {{ g.item!.streaming ? 'Thinking…' : 'Thought' }} <Icon name="chevron" :size="13" class="twist" /></summary>
+                <pre>{{ g.item!.text }}</pre>
+              </details>
+
+              <!-- tools -->
+              <div v-else-if="g.kind === 'tools'" class="tools panel" :class="{ 'item-in': g.fresh }">
+                <div v-for="t in g.tools" :key="t.id" class="tool" :class="t.status">
+                  <button class="tool-row" :aria-expanded="!!t.open" @click="t.open = !t.open" @contextmenu="toolMenu($event, t, g.tools!)">
+                    <span v-if="t.status === 'running'" class="spin st-spin"></span>
+                    <span v-else class="st" :class="t.status"></span>
+                    <span class="tname">{{ t.name }}</span>
+                    <span class="tsum mono truncate">{{ t.summary }}</span>
+                    <span v-if="t.output_tokens" v-tip="'Tokens this result added to context. They are re-sent on every later request in the thread.'" class="ttok num small" :class="{ heavy: t.output_tokens > 4000 }">
+                      +{{ tokens(t.output_tokens) }}
+                    </span>
+                    <Icon name="chevron" :size="14" class="twist" :class="{ open: t.open }" />
+                  </button>
+                  <Transition name="expand">
+                    <div v-if="t.open" class="tool-fold">
+                      <div class="tool-body">
+                        <pre v-if="t.input" class="tin">{{ t.input }}</pre>
+                        <pre v-if="t.output">{{ t.output }}</pre>
+                        <p v-else-if="t.status !== 'running'" class="faint small">No output.</p>
+                      </div>
+                    </div>
+                  </Transition>
+                </div>
+                <div v-if="g.tools!.length > 1 && toolTotal(g.tools!) > 0" class="tools-foot small faint num">
+                  {{ g.tools!.length }} tool calls added about {{ tokens(toolTotal(g.tools!)) }} tokens to context
+                </div>
+              </div>
+
+              <p v-else-if="g.kind === 'status'" class="status small faint">{{ g.item!.text }}</p>
+              <p v-else-if="g.kind === 'error' && g.item!.text === 'Stopped.'" class="stopped small" :class="{ 'item-in': g.fresh }"><Icon name="stop" :size="12" /> You stopped this turn</p>
+              <div v-else-if="g.kind === 'error'" class="err" :class="{ 'item-in': g.fresh }" @contextmenu="openMenu($event, [{ label: 'Copy error', icon: 'copy', run: () => copyText(g.item!.text) }])"><Icon name="warn" /> <span>{{ g.item!.text }}</span></div>
+
+              <!-- end of turn: what it cost -->
+              <div v-else-if="g.kind === 'turn_end'" class="turn small num" :class="{ 'item-in': g.fresh }" @contextmenu="turnMenu($event, g.item!)">
+                <span>{{ shortModel(g.item!.model) }}</span>
+                <span>{{ g.item!.requests }} {{ g.item!.requests === 1 ? 'request' : 'requests' }}</span>
+                <span v-tip="'Read from cache at a fraction of the input price'">{{ tokens(g.item!.usage.cache_read) }} cached</span>
+                <span>{{ tokens(g.item!.usage.input + g.item!.usage.cache_write) }} new in</span>
+                <span>{{ tokens(g.item!.usage.output) }} out</span>
+                <span v-if="g.item!.cost_usd !== undefined" v-tip="'API-equivalent value reported by the CLI. Subscription seats are not billed per token.'">{{ money(g.item!.cost_usd) }}</span>
+                <span>{{ duration(g.item!.duration_ms) }}</span>
+              </div>
+
+              <div v-else-if="g.kind === 'handoff'" class="handoff panel" :class="{ 'item-in': g.fresh }">
+                <div>
+                  <strong>Brief ready.</strong>
+                  <span class="muted"> A fresh thread is set up with it, starting from a near-empty context.</span>
+                  <span v-if="g.item!.promoted_memories?.length" class="handoff-mem small">
+                    <Icon name="memory" :size="12" />
+                    Promoted {{ g.item!.promoted_memories.length }} durable {{ g.item!.promoted_memories.length === 1 ? 'note' : 'notes' }} to
+                    <a href="#memory" @click.prevent="go('memory')">Memory</a>.
+                  </span>
+                </div>
+                <button class="btn primary sm" @click="selectThread(g.item!.thread_id)">Open the fresh thread <Icon name="arrow" :size="14" /></button>
+              </div>
+            </template>
+
+            <!-- live in-flight voice transcript bubbles right inside the same thread -->
+            <div v-if="live.streamingUser" class="user item-in">
+              <div class="bubble">{{ live.streamingUser }}<span class="caret"></span></div>
+              <div class="user-meta small">
+                <span class="chip accent"><Icon name="mic" :size="12" /> Speaking…</span>
+              </div>
+            </div>
+            <div v-if="live.streamingAssistant" class="asst item-in">
+              <Markdown :text="live.streamingAssistant" :project-id="project?.id || ''" />
+              <span class="caret"></span>
+            </div>
+
+            <div v-if="running" class="working" role="status">
+              <KeystoneMark :size="22" motion="seat" />
+              <span class="working-what">{{ stopping ? 'Stopping' : activity }}…</span>
+              <span v-if="elapsed" class="num faint small">{{ elapsed }}</span>
+            </div>
+          </div>
+        </div>
+        <Transition name="rise">
+          <button v-if="!atBottom && items.length" class="jump" @click="scrollDown(true, true)"><Icon name="arrow-down" :size="14" /> {{ running ? 'Follow the agent' : 'Jump to latest' }}</button>
+        </Transition>
+      </div>
+
+      <!-- Blank new-chat hero (centered Codex / Claude feel) -->
+      <div v-if="isBlankCanvas" class="blank-hero view-in">
+        <KeystoneMark :size="34" />
+        <h1>{{ project ? `What should we build in ${project.name}?` : 'What should we build?' }}</h1>
+        <details v-if="thread?.seed && thread.turns === 0" class="seed panel blank-seed" open>
+          <summary><Icon name="book" /> Handoff brief from the previous thread</summary>
+          <Markdown :text="thread.seed" :project-id="project?.id || ''" />
+        </details>
+      </div>
+
+      <!-- composer (centered on blank new chat, bottom-docked once conversation starts) -->
+      <footer class="composer-wrap" :class="{ centered: isBlankCanvas }">
+        <div class="col">
+          <Transition name="rise">
+            <div v-if="route" class="preview small" :class="{ held: route.held }">
+              <Icon name="bolt" :size="13" />
+              <span v-if="route.held">{{ route.note }}</span>
+              <span v-else>
+                Smart Tier will use <strong>{{ shortModel(route.model) }}</strong> ({{ TIER_LABEL[route.tier]?.toLowerCase() }}<template v-if="route.effort"> · {{ (EFFORT_LABEL[route.effort] || route.effort).toLowerCase() }} effort</template>): {{ route.reasons.slice(0, 2).join(', ') }}
+              </span>
+            </div>
+          </Transition>
+          <div v-if="queued.length" class="q-stack">
+            <div v-for="(qm, qi) in queued" :key="qm.id" class="q-item panel small">
+              <span class="chip accent">Queued {{ qi + 1 }}</span>
+              <span class="truncate grow">{{ qm.text || '(attachment)' }}</span>
+              <button v-tip="'Remove from queue'" class="icon-btn" aria-label="Remove queued message" @click="removeQueued(qm.id)"><Icon name="x" :size="13" /></button>
+            </div>
+          </div>
+
+          <div class="composer-stack">
+          <!-- Attached workspace strip (Codex-style: instant assign / switch workspace on start) -->
+          <div v-if="isBlankCanvas || !project" class="ws-dock">
+            <button
+              type="button"
+              class="ws-dock-btn"
+              :class="{ active: !project }"
+              aria-haspopup="menu"
+              @click="workspacePickerMenu($event)"
+            >
+              <Icon :name="project ? 'folder' : 'chats'" :size="14" />
+              <span class="truncate">{{ project ? project.name : 'No workspace' }}</span>
+            </button>
+            <button
+              type="button"
+              class="ws-dock-btn subtle"
+              aria-haspopup="menu"
+              @click="workspacePickerMenu($event)"
+            >
+              <Icon name="folder" :size="13" />
+              <span>{{ project ? 'Change workspace' : 'Choose project' }}</span>
+              <Icon name="down" :size="12" />
+            </button>
+            <span class="grow"></span>
+            <button
+              v-if="project && isBlankCanvas"
+              type="button"
+              class="ws-dock-btn subtle"
+              v-tip="'Start in an isolated git worktree branch'"
+              @click="openWorktreeDialog"
+            >
+              <Icon name="branch" :size="13" /> Worktree
+            </button>
+          </div>
+
+          <div
+            class="composer panel"
+            :class="{ running, drag: dragOver, 'has-ws-dock': isBlankCanvas || !project }"
+            @dragover.prevent="dragOver = true"
+            @dragleave.self="dragOver = false"
+            @drop.prevent="onDropFiles"
+          >
+            <div v-if="codeClips.length || (props.docked && activeCodeTab && !activeCodeAlreadyAttached)" class="clip-bar">
+              <div
+                v-for="(c, ci) in codeClips"
+                :key="c.id"
+                class="code-clip"
+                :class="{ ref: c.linesOnly }"
+                v-tip="clipTooltip(c)"
+              >
+                <button type="button" class="code-clip-main" @click="jumpToClip(c)">
+                  <FileIcon :name="clipFileName(c.path)" :size="13" />
+                  <span class="code-clip-path truncate">{{ c.path }}</span>
+                  <span class="code-clip-lines mono">{{ clipLineLabel(c) }}</span>
+                </button>
+                <button type="button" class="icon-btn code-clip-x" aria-label="Remove code context" @click="codeClips.splice(ci, 1)">
+                  <Icon name="x" :size="11" />
+                </button>
+              </div>
+              <button
+                v-if="props.docked && activeCodeTab && !activeCodeAlreadyAttached"
+                type="button"
+                class="code-clip-add"
+                v-tip="'Attach current open file as context (or highlight lines and press ' + kbd('mod+l') + ')'"
+                @click="attachActiveCodeFile"
+              >
+                <Icon name="plus" :size="11" />
+                <FileIcon :name="activeCodeTab.name" :size="12" />
+                <span class="truncate">{{ activeCodeTab.name }}</span>
+              </button>
+            </div>
+            <div v-if="attachments.length" class="att-bar">
+              <div v-for="(a, idx) in attachments" :key="a.id" class="att-chip">
+                <img v-if="a.kind === 'image'" :src="a.url" :alt="a.name" />
+                <Icon v-else :name="a.kind === 'video' ? 'video' : a.kind === 'audio' ? 'audio' : 'paperclip'" :size="14" />
+                <span class="truncate small">{{ a.name }}</span>
+                <button type="button" class="icon-btn" aria-label="Remove attachment" @click="attachments.splice(idx, 1)"><Icon name="x" :size="12" /></button>
+              </div>
+            </div>
+            <!-- 1-click Local Neural Voice install progress / offer right inside composer -->
+            <div v-if="voiceState.installing || (localInstall?.state === 'failed' && !localPackReady)" class="live-install" :class="localInstall?.state" role="status" aria-live="polite">
+              <div class="live-install-top small">
+                <span v-if="voiceState.installing" class="spin sm"></span>
+                <Icon v-else name="warn" :size="14" />
+                <strong class="truncate">{{ localInstall?.step || 'Installing local neural voice…' }}</strong>
+                <span v-if="localInstall?.detail" class="muted num">{{ localInstall.detail }}</span>
+                <span class="grow"></span>
+                <span v-if="voiceState.installing" class="num faint">{{ localInstall?.percent || 0 }}%</span>
+                <template v-else>
+                  <button type="button" class="btn sm primary" @click="enableLocalVoiceAndStart('', true)">Retry</button>
+                  <button type="button" class="btn sm quiet" @click="skippedLocalOffer = true; beginLive('seat', true)">Use basic OS voice</button>
+                </template>
+              </div>
+              <div v-if="voiceState.installing" class="live-prog-track">
+                <div class="live-prog-fill" :style="{ width: Math.max(4, localInstall?.percent || 4) + '%' }"></div>
+              </div>
+              <p v-else-if="localInstall?.error" class="small live-install-err">{{ localInstall.error }}</p>
+            </div>
+            <div v-else-if="localVoiceOffer && !voiceState.liveActive" class="live-offer" role="status">
+              <Icon name="sparkles" :size="15" />
+              <div class="live-offer-copy grow">
+                <strong class="small">Enable offline neural voice in 1 click?</strong>
+                <span class="small muted">Downloads human-sounding Piper voice + Whisper speech (~225 MB, zero API keys) and starts talking immediately.</span>
+              </div>
+              <button type="button" class="btn sm primary" @click="enableLocalVoiceAndStart('', true)">
+                <Icon name="download" :size="13" /> Enable &amp; talk
+              </button>
+              <button type="button" class="btn sm quiet" @click="skippedLocalOffer = true; localVoiceOffer = false; beginLive('seat', true)">
+                Basic OS voice
+              </button>
+              <button type="button" class="icon-btn" aria-label="Dismiss" @click="localVoiceOffer = false"><Icon name="x" :size="13" /></button>
+            </div>
+
+            <!-- inline Live Voice dock inside this thread's composer -->
+            <div v-if="voiceState.liveActive || live.phase === 'connecting' || live.phase === 'error' || live.pausedForIdle" class="live-dock" :class="[live.phase]" role="status" aria-live="polite">
+              <div class="live-dock-main">
+                <span class="voice-bars live-dock-bars" aria-hidden="true">
+                  <span
+                    v-for="(h, i) in liveBars"
+                    :key="i"
+                    :class="{ out: live.phase === 'speaking', muted: live.muted }"
+                    :style="{ height: h + '%' }"
+                  ></span>
+                </span>
+                <div class="live-dock-info">
+                  <div class="live-dock-top">
+                    <button type="button" class="pill sm-pill" aria-haspopup="menu" @click="liveMenu">
+                      <span class="dot" :class="{ live: voiceState.liveActive && !live.muted, on: live.muted }"></span>
+                      <span>{{ liveModeLabel }}</span>
+                      <Icon name="down" :size="12" />
+                    </button>
+                    <button
+                      v-if="live.voice"
+                      type="button"
+                      class="pill sm-pill"
+                      v-tip="'Switch neural voice'"
+                      aria-haspopup="menu"
+                      @click="liveVoicePickerMenu"
+                    >
+                      <Icon name="volume" :size="12" />
+                      <span class="truncate">{{ live.voice }}</span>
+                      <Icon name="down" :size="12" />
+                    </button>
+                    <span v-if="voiceState.liveActive" class="small faint num">{{ liveElapsedText }}</span>
+                    <span v-if="live.usage.totalTokens > 0" class="small faint num">
+                      {{ tokens(live.usage.totalTokens) }} tok<template v-if="live.usage.cachedTokens > 0"> ({{ tokens(live.usage.cachedTokens) }} cached)</template>
+                    </span>
+                  </div>
+                  <span class="small muted truncate">{{ liveStatusText }}</span>
+                </div>
+                <span class="grow"></span>
+                <div class="live-dock-actions">
+                  <template v-if="voiceState.liveActive">
+                    <button type="button" class="btn sm" :class="{ muted: live.muted }" :aria-pressed="live.muted" @click="toggleLiveMute">
+                      <Icon :name="live.muted ? 'mic-off' : 'mic'" :size="13" /> {{ live.muted ? 'Unmute' : 'Mute' }}
+                    </button>
+                    <button v-if="live.phase === 'speaking' || live.phase === 'thinking'" type="button" class="btn sm" @click="interruptLive">
+                      <Icon name="stop" :size="12" /> Interrupt
+                    </button>
+                    <button type="button" class="btn sm live-end-btn" @click="stopLiveSession()">
+                      <Icon name="phone-off" :size="13" /> End
+                    </button>
+                  </template>
+                  <template v-else>
+                    <button type="button" class="btn sm primary" :disabled="live.phase === 'connecting'" @click="toggleQuickLive">
+                      <span v-if="live.phase === 'connecting'" class="spin sm"></span>
+                      <Icon v-else name="audio-lines" :size="13" /> Reconnect
+                    </button>
+                    <button type="button" class="icon-btn" aria-label="Dismiss" @click="stopLiveSession()"><Icon name="x" :size="14" /></button>
+                  </template>
+                </div>
+              </div>
+              <div v-if="live.error" class="live-dock-err small" role="alert">
+                <Icon name="warn" :size="13" />
+                <span class="grow">{{ live.error }}</span>
+                <button type="button" class="btn sm quiet" @click="openSettings('voice')">Voice settings</button>
+              </div>
+            </div>
+
+            <!-- single-shot dictation strip -->
+            <div v-else-if="voiceState.dictating || voiceState.transcribing" class="voice-strip" role="status" aria-live="polite">
+              <span class="voice-bars" aria-hidden="true">
+                <span v-for="(h, i) in voiceBars" :key="i" :style="{ height: h + '%' }"></span>
+              </span>
+              <span class="voice-strip-text truncate small">
+                <template v-if="voiceState.transcribing">Transcribing speech…</template>
+                <template v-else>{{ voiceState.interimText || 'Listening… click Done or press Alt+M to finish' }}</template>
+              </span>
+              <span class="grow"></span>
+              <button v-if="voiceState.dictating" type="button" class="btn sm primary" @click="toggleDictation"><Icon name="check" :size="12" /> Done</button>
+              <button v-if="voiceState.dictating" type="button" class="btn sm quiet" @click="cancelDictation">Cancel</button>
+            </div>
+            <textarea
+              ref="input"
+              v-model="text"
+              rows="1"
+              :placeholder="live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note / code snippet into this live voice session…' : running ? 'Write a follow-up message to queue while the agent works' : thread?.turns ? 'Reply (paste or drop images/files)' : project ? 'Describe the task or ask a question…' : 'Ask anything, brainstorm, or choose a workspace above…'"
+              aria-label="Message"
+              @keydown="onKey"
+              @paste="onPaste"
+            ></textarea>
+            <input ref="fileInput" type="file" multiple hidden accept="image/*,video/*,audio/*,.pdf,.html,.svg,.txt,.md,.json,.csv" @change="onPickFiles" />
+            <div class="controls">
+              <button v-tip="'Attach image, video, PDF or file'" class="icon-btn" :disabled="uploading" aria-label="Attach file" @click="fileInput?.click()">
+                <span v-if="uploading" class="spin sm"></span><Icon v-else name="paperclip" :size="15" />
+              </button>
+              <button v-tip="'Generate an image with AI (Nano Banana / GPT Image)'" class="icon-btn" aria-label="Generate image" @click="overlays.imageStudio = true">
+                <Icon name="image" :size="15" />
+              </button>
+              <button v-tip="seatLocked ? 'Wait for the current turn to finish before switching agents' : 'Switch local agent for this thread'" class="pill" :disabled="seatLocked || !usableSeats.length" aria-haspopup="menu" @click="seatMenu">
+                <span class="dot" :class="{ on: seat?.installed }"></span>
+                <span class="truncate">{{ seat?.name || 'No agent' }}</span>
+                <Icon name="down" :size="13" />
+              </button>
+              <button class="pill" :class="{ smart: isSmartTier }" :disabled="!seat" aria-haspopup="menu" @click="modelMenu">
+                <Icon v-if="isSmartTier" name="bolt" :size="13" />
+                <span class="truncate">{{ modelLabel }}</span>
+                <Icon name="down" :size="13" />
+              </button>
+              <button
+                v-if="showEffortPicker"
+                v-tip="'Reasoning effort for this model (Smart Tier sets effort automatically per tier)'"
+                class="pill"
+                :class="{ smart: !!effort }"
+                :disabled="!seat"
+                aria-haspopup="menu"
+                @click="effortMenu"
+              >
+                <Icon name="brain" :size="13" />
+                <span class="truncate">{{ effort ? effortLabel : 'Effort' }}</span>
+                <Icon name="down" :size="13" />
+              </button>
+              <button v-if="isAgent" class="pill" :class="{ risky: mode === 'full' }" aria-haspopup="menu" @click="modeMenu">
+                <span class="truncate">{{ MODE_LABEL[mode] }}</span>
+                <Icon name="down" :size="13" />
+              </button>
+              <button v-if="isAgent && project" v-tip="'Insert a default skill workflow (deslop, diff review, testing guide, changelog)'" class="pill" aria-haspopup="menu" @click="skillsMenu">
+                <Icon name="sparkles" :size="13" />
+                <span class="truncate">Skills</span>
+                <Icon name="down" :size="13" />
+              </button>
+              <span class="grow"></span>
+              <button
+                v-tip="(voiceState.dictating ? 'Finish dictation  ' : 'Dictate message  ') + kbd('alt+m')"
+                class="icon-btn voice-mic-btn"
+                :class="{ active: voiceState.dictating, busy: voiceState.transcribing }"
+                :aria-label="voiceState.dictating ? 'Finish dictation' : 'Dictate message'"
+                :aria-pressed="voiceState.dictating"
+                :disabled="voiceState.transcribing"
+                @click="toggleDictation"
+              >
+                <span v-if="voiceState.transcribing" class="spin sm"></span>
+                <Icon v-else :name="voiceState.dictating ? 'mic-off' : 'mic'" :size="15" />
+              </button>
+              <button
+                v-tip="'Start or switch Live Voice right inside this thread  ' + kbd('alt+v')"
+                class="pill voice-live-pill"
+                :class="{ active: voiceState.liveActive }"
+                aria-haspopup="menu"
+                :aria-pressed="voiceState.liveActive"
+                @click="liveMenu"
+              >
+                <span v-if="voiceState.liveActive" class="dot live"></span>
+                <Icon v-else name="audio-lines" :size="13" />
+                <span class="truncate">{{ voiceState.liveActive ? liveModeLabel : 'Live voice' }}</span>
+                <Icon name="down" :size="12" />
+              </button>
+              <span v-if="!running && text" class="hint-keys faint small"><kbd>Enter</kbd> send <kbd>Shift</kbd><kbd>Enter</kbd> new line</span>
+              <template v-if="running">
+                <button v-if="text.trim() || attachments.length || codeClips.length" class="btn sm" :class="{ busy: queueing }" :disabled="queueing" @click="send">
+                  <Icon name="list-plus" :size="13" /> Queue
+                </button>
+                <button class="btn stop" :class="{ busy: stopping }" :disabled="stopping" @click="stop">
+                  <span v-if="stopping" class="spin"></span><Icon v-else name="stop" :size="13" /> Stop <kbd v-if="!stopping">Esc</kbd>
+                </button>
+              </template>
+              <button v-else class="btn primary" :class="{ busy: sending }" :disabled="(!text.trim() && !attachments.length && !codeClips.length) || sending || !seat" @click="send">
+                <span v-if="sending" class="spin"></span><Icon v-else name="send" /> Send
+              </button>
+            </div>
+          </div>
+          </div>
+
+          <!-- Starter prompt chips under centered blank composer -->
+          <div v-if="isBlankCanvas && !thread?.seed" class="starter-pills">
+            <button v-for="s in activeStarters" :key="s.label" type="button" class="starter-pill" @click="useStarter(s.prompt)">
+              {{ s.label }}
+            </button>
+          </div>
+
+          <p v-if="!usableSeats.length" class="small warn-text">
+            No agent CLI was found on this machine. <a href="#settings/seats" @click.prevent="openSettings('seats')">Check seats</a>
+          </p>
+          <p v-else-if="mode === 'full' && isAgent" class="small warn-text">Full access lets the agent run any command without asking. Use it only in folders you can restore.</p>
+        </div>
+      </footer>
+    </section>
+
+    <!-- New Git Worktree Thread native <dialog> -->
+    <dialog ref="wtDlg" class="wt-dlg" closedby="any" aria-labelledby="wt-title">
+      <div class="wt-head">
+        <h1 id="wt-title">New thread in isolated git worktree</h1>
+        <button type="button" class="icon-btn" aria-label="Close" @click="wtDlg?.close()"><Icon name="x" :size="16" /></button>
+      </div>
+      <div class="wt-body">
+        <p class="small muted">Creates a sibling git worktree on its own branch so this thread can edit, build, and test in parallel without touching your main checkout.</p>
+        <label class="small">Branch name</label>
+        <input v-model="wtBranch" class="field mono" placeholder="feature/my-task" autofocus @keydown.enter="createWorktreeThread" />
+        <label class="small">Base branch or commit (optional)</label>
+        <input v-model="wtBase" class="field mono" placeholder="main (leave blank for current HEAD)" @keydown.enter="createWorktreeThread" />
+        <div class="wt-foot">
+          <button type="button" class="btn quiet" @click="wtDlg?.close()">Cancel</button>
+          <button type="button" class="btn primary" :disabled="!wtBranch.trim() || wtBusy" :class="{ busy: wtBusy }" @click="createWorktreeThread">
+            <span v-if="wtBusy" class="spin"></span>Create worktree thread
+          </button>
+        </div>
+      </div>
+    </dialog>
+  </div>
+</template>
+
+<style scoped>
+.ws {
+  container: ws / inline-size;
+  --side: 268px;
+  position: relative;
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+.ws.side-closed {
+  --side: 0px;
+}
+.ws.side-dragging {
+  user-select: none;
+}
+.grow {
+  flex: 1;
+}
+
+/* sidebar */
+.side {
+  position: relative;
+  flex: none;
+  width: min(var(--side), 38cqi);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  transition:
+    width var(--panel-dur) var(--panel-ease),
+    border-right-color var(--panel-dur) var(--panel-ease);
+}
+.ws.side-dragging .side,
+.ws.side-dragging .side-inner {
+  transition: none;
+}
+.side-closed .side {
+  border-right-color: transparent;
+}
+.ws-resize {
+  position: relative;
+  flex: none;
+  width: 7px;
+  margin: 0 -4px 0 -3px;
+  z-index: 25;
+  cursor: col-resize;
+}
+.ws-resize:hover,
+.ws-resize:focus-visible,
+.ws.side-dragging .ws-resize {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  outline: 0;
+}
+.side-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(var(--side), 38cqi);
+  max-width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 12px 10px;
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity var(--panel-dur) var(--panel-ease),
+    transform var(--panel-dur) var(--panel-ease);
+}
+.side-closed .side-inner {
+  opacity: 0;
+  transform: translateX(-10px);
+}
+.side-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.new-chat-btn {
+  height: 34px;
+  justify-content: flex-start;
+  padding: 0 11px;
+  gap: 8px;
+  background: var(--raised);
+  border-color: var(--line);
+  font-weight: 600;
+}
+.new-chat-btn:hover {
+  border-color: var(--line-strong);
+  background: var(--hover);
+}
+.side-add-btn {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--raised);
+  flex: none;
+}
+.side-add-btn:hover {
+  border-color: var(--line-strong);
+  background: var(--hover);
+}
+.side-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 4px 0 9px;
+  border-radius: var(--r-md);
+  background: var(--sunken);
+  color: var(--ink-3);
+}
+.filter input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.filter:focus-within {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.filter .icon-btn {
+  width: 22px;
+  height: 22px;
+}
+.threads {
+  position: relative;
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 -4px;
+  padding: 0 4px 12px;
+}
+.side-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 8px;
+}
+.side-sec:first-child {
+  margin-top: 2px;
+}
+.sec-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-align: left;
+  cursor: pointer;
+}
+.sec-head:not(.static):hover {
+  color: var(--ink-2);
+  background: var(--hover);
+}
+.sec-head.static {
+  cursor: default;
+}
+.sec-chev {
+  transition: transform var(--t-fast) var(--ease-out);
+}
+.sec-chev.open {
+  transform: rotate(90deg);
+}
+.sec-add {
+  width: 20px;
+  height: 20px;
+  color: var(--ink-3);
+}
+.sec-add:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.proj-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 2px;
+}
+.proj-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--r-md);
+  transition: background-color var(--t-fast) ease;
+}
+.proj-row:hover {
+  background: var(--hover);
+}
+.proj-row.active {
+  background: var(--selected);
+}
+.proj-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 31px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.proj-row:hover .proj-main {
+  padding-right: 76px;
+}
+.proj-ic {
+  color: var(--ink-3);
+  flex: none;
+}
+.proj-ic.pinned {
+  color: var(--accent-strong);
+}
+.proj-live {
+  width: 6px;
+  height: 6px;
+  flex: none;
+}
+.proj-cnt {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--ink-3);
+  font-weight: 500;
+}
+.proj-row:hover .proj-cnt {
+  display: none;
+}
+.row-acts,
+.th-acts {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  translate: 0 -50%;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-fast) ease;
+}
+.proj-row:hover .row-acts,
+.proj-row:focus-within .row-acts,
+.th:hover .th-acts,
+.th:focus-within .th-acts {
+  opacity: 1;
+  pointer-events: auto;
+}
+.row-act,
+.th-act {
+  width: 22px;
+  height: 22px;
+  color: var(--ink-3);
+}
+.row-act:hover,
+.th-act:hover {
+  color: var(--ink);
+  background: var(--line);
+}
+.row-act.pinned,
+.th-act.pinned {
+  color: var(--accent-strong);
+}
+.proj-threads {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-bottom: 4px;
+}
+.show-more-btn,
+.proj-empty-btn {
+  display: block;
+  width: 100%;
+  padding: 5px 10px 5px 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.show-more-btn:hover,
+.proj-empty-btn:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.add-first-proj {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.add-first-proj:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+  background: var(--hover);
+}
+.th {
+  position: relative;
+  border-radius: var(--r-md);
+  transition: background-color var(--t-fast) ease;
+}
+.th:hover {
+  background: var(--hover);
+}
+.th.current {
+  background: var(--selected);
+}
+.th::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  transform: scaleY(0);
+  transition: transform var(--t-med) var(--ease-spring);
+}
+.th.current::before {
+  transform: scaleY(1);
+}
+.th-main {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr);
+  gap: 1px 8px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 26px 6px 10px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.th-main.single {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 26px 0 10px;
+}
+.th.nested .th-main.single {
+  padding-left: 28px;
+}
+.th:hover .th-main {
+  padding-right: 52px;
+}
+.th-ic {
+  color: var(--ink-3);
+  flex: none;
+}
+.th-ic.wt,
+.th-wt-ic {
+  color: var(--series-1);
+}
+.th-wt-ic {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  translate: 0 -50%;
+  pointer-events: none;
+}
+.th:hover .th-wt-ic {
+  opacity: 0;
+}
+.th-title {
+  font-weight: 500;
+  font-size: 13px;
+  color: var(--ink);
+}
+.th.current .th-title {
+  font-weight: 600;
+}
+.th-meta {
+  grid-column: 2;
+  font-size: 11.5px;
+}
+.rename {
+  width: 100%;
+  margin: 4px 0;
+}
+.th-sk {
+  display: grid;
+  gap: 7px;
+  padding: 10px 10px 9px 26px;
+}
+.sk.thin {
+  height: 9px;
+}
+.hint {
+  padding: 10px;
+}
+
+/* centre */
+.center {
+  container: ws-center / inline-size;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.center.center-blank {
+  justify-content: center;
+  padding-bottom: 7vh;
+}
+.blank-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px 18px;
+  text-align: center;
+}
+.blank-hero h1 {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  max-width: 28ch;
+}
+.blank-seed {
+  width: 100%;
+  max-width: 720px;
+  text-align: left;
+  margin-top: 8px;
+}
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 6px 18px 6px 14px;
+  border-bottom: 1px solid var(--line);
+  min-height: 40px;
+}
+.bar-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.bar-title h2 {
+  font-size: 15px;
+  font-variation-settings: 'wdth' 100;
+}
+.bar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.btn.quiet.on {
+  background: var(--selected);
+  color: var(--ink);
+}
+.stream-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.stream {
+  height: 100%;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 22px 20px 12px;
+}
+.col {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.jump {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  translate: -50% 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 15px;
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.jump:hover {
+  border-color: var(--ink-3);
+}
+.sk-thread {
+  display: grid;
+  gap: 12px;
+  padding-top: 8px;
+}
+.sk-thread .u {
+  justify-self: end;
+  border-radius: 14px 14px 4px 14px;
+}
+.blank {
+  margin: 8vh 0 0;
+  display: grid;
+  gap: 8px;
+  max-width: 62ch;
+}
+.blank h2 {
+  font-size: 22px;
+}
+.starters {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+}
+.starter {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--t-fast) ease,
+    background-color var(--t-fast) ease,
+    transform var(--t-fast) ease;
+}
+.starter:hover {
+  border-color: var(--line-strong);
+  background: var(--raised);
+  transform: translateX(2px);
+}
+.welcome {
+  margin: 12vh auto 0;
+  max-width: 580px;
+  padding: 0 24px;
+  display: grid;
+  gap: 14px;
+  justify-items: start;
+}
+.lockup {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 10px;
+}
+/* The wordmark: heavy, wide grotesque, set tight, as in the brand sheet. */
+.wordmark {
+  font-size: 34px;
+  font-weight: 900;
+  font-variation-settings: 'wdth' 125;
+  letter-spacing: -0.035em;
+  text-transform: uppercase;
+  line-height: 1;
+  /* starts as the start-up mark fades, so the lockup completes in one movement */
+  animation: wordmark-in 520ms var(--ease-out) 640ms both;
+}
+@keyframes wordmark-in {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+}
+.seat-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.welcome-cta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.btn.lg {
+  height: 38px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+.user {
+  align-self: flex-end;
+  max-width: 86%;
+  display: grid;
+  gap: 5px;
+  justify-items: end;
+  margin-top: 8px;
+}
+.bubble {
+  padding: 9px 13px;
+  border-radius: 14px 14px 4px 14px;
+  background: var(--inverse);
+  color: var(--on-inverse);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bubble::selection {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.user-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  justify-content: flex-end;
+}
+.route-note {
+  color: var(--ink-2);
+  max-width: 60ch;
+  text-align: right;
+}
+.route-note.held {
+  color: var(--warn);
+}
+.asst {
+  position: relative;
+  padding-right: 62px;
+  overflow-wrap: anywhere;
+}
+.asst-actions {
+  position: absolute;
+  top: -4px;
+  right: 0;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--t-fast) ease;
+}
+.asst:hover .asst-actions,
+.asst-actions:focus-within {
+  opacity: 1;
+}
+.caret {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  background: var(--accent);
+  vertical-align: text-bottom;
+  clip-path: polygon(0 0, 100% 0, 78% 100%, 22% 100%);
+  animation: pulse 1s steps(2) infinite;
+}
+.think summary,
+.seed summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  list-style: none;
+}
+.think summary::-webkit-details-marker {
+  display: none;
+}
+.twist {
+  color: var(--ink-3);
+  transition: transform var(--t-med) var(--ease-out);
+}
+.twist.open,
+.think[open] .twist {
+  transform: rotate(90deg);
+}
+.think pre {
+  margin: 6px 0 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--line-strong);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  font-family: var(--font);
+  font-size: 13px;
+}
+.seed {
+  padding: 12px 14px;
+  display: grid;
+  gap: 10px;
+}
+
+.tools {
+  background: var(--surface);
+  overflow: hidden;
+}
+.tool + .tool {
+  border-top: 1px solid var(--line);
+}
+.tool-row {
+  display: grid;
+  grid-template-columns: 12px auto minmax(0, 1fr) auto 14px;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 6px 10px 6px 12px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--t-fast) ease;
+}
+.tool-row:hover {
+  background: var(--hover);
+}
+.st {
+  width: 8px;
+  height: 8px;
+  margin: 0 2px;
+  border-radius: 2px;
+  background: var(--ink-3);
+}
+.st.ok {
+  background: var(--good);
+}
+.st.error {
+  background: var(--bad);
+}
+.st-spin {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+  color: var(--accent);
+}
+.tname {
+  font-weight: 700;
+  font-size: 12.5px;
+}
+.tsum {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+.ttok {
+  color: var(--ink-3);
+}
+.ttok.heavy {
+  color: var(--warn);
+  font-weight: 700;
+}
+/* open and close by animating the row track, so the height is never guessed */
+.tool-fold {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.tool-fold > .tool-body {
+  min-height: 0;
+  overflow: hidden;
+}
+.expand-enter-active,
+.expand-leave-active {
+  transition:
+    grid-template-rows var(--t-med) var(--ease-out),
+    opacity var(--t-med) ease;
+}
+.expand-enter-from,
+.expand-leave-to {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+.tool-body {
+  padding: 0 12px 0 33px;
+  display: grid;
+  gap: 6px;
+}
+.tool-body > :first-child {
+  margin-top: 2px;
+}
+.tool-body > :last-child {
+  margin-bottom: 10px;
+}
+.tool-body pre {
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--code-bg);
+  border-radius: var(--r-sm);
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.tool-body .tin {
+  color: var(--ink-2);
+}
+.tools-foot {
+  padding: 5px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--sunken);
+}
+.status {
+  text-align: center;
+}
+.err {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  background: var(--bad-wash);
+  color: var(--bad);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.err .icon {
+  margin-top: 3px;
+}
+.stopped {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-2);
+  font-weight: 600;
+}
+.turn {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  color: var(--ink-3);
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--line);
+}
+.handoff {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-color: var(--accent);
+  background: var(--accent-wash);
+}
+.working {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.working-what {
+  font-weight: 600;
+}
+
+.composer-wrap {
+  padding: 6px 20px 16px;
+  overflow: hidden;
+  scrollbar-gutter: stable;
+}
+.composer-wrap.centered {
+  padding: 0 24px 16px;
+}
+.composer-wrap.centered .col {
+  max-width: 740px;
+}
+.composer-wrap .col {
+  gap: 6px;
+  min-width: 0;
+}
+.composer-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+/* Codex-style workspace strip docked seamlessly onto the composer */
+.ws-dock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 4px;
+  min-width: 0;
+  padding: 5px 8px 11px;
+  margin-bottom: -8px;
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  border-radius: var(--r-lg) var(--r-lg) 0 0;
+  background: var(--surface);
+}
+.ws-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  min-width: 0;
+  max-width: min(220px, 100%);
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.ws-dock-btn:hover {
+  background: var(--hover);
+}
+.ws-dock-btn.subtle {
+  color: var(--ink-3);
+  font-weight: 500;
+}
+.ws-dock-btn.subtle:hover {
+  color: var(--ink);
+}
+.composer.has-ws-dock {
+  position: relative;
+  z-index: 1;
+}
+.starter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.starter-pill {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color var(--t-fast) ease,
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.starter-pill:hover {
+  border-color: var(--line-strong);
+  background: var(--raised);
+  color: var(--ink);
+}
+.preview {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+  padding: 0 4px;
+}
+.preview.held {
+  color: var(--warn);
+}
+.composer {
+  background: var(--raised);
+  border-color: var(--line-strong);
+  padding: 10px 10px 8px;
+  transition:
+    border-color var(--t-fast) ease,
+    box-shadow var(--t-fast) ease;
+}
+.composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.composer textarea {
+  display: block;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  padding: 4px 6px 8px;
+  line-height: 1.5;
+  max-height: 260px;
+}
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  max-width: 200px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-color var(--t-fast) ease,
+    background-color var(--t-fast) ease;
+}
+.pill:hover:not(:disabled) {
+  border-color: var(--ink-3);
+}
+.pill:disabled {
+  cursor: default;
+  color: var(--ink-2);
+}
+.pill > .icon:last-child {
+  color: var(--ink-3);
+}
+.pill.smart > .icon:first-child {
+  color: var(--accent-strong);
+}
+.pill.risky {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.hint-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+}
+.hint-keys kbd {
+  height: 18px;
+  min-width: 18px;
+  font-size: 10.5px;
+}
+.btn.stop kbd {
+  margin-left: 2px;
+}
+.warn-text {
+  color: var(--warn);
+  padding: 0 4px;
+}
+
+/* changes drawer */
+.changes {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+  animation: drawer-in var(--t-slow) var(--ease-out) both;
+}
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+}
+.resize {
+  position: absolute;
+  left: -4px;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  z-index: 5;
+  cursor: col-resize;
+}
+.resize::after {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity var(--t-fast) ease;
+}
+.resize:hover::after,
+.resize:focus-visible::after,
+.dragging .resize::after {
+  opacity: 1;
+}
+.resize:focus-visible {
+  outline: none;
+}
+.changes header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  min-height: 52px;
+}
+.turning {
+  animation: spin 800ms linear infinite;
+}
+.pad {
+  padding: 12px;
+}
+.sk-files {
+  display: grid;
+  gap: 12px;
+  padding: 14px 12px;
+}
+.clean {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 48px 20px;
+  text-align: center;
+  color: var(--good);
+}
+.clean strong {
+  color: var(--ink);
+}
+.files {
+  max-height: 34%;
+  overflow-y: auto;
+  padding: 4px;
+  flex: none;
+}
+.file {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+  transition: background-color var(--t-fast) ease;
+}
+.file:hover {
+  background: var(--hover);
+}
+.file.current {
+  background: var(--selected);
+}
+.fstate {
+  font-weight: 800;
+  font-size: 11px;
+  color: var(--warn);
+}
+.fstate.untracked,
+.fstate.added {
+  color: var(--good);
+}
+.fstate.deleted {
+  color: var(--bad);
+}
+.plus {
+  color: var(--good);
+}
+.minus {
+  color: var(--bad);
+}
+.diff {
+  flex: 1;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  padding: 6px 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.dl {
+  padding: 0 12px;
+  white-space: pre;
+}
+.diff-inner {
+  display: grid;
+  min-width: max-content;
+}
+.dl.add {
+  background: var(--good-wash);
+}
+.dl.del {
+  background: var(--bad-wash);
+}
+.dl.hunk {
+  color: var(--series-1);
+}
+.dl.meta {
+  color: var(--ink-3);
+}
+.composer.drag {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.att-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px 0;
+}
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 3px 6px 3px 4px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--sunken);
+}
+.att-chip img {
+  width: 26px;
+  height: 26px;
+  object-fit: cover;
+  border-radius: 3px;
+}
+.user-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.att-thumb img {
+  display: block;
+  max-width: 220px;
+  max-height: 160px;
+  object-fit: cover;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+}
+.att-video {
+  max-width: 320px;
+  height: auto;
+  border-radius: var(--r-sm);
+}
+.new-row {
+  display: flex;
+  gap: 5px;
+  margin: 2px 0 4px;
+}
+.new-row .btn.new {
+  margin: 0;
+}
+.wt-btn {
+  flex: none;
+  padding: 0 9px;
+}
+.q-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.q-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+}
+.user-fork-btn {
+  width: 22px;
+  height: 22px;
+  opacity: 0.55;
+}
+.user-fork-btn:hover {
+  opacity: 1;
+}
+.cmt-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--accent-wash);
+}
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--r-sm);
+}
+.file-row:hover {
+  background: var(--hover);
+}
+.file-row .file {
+  flex: 1;
+  min-width: 0;
+}
+.file-acts {
+  display: flex;
+  gap: 1px;
+  padding-right: 4px;
+  opacity: 0.4;
+}
+.file-row:hover .file-acts {
+  opacity: 1;
+}
+.staged-tag {
+  font-size: 10.5px;
+  padding: 0 5px;
+}
+.dl {
+  display: flex;
+  gap: 8px;
+}
+.dl.commentable {
+  cursor: pointer;
+}
+.dl.commentable:hover {
+  filter: brightness(1.08);
+}
+.dl-no {
+  flex: none;
+  width: 34px;
+  text-align: right;
+  color: var(--ink-3);
+  user-select: none;
+}
+.dl-txt {
+  white-space: pre;
+}
+.dl-cmt {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  font-family: var(--sans);
+}
+.git-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-top: 1px solid var(--line);
+  background: var(--page);
+}
+.git-commit-row,
+.git-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pr-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.wt-dlg {
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--ink);
+  width: min(440px, 92vw);
+  box-shadow: var(--shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.45));
+}
+.wt-dlg:modal {
+  overscroll-behavior: contain;
+}
+.wt-dlg::backdrop {
+  background: rgba(8, 10, 14, 0.65);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.wt-dlg[open] {
+  display: flex;
+  flex-direction: column;
+}
+.wt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 14px 12px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.wt-head h1 {
+  font-size: 16px;
+  margin: 0;
+}
+.wt-body {
+  padding: 16px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wt-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+@media (max-width: 900px) {
+  .ws {
+    --side: 220px;
+  }
+  .side-inner {
+    width: 220px;
+  }
+  .hint-keys {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .side,
+  .side-inner {
+    transition: none;
+  }
+  .wordmark {
+    animation: none;
+  }
+  .starter:hover {
+    transform: none;
+  }
+  .expand-enter-active,
+  .expand-leave-active {
+    transition: none;
+  }
+}
+
+/* voice controls in Workspace composer & stream */
+.asst-actions .icon-btn.active {
+  color: var(--accent-strong);
+  background: var(--accent-wash);
+}
+.voice-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--r-md);
+  background: var(--accent-wash);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+.voice-strip-text {
+  color: var(--ink);
+  min-width: 0;
+}
+.voice-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 16px;
+  flex: none;
+}
+.voice-bars span {
+  width: 3px;
+  min-height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: height 75ms linear;
+}
+.voice-mic-btn.active {
+  color: var(--accent-strong);
+  background: var(--accent-wash);
+}
+.voice-live-pill.active {
+  color: var(--accent-strong);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-wash);
+}
+.live-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--r-md);
+  background: var(--page);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--line));
+}
+.live-dock.speaking {
+  border-color: color-mix(in srgb, var(--good) 45%, var(--line));
+}
+.live-dock.muted {
+  border-color: var(--line);
+}
+.live-dock-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.live-dock-bars {
+  height: 22px;
+  gap: 3px;
+}
+.live-dock-bars span.out {
+  background: var(--good);
+}
+.live-dock-bars span.muted {
+  background: var(--line-strong);
+}
+.live-dock-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.live-dock-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sm-pill {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.live-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.live-dock-actions .btn.muted {
+  color: var(--warn);
+  background: var(--warn-wash);
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+}
+.live-end-btn {
+  background: var(--bad);
+  border-color: var(--bad);
+  color: #fff;
+}
+.live-dock-err {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--bad-wash);
+  color: var(--bad);
+}
+.live-install,
+.live-offer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--r-md);
+  background: var(--accent-wash);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+}
+.live-install.failed {
+  background: var(--bad-wash);
+  border-color: color-mix(in srgb, var(--bad) 35%, var(--line));
+}
+.live-install-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.live-prog-track {
+  height: 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+  overflow: hidden;
+}
+.live-prog-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 220ms ease;
+}
+.live-install-err {
+  margin: 0;
+  color: var(--bad);
+}
+.live-offer {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.live-offer > svg {
+  flex: none;
+  color: var(--accent-strong);
+}
+.live-offer-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 200px;
+}
+/* ---- Docked Chat mode (beside Code editor) ---- */
+.docked-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 38px;
+  padding: 0 8px 0 10px;
+  background: var(--page);
+  border-bottom: 1px solid var(--line);
+}
+.docked-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 96px);
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.docked-th-btn:hover {
+  background: var(--hover);
+}
+.docked-ic {
+  color: var(--accent-strong);
+  flex: none;
+}
+.docked-handoff-hot {
+  color: var(--warn);
+}
+.stale-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  background: var(--warn-wash);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.stale-bar > .icon {
+  color: var(--warn);
+  flex: none;
+}
+.stale-msg {
+  flex: 1;
+  min-width: 0;
+}
+.handoff-mem {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  color: var(--accent-strong);
+}
+.handoff-mem a {
+  color: inherit;
+  text-decoration: underline;
+}
+.ws.docked .center.center-blank {
+  justify-content: flex-start;
+  padding-bottom: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ws.docked .docked-head {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  flex: none;
+}
+.ws.docked .center.center-blank .blank-hero {
+  margin-top: auto;
+}
+.ws.docked .center.center-blank .composer-wrap.centered {
+  margin-bottom: auto;
+  padding: 0 10px 16px;
+}
+.ws.docked .blank-hero {
+  gap: 6px;
+  padding: 10px 14px 8px;
+}
+.ws.docked .blank-hero h1 {
+  font-size: 17px;
+}
+.ws.docked .stream {
+  padding: 14px 12px 10px;
+}
+.ws.docked .composer-wrap {
+  padding: 6px 10px 10px;
+}
+.ws.docked .hint-keys {
+  display: none;
+}
+.ws.docked .controls {
+  gap: 4px;
+}
+.ws.docked .starters {
+  gap: 6px;
+  padding: 0 10px;
+}
+/* ---- Code context chips inside composer ---- */
+.clip-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 2px 8px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 6px;
+}
+.code-clip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 3px 0 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--sunken));
+  color: var(--ink);
+  font-size: 11.5px;
+  gap: 2px;
+}
+.code-clip.ref {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background: var(--sunken);
+}
+.code-clip.ref .code-clip-lines {
+  background: var(--hover);
+  color: var(--ink-2);
+}
+.code-clip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.code-clip-path {
+  max-width: 180px;
+  font-weight: 500;
+}
+.code-clip-lines {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.code-clip-x {
+  width: 18px;
+  height: 18px;
+  color: var(--ink-3);
+}
+.code-clip-x:hover {
+  color: var(--ink);
+}
+.code-clip-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  max-width: 190px;
+  padding: 0 8px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition:
+    color var(--t-fast) ease,
+    border-color var(--t-fast) ease,
+    background-color var(--t-fast) ease;
+}
+.code-clip-add:hover {
+  color: var(--ink);
+  border-color: var(--accent);
+  background: var(--hover);
+}
+@container ws-center (inline-size < 540px) {
+  .bar {
+    padding: 6px 10px;
+    gap: 6px 10px;
+  }
+  .stream {
+    padding: 14px 12px 10px;
+  }
+  .composer-wrap {
+    padding: 6px 10px 10px;
+  }
+  .composer-wrap.centered {
+    padding: 0 10px;
+  }
+  .hint-keys {
+    display: none;
+  }
+  .controls {
+    gap: 4px;
+  }
+  .handoff {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .stale-bar {
+    flex-wrap: wrap;
+    padding: 6px 10px;
+  }
+  .blank-hero h1 {
+    font-size: 20px;
+  }
+}
+</style>

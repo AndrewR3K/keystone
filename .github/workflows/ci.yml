@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Typecheck & build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+  workspace:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Build UI for rust-embed
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - name: Test keystone-core
+        run: cargo test -p keystone-core
+      - name: Check CLI & Desktop shell
+        run: |
+          cargo check -p keystone -p keystone-desktop
+          node scripts/generate-update-manifest.mjs --help
+      - name: Rehearse Microsoft Artifact Signing configuration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/release/configure-signing.ps1 -Directory "$env:RUNNER_TEMP/keystone-sign-check" -Rehearse

@@ -1,0 +1,484 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { go, project, state } from '../store'
+import {
+  ALL_RIGHT_TABS,
+  act,
+  closeRightTab,
+  kbd,
+  openMenu,
+  openProjectPicker,
+  openRightTab,
+  panels,
+  setRightOpen,
+  setRightWidth,
+  type MenuItem,
+  type RightTabId,
+} from '../ui'
+import { browserVisible, syncNativeBrowser } from '../browserBridge'
+import { dbg } from '../debug'
+import Browser from '../views/Browser.vue'
+import ChangesPanel from './ChangesPanel.vue'
+import DebugPanel from './DebugPanel.vue'
+import ExtensionsPanel from './ExtensionsPanel.vue'
+import FileTree from './FileTree.vue'
+import Icon from './Icon.vue'
+
+const isFullBrowser = computed(() => state.view === 'browser')
+const isExpanded = computed(() => isFullBrowser.value || (panels.rightOpen && panels.rightTabs.length > 0))
+
+// Lazy-mount each tab on first activation and keep alive so Browser WebView2, diffs, and scroll state survive switching.
+const browserSeen = ref(false)
+const changesSeen = ref(false)
+const filesSeen = ref(false)
+const debugSeen = ref(false)
+const extSeen = ref(false)
+
+watch(
+  [() => state.view, () => panels.rightOpen, () => panels.rightActiveTab, browserVisible],
+  ([v, open, tab, bv]) => {
+    if (v === 'browser' || bv || (open && tab === 'browser')) browserSeen.value = true
+    if (open && tab === 'changes') changesSeen.value = true
+    if (open && tab === 'files') filesSeen.value = true
+    if (open && tab === 'debug') debugSeen.value = true
+    if (open && tab === 'extensions') extSeen.value = true
+  },
+  { immediate: true },
+)
+
+// Track transition state so the native WebView2 child hides cleanly during the 220ms open/close slide and snaps into final bounds at transitionend.
+let transitionTimer = 0
+watch(
+  [isExpanded, isFullBrowser],
+  () => {
+    if (panels.rightDragging) return
+    panels.rightTransitioning = true
+    window.clearTimeout(transitionTimer)
+    transitionTimer = window.setTimeout(() => {
+      panels.rightTransitioning = false
+      void syncNativeBrowser()
+    }, 250)
+  },
+)
+
+function onTransitionEnd(e: TransitionEvent) {
+  if (e.propertyName !== 'width') return
+  window.clearTimeout(transitionTimer)
+  panels.rightTransitioning = false
+  void syncNativeBrowser()
+}
+
+onBeforeUnmount(() => {
+  window.clearTimeout(transitionTimer)
+  panels.rightTransitioning = false
+})
+
+function startResize(e: PointerEvent) {
+  const startX = e.clientX
+  const startW = panels.rightWidth
+  panels.rightDragging = true
+  panels.browserDragging = true
+  const move = (ev: PointerEvent) => {
+    setRightWidth(startW + (startX - ev.clientX))
+  }
+  const up = () => {
+    panels.rightDragging = false
+    panels.browserDragging = false
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    void syncNativeBrowser()
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+function resizeKey(e: KeyboardEvent) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+  e.preventDefault()
+  setRightWidth(panels.rightWidth + (e.key === 'ArrowLeft' ? 28 : -28))
+}
+function resetWidth() {
+  setRightWidth(Math.round(window.innerWidth * 0.44))
+}
+
+function tabMeta(id: RightTabId) {
+  return ALL_RIGHT_TABS.find((t) => t.id === id) || ALL_RIGHT_TABS[0]
+}
+function tabBadge(id: RightTabId): number {
+  if (id === 'changes') return panels.changesCount
+  if (id === 'browser') return panels.browserCommentCount
+  if (id === 'debug') return dbg.breakpoints.length
+  return 0
+}
+
+function addTabMenu(e: MouseEvent) {
+  const items: MenuItem[] = [
+    { heading: 'Right panel tabs' },
+    ...ALL_RIGHT_TABS.map((t) => ({
+      label: t.label,
+      icon: t.icon,
+      hint: panels.rightTabs.includes(t.id) ? (panels.rightActiveTab === t.id ? 'Active' : 'Open') : t.desc,
+      checked: panels.rightTabs.includes(t.id) && panels.rightActiveTab === t.id,
+      run: () => openRightTab(t.id),
+    })),
+  ]
+  openMenu(e.currentTarget as HTMLElement, items)
+}
+
+function openFileInEditor(path: string) {
+  go('code')
+  nextTick(() => act('code:open', path))
+}
+
+const dockStyle = computed(() => {
+  if (isFullBrowser.value) return undefined
+  return {
+    '--rp-w': `${panels.rightWidth}px`,
+  }
+})
+</script>
+
+<template>
+  <aside
+    class="right-dock"
+    :class="{
+      open: isExpanded,
+      full: isFullBrowser,
+      dragging: panels.rightDragging,
+    }"
+    :style="dockStyle"
+    :inert="!isExpanded"
+    aria-label="Workspace right panel"
+    @transitionend="onTransitionEnd"
+  >
+    <div
+      v-if="!isFullBrowser && isExpanded"
+      class="rp-resize"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize right panel"
+      tabindex="0"
+      @pointerdown.prevent="startResize"
+      @keydown="resizeKey"
+      @dblclick="resetWidth"
+    ></div>
+
+    <div class="rp-inner">
+      <!-- Codex-style panel tab strip (hidden when Browser is expanded to full-page view) -->
+      <header v-if="!isFullBrowser" class="rp-bar">
+        <div class="rp-tabs" role="tablist" aria-label="Right panel tabs">
+          <button
+            v-for="id in panels.rightTabs"
+            :key="id"
+            type="button"
+            role="tab"
+            class="rp-tab"
+            :class="{ on: panels.rightActiveTab === id }"
+            :aria-selected="panels.rightActiveTab === id"
+            @click="openRightTab(id)"
+            @auxclick.middle.prevent="closeRightTab(id)"
+          >
+            <Icon :name="tabMeta(id).icon" :size="13" />
+            <span class="truncate">{{ tabMeta(id).label }}</span>
+            <span v-if="tabBadge(id) > 0" class="rp-badge num">{{ tabBadge(id) }}</span>
+            <span
+              class="rp-x"
+              role="button"
+              :aria-label="'Close ' + tabMeta(id).label + ' tab'"
+              @click.stop="closeRightTab(id)"
+            >
+              <Icon name="x" :size="11" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            v-tip.bottom="'Open or add a right panel tab'"
+            class="icon-btn rp-add"
+            aria-label="Add right panel tab"
+            aria-haspopup="menu"
+            @click="addTabMenu"
+          >
+            <Icon name="plus" :size="14" />
+          </button>
+        </div>
+
+        <div class="rp-acts">
+          <button
+            v-if="panels.rightActiveTab === 'browser'"
+            type="button"
+            v-tip.bottom="'Expand browser to full view'"
+            class="icon-btn"
+            aria-label="Expand browser full view"
+            @click="go('browser')"
+          >
+            <Icon name="maximize" :size="13" />
+          </button>
+          <button
+            type="button"
+            v-tip.bottom="'Hide right panel  ' + kbd('alt+r')"
+            class="icon-btn"
+            aria-label="Hide right panel"
+            @click="setRightOpen(false)"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </div>
+      </header>
+
+      <!-- Tab panes -->
+      <div class="rp-body">
+        <div v-if="browserSeen" v-show="isFullBrowser || panels.rightActiveTab === 'browser'" class="rp-pane">
+          <Browser :docked="!isFullBrowser" />
+        </div>
+
+        <div v-if="changesSeen" v-show="!isFullBrowser && panels.rightActiveTab === 'changes'" class="rp-pane">
+          <ChangesPanel :active="!isFullBrowser && isExpanded && panels.rightActiveTab === 'changes'" />
+        </div>
+
+        <div v-if="debugSeen" v-show="!isFullBrowser && panels.rightActiveTab === 'debug'" class="rp-pane">
+          <DebugPanel :active="!isFullBrowser && isExpanded && panels.rightActiveTab === 'debug'" />
+        </div>
+
+        <div v-if="extSeen" v-show="!isFullBrowser && panels.rightActiveTab === 'extensions'" class="rp-pane">
+          <ExtensionsPanel :active="!isFullBrowser && isExpanded && panels.rightActiveTab === 'extensions'" />
+        </div>
+
+        <div v-if="filesSeen" v-show="!isFullBrowser && panels.rightActiveTab === 'files'" class="rp-pane rp-files">
+          <div v-if="!project" class="rp-empty">
+            <Icon name="folder" :size="22" class="faint" />
+            <strong>No project open</strong>
+            <p class="small muted">Open a project folder to browse its files beside chat.</p>
+            <button type="button" class="btn sm primary" @click="openProjectPicker('open')"><Icon name="folder-plus" :size="13" /> Open project</button>
+          </div>
+          <template v-else>
+            <div class="rp-files-head small">
+              <Icon name="folder" :size="13" class="faint" />
+              <strong class="truncate">{{ project.name }}</strong>
+              <span class="grow"></span>
+              <button type="button" class="btn sm quiet" @click="go('code')">Open editor</button>
+            </div>
+            <FileTree
+              :project="project"
+              current=""
+              :visible="!isFullBrowser && isExpanded && panels.rightActiveTab === 'files'"
+              @open="openFileInEditor"
+            />
+          </template>
+        </div>
+      </div>
+    </div>
+  </aside>
+</template>
+
+<style scoped>
+.right-dock {
+  position: relative;
+  flex: none;
+  width: 0;
+  max-width: min(68%, calc(100% - 300px));
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  border-left: 1px solid transparent;
+  background: var(--page);
+  overflow: hidden;
+  transition:
+    width var(--panel-dur) var(--panel-ease),
+    border-left-color var(--panel-dur) var(--panel-ease);
+}
+.right-dock.open {
+  width: min(var(--rp-w, 520px), 48cqi);
+  border-left-color: var(--line);
+}
+.right-dock.dragging {
+  transition: none;
+}
+.right-dock.full {
+  flex: 1;
+  width: auto !important;
+  min-width: 0;
+  max-width: none;
+  border-left-color: transparent;
+  transition: none;
+}
+.rp-inner {
+  display: flex;
+  flex-direction: column;
+  width: min(var(--rp-w, 520px), 48cqi);
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  opacity: 0;
+  transform: translateX(10px);
+  transition:
+    opacity var(--panel-dur) var(--panel-ease),
+    transform var(--panel-dur) var(--panel-ease);
+}
+.right-dock.open .rp-inner,
+.right-dock.full .rp-inner {
+  opacity: 1;
+  transform: translateX(0);
+}
+.right-dock.dragging .rp-inner,
+.right-dock.full .rp-inner {
+  transition: none;
+}
+.right-dock.full .rp-inner {
+  width: 100%;
+}
+.rp-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 7px;
+  z-index: 25;
+  cursor: col-resize;
+}
+.rp-resize:hover,
+.rp-resize:focus-visible,
+.right-dock.dragging .rp-resize {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  outline: 0;
+}
+.rp-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 8px;
+  background: var(--page);
+  border-bottom: 1px solid var(--line);
+}
+.rp-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+}
+.rp-tabs::-webkit-scrollbar {
+  display: none;
+}
+.rp-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 168px;
+  padding: 0 5px 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex: none;
+  transition:
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease,
+    border-color var(--t-fast) ease;
+}
+.rp-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.rp-tab.on {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--ink);
+  font-weight: 600;
+}
+.rp-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 99px;
+  background: var(--accent-wash);
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.rp-x {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  opacity: 0.45;
+  transition:
+    opacity var(--t-fast) ease,
+    background-color var(--t-fast) ease;
+}
+.rp-tab:hover .rp-x,
+.rp-tab.on .rp-x {
+  opacity: 0.85;
+}
+.rp-x:hover {
+  opacity: 1 !important;
+  background: var(--hover);
+}
+.rp-add {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.rp-acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.rp-acts .icon-btn {
+  width: 26px;
+  height: 26px;
+}
+.rp-body {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.rp-pane {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.rp-files {
+  background: var(--surface);
+}
+.rp-files-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--page);
+  flex: none;
+}
+.rp-empty {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 8px;
+  flex: 1;
+  padding: 28px 24px;
+  text-align: center;
+}
+.grow {
+  flex: 1;
+}
+</style>

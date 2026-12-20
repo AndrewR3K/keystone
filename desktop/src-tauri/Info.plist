@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Keystone uses your microphone for Live Voice conversations and offline voice dictation.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Keystone uses speech recognition for voice commands and live agent conversations.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Keystone requests camera access only when a web page opened in the in-app browser asks for it.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Keystone uses Apple Events to open Finder pickers and support optional Computer Use automation.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Keystone captures screen snapshots only when you enable and invoke desktop Computer Use.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Keystone runs a local loopback engine and previews local development servers in the in-app browser.</string>
+</dict>
+</plist>

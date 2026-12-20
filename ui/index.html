@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" type="image/svg+xml" href="/keystone-mark-dark.svg" />
+    <title>Keystone</title>
+    <script>
+      // Theme before first paint, so the window never flashes the wrong colours.
+      try {
+        var t = localStorage.getItem('ks.theme')
+        if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t
+      } catch (e) {}
+    </script>
+    <style>
+      /* Start-up mark: shown until the engine answers, then faded out by the app. */
+      html { background: #f3f1ea; }
+      #boot { position: fixed; inset: 0; z-index: 300; display: grid; place-items: center; background: #f3f1ea; transition: opacity 220ms ease; }
+      #boot.gone { opacity: 0; pointer-events: none; }
+      #boot svg { overflow: visible; }
+      #boot polygon { transform-box: view-box; transform-origin: 50% 50%; }
+      #boot .l { fill: #565b5f; animation: boot-l 460ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+      #boot .r { fill: #1f2223; animation: boot-r 460ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+      #boot .w { fill: #ff671f; animation: boot-w 420ms cubic-bezier(0.34, 1.45, 0.64, 1) 300ms both; }
+      @keyframes boot-l { from { transform: translate(-14px, 8px); opacity: 0; } }
+      @keyframes boot-r { from { transform: translate(14px, 8px); opacity: 0; } }
+      @keyframes boot-w { from { transform: translateY(-30px); opacity: 0; } }
+      html[data-theme='dark'], html[data-theme='dark'] #boot { background: #151718; }
+      html[data-theme='dark'] #boot .l { fill: #a7adb1; }
+      html[data-theme='dark'] #boot .r { fill: #f3f1ea; }
+      @media (prefers-color-scheme: dark) {
+        html:not([data-theme='light']), html:not([data-theme='light']) #boot { background: #151718; }
+        html:not([data-theme='light']) #boot .l { fill: #a7adb1; }
+        html:not([data-theme='light']) #boot .r { fill: #f3f1ea; }
+      }
+      @media (prefers-reduced-motion: reduce) { #boot polygon { animation: none !important; } }
+    </style>
+  </head>
+  <body>
+    <div id="boot" aria-hidden="true">
+      <svg width="76" height="76" viewBox="0 0 100 100">
+        <polygon class="l" points="26,20.8 13,28.5 13,71.5 47.4,91.5 47.4,59 34.4,51" />
+        <polygon class="r" points="74,20.8 87,28.5 87,71.5 52.6,91.5 52.6,59 65.6,51" />
+        <polygon class="w" points="50,7 69,18 61,48 50,55 39,48 31,18" />
+      </svg>
+    </div>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

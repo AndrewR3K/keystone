@@ -1,0 +1,957 @@
+//! Minimal MCP server over stdio (`keystone mcp`). Gives any MCP-capable agent — Claude Code,
+//! Codex, Copilot agent mode, Gemini CLI — full native control over Keystone's side-by-side
+//! in-app WebView2 browser (screenshots, console, network, trusted input, DOM inspection,
+//! viewport emulation) plus shared memory and sliced file reads.
+//!
+//! Tool descriptions are kept crisp so schemas stay token-efficient.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+
+use crate::{browser, computer, git, lighthouse, media, memory, outline, Engine};
+use crate::store::MemoryInput;
+use crate::util::now_ms;
+
+fn tools() -> Value {
+    let mut list: Vec<Value> = vec![];
+    for chunk in [browser_and_image_tools(), desktop_tools(), core_tools()] {
+        if let Value::Array(arr) = chunk {
+            list.extend(arr);
+        }
+    }
+    Value::Array(list)
+}
+
+fn browser_and_image_tools() -> Value {
+    json!([
+        {
+            "name": "browser_open",
+            "description": "Open a URL side-by-side in Keystone's in-app browser, wait for load, and return real HTTP status, connection/load errors, title, console/network error counts, and rendered text preview.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "http:// or https:// URL (e.g. http://localhost:5173 or https://example.com)" },
+                    "new_tab": { "type": "boolean", "description": "Open in a new tab instead of navigating the active tab" },
+                    "wait_ms": { "type": "integer", "description": "Max ms to wait for navigation completion (default 10000)" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "browser_screenshot",
+            "description": "Capture a visual PNG screenshot of Keystone's in-app browser (viewport or full page). Returns the image visually plus the saved file path and dimensions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "full_page": { "type": "boolean", "description": "Capture full scrollable page beyond the viewport" },
+                    "tab_id": { "type": "string", "description": "Optional tab id; defaults to active tab" }
+                }
+            }
+        },
+        {
+            "name": "browser_console",
+            "description": "Read real Chromium DevTools console logs, uncaught JS exceptions (with stack traces), and browser security/CORS/CSP log entries captured since tab creation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "level": { "type": "string", "enum": ["all", "error", "warn", "info", "log"], "description": "Filter by severity (default all)" },
+                    "clear": { "type": "boolean", "description": "Clear buffer after reading" },
+                    "limit": { "type": "integer", "description": "Max entries to return (default 100)" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_network",
+            "description": "Read real Chromium DevTools network requests, HTTP statuses, timings, and failures (4xx/5xx/CORS/connection errors), or fetch one request's response body via request_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "failed_only": { "type": "boolean", "description": "Return only failed or 4xx/5xx requests" },
+                    "request_id": { "type": "string", "description": "Fetch the response body for a specific request id from a prior call" },
+                    "clear": { "type": "boolean" },
+                    "limit": { "type": "integer" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_click",
+            "description": "Dispatch a real trusted native Chromium mouse click (isTrusted=true) by CSS selector, visible text, or (x, y) viewport coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "CSS selector to scroll into view and click" },
+                    "text": { "type": "string", "description": "Visible button/link text to match if selector is omitted" },
+                    "x": { "type": "number", "description": "Viewport X coordinate (used when selector/text omitted)" },
+                    "y": { "type": "number", "description": "Viewport Y coordinate (used when selector/text omitted)" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "click_count": { "type": "integer", "description": "1 for single click, 2 for double click" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_type",
+            "description": "Focus an input (optional selector) and type text using real trusted Chromium input events (works with React, Vue, controlled inputs, and contentEditable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "selector": { "type": "string", "description": "Optional CSS selector to click and focus first" },
+                    "clear": { "type": "boolean", "description": "Clear existing value via Ctrl+A + Backspace before typing" },
+                    "submit": { "type": "boolean", "description": "Press trusted Enter after typing" },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "browser_press",
+            "description": "Dispatch a real trusted Chromium keypress or shortcut (e.g. Enter, Escape, Tab, ArrowDown, Backspace, Control+a, Control+Shift+z).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "browser_hover",
+            "description": "Move the pointer over an element (selector) or (x, y) with a real trusted mouseMoved event to trigger hover menus and tooltips.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_scroll",
+            "description": "Scroll the page or a scrollable container using real trusted mouseWheel input.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "delta_y": { "type": "number", "description": "Vertical scroll pixels (positive = down, negative = up)" },
+                    "delta_x": { "type": "number", "description": "Horizontal scroll pixels" },
+                    "selector": { "type": "string", "description": "Optional scrollable element selector" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_select",
+            "description": "Select an option in a <select> element by value or visible label and fire native input/change events.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "value": { "type": "string" },
+                    "label": { "type": "string" },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["selector"]
+            }
+        },
+        {
+            "name": "browser_upload",
+            "description": "Attach real local file(s) to an <input type='file'> element via CDP DOM.setFileInputFiles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["selector", "files"]
+            }
+        },
+        {
+            "name": "browser_wait",
+            "description": "Wait for a CSS selector, visible text, or URL substring to appear (or disappear) on an SPA/async page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "url_contains": { "type": "string" },
+                    "state": { "type": "string", "enum": ["visible", "hidden", "attached"] },
+                    "timeout_ms": { "type": "integer", "description": "Max wait in ms (default 10000, max 30000)" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_emulate",
+            "description": "Emulate mobile/tablet/desktop viewport dimensions and prefers-color-scheme (dark/light), or reset to normal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "mobile": { "type": "boolean" },
+                    "device_scale_factor": { "type": "number" },
+                    "color_scheme": { "type": "string", "enum": ["dark", "light", "reset"] },
+                    "reset": { "type": "boolean" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_read",
+            "description": "Read page snapshot (title, URL, viewport, horizontal overflow, broken images, headings, interactive elements with stable CSS selectors & rects) or inspect one element's computed styles via selector.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "Optional CSS selector for deep bounding-box + computed-style inspection" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_eval",
+            "description": "Run JavaScript in Keystone's in-app browser tab and return its JSON result.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string" },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["script"]
+            }
+        },
+        {
+            "name": "browser_tabs",
+            "description": "List open tabs, active URL/title, error counts, and dock state of Keystone's in-app browser.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "browser_action",
+            "description": "Control a tab: back, forward, reload, hard_reload (bypass cache), focus (switch active tab), devtools, close, dialog_accept, or dialog_dismiss.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["back", "forward", "reload", "hard_reload", "focus", "devtools", "close", "dialog_accept", "dialog_dismiss"] },
+                    "prompt_text": { "type": "string", "description": "Optional text for dialog_accept on prompt()" },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "browser_lighthouse",
+            "description": "Run a Google Lighthouse audit (Performance/Core Web Vitals, Accessibility, Best Practices, SEO) against a URL or the active in-app browser tab. Returns scores, LCP/CLS/TBT/FCP metrics, top failing audits with selectors/URLs, and an interactive HTML report URL.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Optional URL; defaults to the active in-app browser tab" },
+                    "preset": { "type": "string", "enum": ["mobile", "desktop"], "description": "Audit preset (default mobile)" },
+                    "categories": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["performance", "accessibility", "best-practices", "seo"] },
+                        "description": "Categories to audit (default all four)"
+                    }
+                }
+            }
+        },
+        {
+            "name": "browser_comments",
+            "description": "Read UI element annotations pinned by the user in Keystone's in-app browser Comment Mode (CSS selector, bounding box, computed styles, HTML snippet, user note, and screenshot path).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Optional URL substring filter" }
+                }
+            }
+        },
+        {
+            "name": "image_generate",
+            "description": "Generate or edit an image using configured image generation models (Gemini Nano Banana 2.1 / Nano Banana 3, OpenAI GPT Image 1, or a local endpoint). Saves to disk, optionally writes to output_path inside the project, and returns the image visually plus file metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Detailed description of the image to generate or edit" },
+                    "output_path": { "type": "string", "description": "Optional file path where the generated image should also be saved (e.g. public/hero.png)" },
+                    "provider": { "type": "string", "enum": ["auto", "codex_cli", "gemini_cli", "openrouter", "gemini", "openai", "local"], "description": "Image provider (default auto: uses configured API or signed-in Codex/Gemini CLI)" },
+                    "model": { "type": "string", "description": "Optional model override (e.g. gemini-nano-banana-2.1, gemini-nano-banana-3, gpt-image-1)" },
+                    "aspect_ratio": { "type": "string", "description": "Aspect ratio: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 4:5, 5:4" },
+                    "image_size": { "type": "string", "enum": ["1K", "2K", "4K", "8K"], "description": "Output resolution for Gemini Nano Banana models" },
+                    "transparent": { "type": "boolean", "description": "Request transparent PNG background (supported by Nano Banana 3 and GPT Image 1)" },
+                    "reference_images": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional local file paths of reference images to edit or guide generation (Gemini Nano Banana)"
+                    }
+                },
+                "required": ["prompt"]
+            }
+        },
+        {
+            "name": "image_models",
+            "description": "List configured image generation providers (Codex CLI, Gemini CLI, OpenRouter, Gemini Nano Banana, OpenAI GPT Image, Local) and available model IDs.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ])
+}
+
+fn desktop_tools() -> Value {
+    json!([
+        {
+            "name": "desktop_screenshot",
+            "description": "Capture a DPI-accurate screenshot of the Windows desktop, a specific monitor, a named window, or a crop region. Set annotate=true to overlay numbered Windows UI Automation Set-of-Marks badges and return clickable elements; set grid=true for a 100px coordinate ruler.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "monitor": { "description": "Monitor index (0 = primary, 1 = secondary) or 'all' for full virtual desktop" },
+                    "window_title": { "type": "string", "description": "Capture one specific window matching this title substring" },
+                    "region": {
+                        "type": "object",
+                        "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "width": { "type": "integer" }, "height": { "type": "integer" } }
+                    },
+                    "max_width": { "type": "integer", "description": "Downscale width (default 1280, max 3840)" },
+                    "annotate": { "type": "boolean", "description": "Draw numbered UI Automation Set-of-Marks badges and return interactive elements list" },
+                    "grid": { "type": "boolean", "description": "Overlay a 100px coordinate ruler grid" },
+                    "cursor": { "type": "boolean", "description": "Draw a crosshair at the live mouse cursor (default true)" }
+                }
+            }
+        },
+        {
+            "name": "desktop_mouse",
+            "description": "Control the OS mouse pointer: move, click, double_click, triple_click, right_click, middle_click, down, up, smooth drag (from_x/from_y or x/y -> to_x/to_y), or scroll (delta_y/delta_x). Coordinates default to the latest desktop_screenshot image space and are auto-scaled to physical DPI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["move", "click", "double_click", "triple_click", "right_click", "middle_click", "down", "up", "drag", "scroll"] },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "to_x": { "type": "number" },
+                    "to_y": { "type": "number" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "click_count": { "type": "integer" },
+                    "delta_x": { "type": "integer" },
+                    "delta_y": { "type": "integer" },
+                    "modifiers": { "type": "array", "items": { "type": "string" } },
+                    "coord_space": { "type": "string", "enum": ["image", "screen"] }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "desktop_type",
+            "description": "Type Unicode text into the active desktop window (or click x, y first). Supports clear (Ctrl+A + Backspace), paste (fast clipboard paste), and submit (Enter).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "clear": { "type": "boolean" },
+                    "paste": { "type": "boolean" },
+                    "submit": { "type": "boolean" },
+                    "delay_ms": { "type": "integer" },
+                    "coord_space": { "type": "string", "enum": ["image", "screen"] }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "desktop_key",
+            "description": "Press a keyboard key or shortcut chord (e.g. ctrl+c, ctrl+shift+esc, alt+tab, win+r, enter, escape, f5) or an ordered sequence via keys[].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "keys": { "type": "array", "items": { "type": "string" } },
+                    "repeat": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "desktop_windows",
+            "description": "List open desktop windows (with HWND, title, process, bounds, focus state) or focus, minimize, maximize, restore, move_resize, or close a window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "focus", "minimize", "maximize", "restore", "move_resize", "close"] },
+                    "filter": { "type": "string" },
+                    "title": { "type": "string" },
+                    "process": { "type": "string" },
+                    "hwnd": { "type": "integer" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "desktop_inspect",
+            "description": "Inspect the Windows UI Automation accessibility tree of the focused or named window to discover interactive controls (buttons, inputs, tabs, menus) with exact names, automation IDs, values, and coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window_title": { "type": "string" },
+                    "hwnd": { "type": "integer" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "desktop_click_element",
+            "description": "Semantically click a Windows UI Automation control by Set-of-Marks element_id, name substring, automation_id, or control_type, and optionally type text into it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "element_id": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "automation_id": { "type": "string" },
+                    "control_type": { "type": "string" },
+                    "window_title": { "type": "string" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "click_count": { "type": "integer" },
+                    "type_text": { "type": "string" },
+                    "clear": { "type": "boolean" },
+                    "submit": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "desktop_launch",
+            "description": "Launch a Windows application, executable, folder, or URI (e.g. notepad, calc, explorer, ms-settings:).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "desktop_clipboard",
+            "description": "Read or write system clipboard text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["read", "write"] },
+                    "text": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "desktop_wait",
+            "description": "Wait for ms or until a window_title appears, optionally returning a fresh screenshot in one round-trip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ms": { "type": "integer" },
+                    "window_title": { "type": "string" },
+                    "screenshot": { "type": "boolean" },
+                    "annotate": { "type": "boolean" },
+                    "grid": { "type": "boolean" }
+                }
+            }
+        }
+    ])
+}
+
+fn core_tools() -> Value {
+    json!([
+        {
+            "name": "outline",
+            "description": "List a source file's symbols with line ranges. Use before reading a large file.",
+            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
+        },
+        {
+            "name": "read_symbol",
+            "description": "Read one function/class/block of a file by name (from outline).",
+            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "symbol": { "type": "string" } }, "required": ["path", "symbol"] }
+        },
+        {
+            "name": "read_lines",
+            "description": "Read a line range of a file (max 400 lines).",
+            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "start": { "type": "integer" }, "end": { "type": "integer" } }, "required": ["path", "start", "end"] }
+        },
+        {
+            "name": "memory_search",
+            "description": "Search active project and personal memory notes (invariants, decisions, gotchas, working notes) with live git freshness status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords to search for" },
+                    "kind": { "type": "string", "description": "Optional kind filter: invariant, decision, gotcha, working, note" },
+                    "file": { "type": "string", "description": "Optional repo-relative file path to match anchored notes" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "memory_list",
+            "description": "List saved project/personal memory notes with IDs, kinds, pinned status, anchored files, and live git staleness.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "description": "Optional filter: invariant, decision, gotcha, working, note" },
+                    "stale_only": { "type": "boolean", "description": "Only return notes flagged stale or missing files" },
+                    "include_archived": { "type": "boolean", "description": "Include archived/superseded notes" }
+                }
+            }
+        },
+        {
+            "name": "memory_save",
+            "description": "Save a durable note for future sessions (auto-deduplicates and stamps current git HEAD). One fact per note; never store secrets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "kind": { "type": "string", "description": "invariant | decision | gotcha | working | note (default: note)" },
+                    "tags": { "type": "string", "description": "Space-separated tags" },
+                    "files": { "type": "string", "description": "Comma-separated repo-relative file paths this note describes (enables automatic git staleness detection)" },
+                    "pinned": { "type": "boolean", "description": "Pin so this note is always recalled on turn 0 within budget" },
+                    "ttl_days": { "type": "integer", "description": "Optional expiration in days (default 7 for working notes, 0 = never)" },
+                    "global": { "type": "boolean", "description": "Save to personal global memory instead of current project" }
+                },
+                "required": ["title", "body"]
+            }
+        },
+        {
+            "name": "memory_update",
+            "description": "Update an existing memory note by ID (refreshes its git HEAD anchor and verified timestamp).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "tags": { "type": "string" },
+                    "files": { "type": "string" },
+                    "pinned": { "type": "boolean" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "memory_verify",
+            "description": "Mark an existing memory note as verified against current code / git HEAD without rewriting its text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "memory_delete",
+            "description": "Archive (or supersede) an outdated or incorrect memory note by ID so it stops polluting future context.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "superseded_by": { "type": "integer", "description": "Optional newer memory ID that replaces this one" }
+                },
+                "required": ["id"]
+            }
+        }
+    ])
+}
+
+/// The Keystone project whose folder contains the current directory, if any.
+fn project_scope(eng: &Engine) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?.to_string_lossy().to_lowercase();
+    eng.store
+        .list_projects()
+        .into_iter()
+        .filter(|p| cwd.starts_with(&p.path.to_lowercase()))
+        .max_by_key(|p| p.path.len())
+        .map(|p| p.id)
+}
+
+fn text_block(t: String) -> Vec<Value> {
+    vec![json!({ "type": "text", "text": t })]
+}
+
+fn json_block(v: &Value) -> Vec<Value> {
+    text_block(serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
+}
+
+fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
+    let s = |k: &str| args.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let n = |k: &str| args.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    match name {
+        "browser_open" => {
+            let url = browser::normalize_http_url(&s("url"))?;
+            let mut params = args.clone();
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("url".into(), Value::String(url));
+                obj.insert("dock".into(), Value::Bool(true));
+            }
+            let res = browser::call_remote(&eng.data_dir, "open", params)?;
+            Ok(json_block(&res))
+        }
+        "browser_screenshot" => {
+            let res = browser::call_remote(&eng.data_dir, "screenshot", args.clone())?;
+            let b64 = res.get("base64").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let mime = res.get("mime").and_then(|x| x.as_str()).unwrap_or("image/png").to_string();
+            let mut meta = res.clone();
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("base64");
+            }
+            let mut blocks = vec![];
+            if !b64.is_empty() {
+                blocks.push(json!({ "type": "image", "data": b64, "mimeType": mime }));
+            }
+            blocks.push(json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&meta).unwrap_or_else(|_| meta.to_string())
+            }));
+            Ok(blocks)
+        }
+        "browser_console" => Ok(json_block(&browser::call_remote(&eng.data_dir, "console", args.clone())?)),
+        "browser_network" => Ok(json_block(&browser::call_remote(&eng.data_dir, "network", args.clone())?)),
+        "browser_click" => Ok(json_block(&browser::call_remote(&eng.data_dir, "click", args.clone())?)),
+        "browser_type" => Ok(json_block(&browser::call_remote(&eng.data_dir, "type", args.clone())?)),
+        "browser_press" => Ok(json_block(&browser::call_remote(&eng.data_dir, "press", args.clone())?)),
+        "browser_hover" => Ok(json_block(&browser::call_remote(&eng.data_dir, "hover", args.clone())?)),
+        "browser_scroll" => Ok(json_block(&browser::call_remote(&eng.data_dir, "scroll", args.clone())?)),
+        "browser_select" => Ok(json_block(&browser::call_remote(&eng.data_dir, "select", args.clone())?)),
+        "browser_upload" => Ok(json_block(&browser::call_remote(&eng.data_dir, "upload", args.clone())?)),
+        "browser_wait" => Ok(json_block(&browser::call_remote(&eng.data_dir, "wait", args.clone())?)),
+        "browser_emulate" => Ok(json_block(&browser::call_remote(&eng.data_dir, "emulate", args.clone())?)),
+        "browser_tabs" => Ok(json_block(&browser::call_remote(&eng.data_dir, "tabs", json!({}))?)),
+        "browser_read" => Ok(json_block(&browser::call_remote(&eng.data_dir, "read", args.clone())?)),
+        "browser_eval" => {
+            if s("script").trim().is_empty() {
+                return Err("script is required".into());
+            }
+            Ok(json_block(&browser::call_remote(&eng.data_dir, "eval", args.clone())?))
+        }
+        "browser_action" => {
+            let action = s("action");
+            let cmd = match action.as_str() {
+                "close" => "close",
+                "dialog_accept" | "dialog_dismiss" => "dialog",
+                _ => "action",
+            };
+            let mut params = args.clone();
+            if cmd == "dialog" {
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("accept".into(), Value::Bool(action == "dialog_accept"));
+                }
+            }
+            Ok(json_block(&browser::call_remote(&eng.data_dir, cmd, params)?))
+        }
+        "browser_lighthouse" => {
+            let mut url = s("url");
+            if url.trim().is_empty() {
+                if let Ok(snap) = browser::call_remote(&eng.data_dir, "tabs", json!({})) {
+                    let active_id = snap.get("active_id").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(tabs) = snap.get("tabs").and_then(|x| x.as_array()) {
+                        url = tabs
+                            .iter()
+                            .find(|t| t.get("id").and_then(|x| x.as_str()) == Some(active_id))
+                            .or_else(|| tabs.first())
+                            .and_then(|t| t.get("url").and_then(|x| x.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                }
+            }
+            if url.trim().is_empty() {
+                return Err("Pass a url or open a page in Keystone's in-app browser first.".into());
+            }
+            let preset = s("preset");
+            let categories: Vec<String> = args
+                .get("categories")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let api_url = browser::discover_api_url(&eng.data_dir);
+            let res = lighthouse::run_audit(&eng.data_dir, &api_url, &url, &preset, &categories)?;
+            Ok(json_block(&res))
+        }
+        "browser_comments" => Ok(json_block(&browser::call_remote(&eng.data_dir, "comments", args.clone())?)),
+        "image_models" => Ok(json_block(&media::status(eng))),
+        "image_generate" => {
+            let req = media::GenerateRequest::from_json(args, true);
+            let res = media::generate(eng, req)?;
+            let b64 = res.get("base64").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let mime = res.get("mime").and_then(|x| x.as_str()).unwrap_or("image/png").to_string();
+            let mut meta = res.clone();
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("base64");
+            }
+            let mut blocks = vec![];
+            if !b64.is_empty() {
+                blocks.push(json!({ "type": "image", "data": b64, "mimeType": mime }));
+            }
+            blocks.push(json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&meta).unwrap_or_else(|_| meta.to_string())
+            }));
+            Ok(blocks)
+        }
+        "desktop_screenshot" => {
+            let res = computer::call_remote(&eng.data_dir, "screenshot", args.clone())?;
+            let b64 = res.get("base64").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let mime = res.get("mime").and_then(|x| x.as_str()).unwrap_or("image/png").to_string();
+            let mut meta = res.clone();
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("base64");
+            }
+            let mut blocks = vec![];
+            if !b64.is_empty() {
+                blocks.push(json!({ "type": "image", "data": b64, "mimeType": mime }));
+            }
+            blocks.push(json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&meta).unwrap_or_else(|_| meta.to_string())
+            }));
+            Ok(blocks)
+        }
+        "desktop_mouse" => Ok(json_block(&computer::call_remote(&eng.data_dir, "mouse", args.clone())?)),
+        "desktop_type" => Ok(json_block(&computer::call_remote(&eng.data_dir, "type", args.clone())?)),
+        "desktop_key" => Ok(json_block(&computer::call_remote(&eng.data_dir, "key", args.clone())?)),
+        "desktop_windows" => Ok(json_block(&computer::call_remote(&eng.data_dir, "windows", args.clone())?)),
+        "desktop_inspect" => Ok(json_block(&computer::call_remote(&eng.data_dir, "inspect", args.clone())?)),
+        "desktop_click_element" => Ok(json_block(&computer::call_remote(&eng.data_dir, "click_element", args.clone())?)),
+        "desktop_launch" => Ok(json_block(&computer::call_remote(&eng.data_dir, "launch", args.clone())?)),
+        "desktop_clipboard" => Ok(json_block(&computer::call_remote(&eng.data_dir, "clipboard", args.clone())?)),
+        "desktop_wait" => {
+            let mut res = computer::call_remote(&eng.data_dir, "wait", args.clone())?;
+            let b64 = res
+                .pointer("/screenshot/base64")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(so) = res.get_mut("screenshot").and_then(|x| x.as_object_mut()) {
+                so.remove("base64");
+            }
+            let mut blocks = vec![];
+            if !b64.is_empty() {
+                blocks.push(json!({ "type": "image", "data": b64, "mimeType": "image/png" }));
+            }
+            blocks.push(json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+            }));
+            Ok(blocks)
+        }
+        "outline" => Ok(text_block(outline::render_outline(&s("path"))?)),
+        "read_symbol" => Ok(text_block(outline::read_symbol(&s("path"), &s("symbol"))?)),
+        "read_lines" => Ok(text_block(outline::read_lines(&s("path"), n("start"), n("end"))?)),
+        "memory_search" => {
+            let scope = project_scope(eng);
+            let proj_path = scope.as_deref().and_then(|id| eng.store.get_project(id)).map(|p| p.path);
+            let kind_filter = s("kind").trim().to_lowercase();
+            let file_filter = s("file").trim().replace('\\', "/").to_lowercase();
+            let mut hits = eng.store.search_memories(&memory::fts_query(&s("query")), scope.as_deref(), 12);
+            if hits.is_empty() && !file_filter.is_empty() {
+                hits = eng.store.list_memories_filtered(scope.as_deref(), false);
+            }
+            hits.retain(|m| {
+                let kind_ok = kind_filter.is_empty() || m.kind.eq_ignore_ascii_case(&kind_filter);
+                let file_ok = file_filter.is_empty() || m.files.to_lowercase().contains(&file_filter);
+                kind_ok && file_ok
+            });
+            hits.truncate(8);
+            if hits.is_empty() {
+                return Ok(text_block("No matching notes.".into()));
+            }
+            let mut out = String::new();
+            for m in hits {
+                let fresh = memory::evaluate_freshness(&m, proj_path.as_deref());
+                let badge = if matches!(fresh.state.as_str(), "stale" | "missing_files") {
+                    format!(" [STALE: {}]", fresh.reason)
+                } else {
+                    String::new()
+                };
+                let files = if m.files.is_empty() { String::new() } else { format!(" · files: {}", m.files) };
+                out.push_str(&format!(
+                    "## #{} [{}]{}{} — {}\n{}\n\n",
+                    m.id,
+                    m.kind,
+                    if m.pinned { "·pinned" } else { "" },
+                    files,
+                    m.title,
+                    crate::util::truncate(&format!("{}{}", m.body, badge), 1600)
+                ));
+            }
+            Ok(text_block(out))
+        }
+        "memory_list" => {
+            let scope = project_scope(eng);
+            let proj_path = scope.as_deref().and_then(|id| eng.store.get_project(id)).map(|p| p.path);
+            let kind_filter = s("kind").trim().to_lowercase();
+            let stale_only = args.get("stale_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let include_archived = args.get("include_archived").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut list = eng.store.list_memories_filtered(scope.as_deref(), include_archived);
+            let mut rows = vec![];
+            for m in list.drain(..) {
+                if !kind_filter.is_empty() && !m.kind.eq_ignore_ascii_case(&kind_filter) {
+                    continue;
+                }
+                let f = memory::evaluate_freshness(&m, proj_path.as_deref());
+                if stale_only && !matches!(f.state.as_str(), "stale" | "missing_files" | "expired") {
+                    continue;
+                }
+                rows.push(json!({
+                    "id": m.id,
+                    "scope": m.scope,
+                    "kind": m.kind,
+                    "pinned": m.pinned,
+                    "status": m.status,
+                    "title": m.title,
+                    "body": crate::util::truncate(&m.body, 400),
+                    "files": m.files,
+                    "tags": m.tags,
+                    "uses": m.uses,
+                    "freshness": f,
+                }));
+                if rows.len() >= 30 {
+                    break;
+                }
+            }
+            Ok(json_block(&json!({ "count": rows.len(), "notes": rows })))
+        }
+        "memory_save" => {
+            let (title, body) = (s("title"), s("body"));
+            if title.trim().is_empty() || body.trim().is_empty() {
+                return Err("title and body are required".into());
+            }
+            if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
+                return Err("Refused to save note containing secret/token material.".into());
+            }
+            let force_global = args.get("global").and_then(|v| v.as_bool()).unwrap_or(false);
+            let proj_id = if force_global { None } else { project_scope(eng) };
+            let scope = proj_id.clone().unwrap_or_else(|| "global".into());
+            let git_sha = proj_id
+                .as_deref()
+                .and_then(|id| eng.store.get_project(id))
+                .and_then(|p| git::head_info(&p.path))
+                .map(|(sha, _)| sha)
+                .unwrap_or_default();
+            let ttl_days = args.get("ttl_days").and_then(|v| v.as_i64()).unwrap_or(0);
+            let expires_at = if ttl_days > 0 { now_ms() + ttl_days.min(365) * 86_400_000 } else { 0 };
+            let (m, merged) = memory::upsert_dedup(
+                &eng.store,
+                &MemoryInput {
+                    scope,
+                    kind: s("kind"),
+                    title,
+                    body,
+                    tags: s("tags"),
+                    pinned: args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false),
+                    files: s("files"),
+                    git_sha,
+                    confidence: Some(1.0),
+                    expires_at,
+                    source_thread: String::new(),
+                },
+            )?;
+            Ok(text_block(if merged {
+                format!("Updated existing similar note #{} ({}).", m.id, m.title)
+            } else {
+                format!("Saved {} note #{} ({}).", m.kind, m.id, m.title)
+            }))
+        }
+        "memory_update" => {
+            let id = args.get("id").and_then(|v| v.as_i64()).ok_or("id is required")?;
+            let existing = eng.store.get_memory(id).ok_or_else(|| format!("Note #{} not found", id))?;
+            let title = args.get("title").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.title);
+            let body = args.get("body").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.body);
+            if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
+                return Err("Refused to save note containing secret/token material.".into());
+            }
+            let git_sha = if existing.scope != "global" {
+                eng.store.get_project(&existing.scope).and_then(|p| git::head_info(&p.path)).map(|(sha, _)| sha).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let m = eng.store.update_memory_full(
+                id,
+                &MemoryInput {
+                    scope: existing.scope,
+                    kind: args.get("kind").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.kind),
+                    title,
+                    body,
+                    tags: args.get("tags").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.tags),
+                    pinned: args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(existing.pinned),
+                    files: args.get("files").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.files),
+                    git_sha,
+                    confidence: Some(1.0),
+                    expires_at: existing.expires_at,
+                    source_thread: existing.source_thread,
+                },
+            )?;
+            Ok(text_block(format!("Updated & verified note #{} ({}).", m.id, m.title)))
+        }
+        "memory_verify" => {
+            let id = args.get("id").and_then(|v| v.as_i64()).ok_or("id is required")?;
+            let existing = eng.store.get_memory(id).ok_or_else(|| format!("Note #{} not found", id))?;
+            let git_sha = if existing.scope != "global" {
+                eng.store.get_project(&existing.scope).and_then(|p| git::head_info(&p.path)).map(|(sha, _)| sha).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let m = eng.store.verify_memory(id, &git_sha)?;
+            Ok(text_block(format!("Verified note #{} ({}) against current HEAD.", m.id, m.title)))
+        }
+        "memory_delete" => {
+            let id = args.get("id").and_then(|v| v.as_i64()).ok_or("id is required")?;
+            let sup = args.get("superseded_by").and_then(|v| v.as_i64()).unwrap_or(0);
+            let status = if sup > 0 { "superseded" } else { "archived" };
+            let m = eng.store.archive_memory(id, status, sup)?;
+            Ok(text_block(format!("Archived note #{} ({}).", m.id, m.title)))
+        }
+        other => Err(format!("Unknown tool: {}", other)),
+    }
+}
+
+/// Serve MCP on stdin/stdout until EOF.
+pub fn serve_stdio(eng: &Engine) {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|x| x.as_str()).unwrap_or("");
+        let result: Option<Result<Value, (i64, String)>> = match method {
+            "initialize" => Some(Ok(json!({
+                "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2024-11-05"),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "keystone", "version": crate::VERSION },
+            }))),
+            "ping" => Some(Ok(json!({}))),
+            "tools/list" => Some(Ok(json!({ "tools": tools() }))),
+            "tools/call" => {
+                let name = req["params"]["name"].as_str().unwrap_or("");
+                let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
+                Some(Ok(match call(eng, name, &args) {
+                    Ok(content) => json!({ "content": content }),
+                    Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+                }))
+            }
+            m if m.starts_with("notifications/") => None,
+            _ => Some(Err((-32601, format!("Method not found: {}", method)))),
+        };
+        // Notifications (no id) never get a response.
+        let (Some(id), Some(result)) = (id, result) else { continue };
+        let msg = match result {
+            Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+            Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+        };
+        let _ = writeln!(stdout, "{}", msg);
+        let _ = stdout.flush();
+    }
+}

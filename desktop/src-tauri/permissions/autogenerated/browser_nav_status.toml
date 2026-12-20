@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-nav-status"
+description = "Enables the browser_nav_status command without any pre-configured scope."
+commands.allow = ["browser_nav_status"]
+
+[[permission]]
+identifier = "deny-browser-nav-status"
+description = "Denies the browser_nav_status command without any pre-configured scope."
+commands.deny = ["browser_nav_status"]
