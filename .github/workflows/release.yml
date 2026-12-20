@@ -110,6 +110,7 @@ jobs:
       contents: read
       id-token: write
     env:
+      NODE_OPTIONS: --max-old-space-size=4096
       KEYSTONE_UPDATE_REPO: ${{ github.repository }}
       KEYSTONE_UPDATE_PUBKEY: ${{ vars.KEYSTONE_UPDATE_PUBKEY }}
       SIGNING_ENDPOINT: ${{ vars.SIGNING_ENDPOINT }}
