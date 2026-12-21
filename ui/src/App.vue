@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { state, boot, go, goBack, goForward, NAV_SECTIONS, SETTINGS_TABS, openSettings, seatNeed, project, refreshUpdates, type SettingsTab, type View } from './store'
-import { act, applyTheme, copyText, isTyping, kbd, menu, openMenu, overlays, panels, setBrowserDock, setCodeChatWidth, setTheme, theme, toggleBrowserDock, toggleCodeSide, toggleRightPanel, toggleTerminal, toggleWsChanges, toggleWsSide } from './ui'
+import { act, applyTheme, closeMenu, copyText, isTyping, kbd, menu, openMenu, overlays, panels, setBrowserDock, setCodeChatWidth, setTheme, theme, toggleBrowserDock, toggleCodeSide, toggleRightPanel, toggleTerminal, toggleWsChanges, toggleWsSide } from './ui'
 import { startBrowserBridge, stopBrowserBridge } from './browserBridge'
 import { disposeWindowControls, initWindowControls, isMaximized } from './window'
 import Workspace from './views/Workspace.vue'
@@ -29,6 +29,12 @@ import { stopLiveSession } from './liveVoice'
 const navIndex = computed(() => NAV_SECTIONS.findIndex((n) => n.id === state.view))
 // Once opened, Code stays mounted so editor tabs survive switching sections.
 const codeSeen = ref(false)
+watch(
+  () => [state.view, state.settingsTab, overlays.palette, overlays.shortcuts, overlays.picker, overlays.imageStudio],
+  () => {
+    if (menu.open) closeMenu(false)
+  },
+)
 watch(
   () => state.view,
   (v) => {
@@ -152,6 +158,7 @@ function onKey(e: KeyboardEvent) {
   const k = e.key.toLowerCase()
   if (mod && !e.shiftKey && !e.altKey && k === 'k') {
     e.preventDefault()
+    if (menu.open) closeMenu(false)
     overlays.palette = !overlays.palette
     return
   }
@@ -162,11 +169,13 @@ function onKey(e: KeyboardEvent) {
   }
   if (mod && !e.altKey && (k === '/' || k === '?')) {
     e.preventDefault()
+    if (menu.open) closeMenu(false)
     overlays.shortcuts = !overlays.shortcuts
     return
   }
   if (mod && !e.shiftKey && !e.altKey && k === ',') {
     e.preventDefault()
+    if (menu.open) closeMenu(false)
     openSettings()
     return
   }

@@ -1,6 +1,6 @@
 import { reactive, computed } from 'vue'
 import { api } from './api'
-import { toast } from './ui'
+import { hydrateLayoutFromSettings, toast, updateLayoutPrefs } from './ui'
 
 export interface ModelInfo {
   id: string
@@ -554,19 +554,24 @@ export async function boot() {
     if (Array.isArray(s.approvals)) state.approvals = s.approvals
     state.projects = s.projects
     state.settings = s.settings
+    const hydrated = hydrateLayoutFromSettings(s.settings?.['ui.layout'])
+    if (hydrated?.lastView && !location.hash.replace(/^#/, '')) {
+      const hv = hydrated.lastView as View
+      if (NAV_SECTIONS.some((n) => n.id === hv)) state.view = hv
+    }
     state.threadsLoading = true
     try {
       await loadThreads()
     } finally {
       state.threadsLoading = false
     }
-    const lastThread = localStorage.getItem('ks.lastThread')
+    const lastThread = hydrated?.lastThreadId || localStorage.getItem('ks.lastThread')
     const foundThread = lastThread ? state.threads.find((t) => t.id === lastThread) : null
     if (foundThread) {
       state.threadId = foundThread.id
       state.projectId = foundThread.project_id || ''
     } else {
-      const lastProj = localStorage.getItem('ks.project')
+      const lastProj = hydrated?.lastProjectId || localStorage.getItem('ks.project')
       const pick = state.projects.find((p) => p.id === lastProj)
       state.projectId = pick ? pick.id : ''
       state.threadId = ''
@@ -784,6 +789,7 @@ export async function selectProject(id: string) {
     state.threadId = ''
     localStorage.removeItem('ks.lastThread')
   }
+  updateLayoutPrefs({ lastProjectId: state.projectId, lastThreadId: state.threadId })
   pushHistory()
 }
 
@@ -800,6 +806,7 @@ export function selectThread(id: string) {
   } else {
     localStorage.removeItem('ks.lastThread')
   }
+  updateLayoutPrefs({ lastProjectId: state.projectId, lastThreadId: state.threadId })
   pushHistory()
 }
 
@@ -809,6 +816,7 @@ export function startNewChat(projectId = '') {
   state.threadId = ''
   localStorage.setItem('ks.project', projectId)
   localStorage.removeItem('ks.lastThread')
+  updateLayoutPrefs({ lastProjectId: projectId, lastThreadId: '' })
   pushHistory()
 }
 
@@ -862,6 +870,7 @@ export function patchThread(t: Thread) {
 export function go(view: View) {
   state.view = view
   location.hash = view === 'seats' ? `settings/${state.settingsTab}` : view
+  updateLayoutPrefs({ lastView: view })
   pushHistory()
 }
 

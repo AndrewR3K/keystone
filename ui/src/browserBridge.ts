@@ -60,6 +60,7 @@ export const browserOccluded = computed(
     overlays.shortcuts ||
     overlays.picker ||
     overlays.imageStudio ||
+    overlays.activeModals > 0 ||
     menu.open ||
     confirmState.open ||
     browserState.importOpen ||

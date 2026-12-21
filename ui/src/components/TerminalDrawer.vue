@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 import { currentThread, go, project, state } from '../store'
-import { act, kbd, onAct, openMenu, openProjectPicker, openRightTab, panels, setTerminal, toast, type MenuItem } from '../ui'
+import { act, kbd, onAct, openMenu, openProjectPicker, openRightTab, panels, setBottomHeight, setTerminal, toast, type MenuItem } from '../ui'
 import { activeBrowserTab, fetchBrowserConsole, fetchBrowserNetwork, hasNativeBrowser, syncNativeBrowser } from '../browserBridge'
 import { dbg, evalDebug } from '../debug'
 import Icon from './Icon.vue'
@@ -30,6 +30,12 @@ const shells = ref<ShellTab[]>([])
 const extraTabs = ref<BuiltinBottomTab[]>(loadExtraTabs())
 const activeKey = ref<string>(localStorage.getItem('ks.bottom.active') || '')
 const height = ref(panels.bottomHeight)
+watch(
+  () => panels.bottomHeight,
+  (h) => {
+    if (!dragging.value && h !== height.value) height.value = h
+  },
+)
 const dragging = ref(false)
 const spawning = ref(false)
 
@@ -289,7 +295,7 @@ function startResize(e: PointerEvent) {
   const up = () => {
     dragging.value = false
     panels.bottomDragging = false
-    localStorage.setItem('ks.term.h', String(height.value))
+    setBottomHeight(height.value)
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', up)
     void syncNativeBrowser()

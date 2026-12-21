@@ -10,11 +10,12 @@ mod browser_cdp;
 
 use browser_cdp::BrowserRuntime;
 use keystone_core::{audit, power, server, updater, Engine};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
 #[cfg(target_os = "macos")]
 use tauri::menu::SubmenuBuilder;
@@ -27,10 +28,127 @@ use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUr
 
 const DESKTOP_PORT: u16 = 4318;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedWindowState {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+impl Default for SavedWindowState {
+    fn default() -> Self {
+        Self { x: 0, y: 0, width: 1440, height: 900, maximized: false }
+    }
+}
+
+struct WindowPersist {
+    state: SavedWindowState,
+    has_bounds: bool,
+    last_saved: Instant,
+}
+
 struct BrowserProfile(PathBuf);
 struct DesktopState {
     engine: Arc<Engine>,
     quitting: AtomicBool,
+    win_persist: Mutex<WindowPersist>,
+}
+
+fn load_saved_window(store: &keystone_core::store::Store) -> Option<SavedWindowState> {
+    let raw = store.get_setting("desktop.window")?;
+    let parsed: SavedWindowState = serde_json::from_str(&raw).ok()?;
+    if parsed.width < 640 || parsed.height < 520 {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn persist_window_now(engine: &Engine, st: &SavedWindowState) {
+    if st.width < 640 || st.height < 520 {
+        return;
+    }
+    if let Ok(s) = serde_json::to_string(st) {
+        let _ = engine.store.set_setting("desktop.window", &s);
+    }
+}
+
+fn capture_and_maybe_save_window(win: &tauri::Window, desktop: &DesktopState, force_flush: bool) {
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let maximized = win.is_maximized().unwrap_or(false);
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+
+    let mut guard = desktop.win_persist.lock().unwrap_or_else(|p| p.into_inner());
+    let mut changed = guard.state.maximized != maximized;
+    guard.state.maximized = maximized;
+
+    // Only capture normal (restored) x/y/w/h when not maximized so un-maximizing remembers real bounds.
+    if !maximized {
+        if let Ok(size) = win.inner_size() {
+            let lw = (size.width as f64 / scale).round() as u32;
+            let lh = (size.height as f64 / scale).round() as u32;
+            if lw >= 640 && lh >= 520 && lw <= 10_000 && lh <= 6_000 {
+                if guard.state.width != lw || guard.state.height != lh {
+                    guard.state.width = lw;
+                    guard.state.height = lh;
+                    changed = true;
+                }
+                guard.has_bounds = true;
+            }
+        }
+        if let Ok(pos) = win.outer_position() {
+            let lx = (pos.x as f64 / scale).round() as i32;
+            let ly = (pos.y as f64 / scale).round() as i32;
+            // Ignore Windows' minimized offscreen sentinel coordinates (-32000, -32000).
+            if lx > -16_000 && ly > -16_000 && lx < 32_000 && ly < 16_000 {
+                if guard.state.x != lx || guard.state.y != ly {
+                    guard.state.x = lx;
+                    guard.state.y = ly;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if !guard.has_bounds {
+        return;
+    }
+    let elapsed = guard.last_saved.elapsed() >= Duration::from_millis(350);
+    if force_flush || (changed && elapsed) {
+        let snap = guard.state.clone();
+        guard.last_saved = Instant::now();
+        drop(guard);
+        persist_window_now(&desktop.engine, &snap);
+    }
+}
+
+fn bounds_visible_on_monitors(app: &AppHandle, st: &SavedWindowState) -> bool {
+    let Ok(monitors) = app.available_monitors() else {
+        return false;
+    };
+    if monitors.is_empty() {
+        return false;
+    }
+    let wx1 = st.x as f64;
+    let wy1 = st.y as f64;
+    let wx2 = wx1 + st.width as f64;
+    let wy2 = wy1 + st.height as f64;
+    for m in monitors {
+        let s = m.scale_factor().max(0.5);
+        let mx1 = m.position().x as f64 / s;
+        let my1 = m.position().y as f64 / s;
+        let mx2 = mx1 + m.size().width as f64 / s;
+        let my2 = my1 + m.size().height as f64 / s;
+        let ix = (wx2.min(mx2) - wx1.max(mx1)).max(0.0);
+        let iy = (wy2.min(my2) - wy1.max(my1)).max(0.0);
+        if ix >= 120.0 && iy >= 80.0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -42,6 +160,9 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn hide_main_to_tray(app: &AppHandle) {
+    if let (Some(win), Some(st)) = (app.get_window("main"), app.try_state::<Arc<DesktopState>>()) {
+        capture_and_maybe_save_window(&win, &st, true);
+    }
     for (lbl, wv) in app.webviews() {
         if lbl.starts_with("browser_") {
             let _ = wv.hide();
@@ -61,6 +182,9 @@ async fn app_hide_to_tray(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn app_quit(app: AppHandle) -> Result<(), String> {
     let st = app.state::<Arc<DesktopState>>();
+    if let Some(win) = app.get_window("main") {
+        capture_and_maybe_save_window(&win, &st, true);
+    }
     st.quitting.store(true, Ordering::SeqCst);
     st.engine.power.release();
     app.exit(0);
@@ -613,9 +737,15 @@ fn main() {
         audit::start_scan(&warm);
     });
 
+    let initial_saved_win = load_saved_window(&engine.store);
     let desktop_state = Arc::new(DesktopState {
         engine: engine.clone(),
         quitting: AtomicBool::new(false),
+        win_persist: Mutex::new(WindowPersist {
+            state: initial_saved_win.clone().unwrap_or_default(),
+            has_bounds: initial_saved_win.is_some(),
+            last_saved: Instant::now() - Duration::from_secs(10),
+        }),
     });
     // Sync initial Keep-Awake policy right on launch (e.g. if user chose "always").
     engine.power.sync(&engine);
@@ -679,12 +809,39 @@ fn main() {
                 let _ = app.set_menu(app_menu);
             }
 
+            let saved_win = load_saved_window(&setup_state.engine.store);
+            let (default_w, default_h) = app
+                .primary_monitor()
+                .ok()
+                .flatten()
+                .map(|m| {
+                    let s = m.scale_factor().max(0.5);
+                    let mw = m.size().width as f64 / s;
+                    let mh = m.size().height as f64 / s;
+                    ((mw * 0.86).clamp(1120.0, 1520.0).round(), (mh * 0.88).clamp(740.0, 960.0).round())
+                })
+                .unwrap_or((1440.0, 900.0));
+
             let mut win_builder = WindowBuilder::new(app, "main")
                 .title("Keystone")
-                .inner_size(1360.0, 860.0)
                 .min_inner_size(640.0, 520.0)
                 .shadow(true)
                 .visible(false);
+            let mut restore_maximized = false;
+            if let Some(ref sw) = saved_win {
+                restore_maximized = sw.maximized;
+                if bounds_visible_on_monitors(app.handle(), sw) {
+                    win_builder = win_builder
+                        .inner_size(sw.width as f64, sw.height as f64)
+                        .position(sw.x as f64, sw.y as f64);
+                } else {
+                    win_builder = win_builder
+                        .inner_size((sw.width as f64).min(default_w), (sw.height as f64).min(default_h))
+                        .center();
+                }
+            } else {
+                win_builder = win_builder.inner_size(default_w, default_h).center();
+            }
             #[cfg(target_os = "macos")]
             {
                 win_builder = win_builder
@@ -702,12 +859,16 @@ fn main() {
             let chrome = if dark { Color(0x0d, 0x0f, 0x10, 0xff) } else { Color(0xea, 0xe7, 0xdd, 0xff) };
             let _ = window.set_background_color(Some(chrome));
 
+            if restore_maximized {
+                let _ = window.maximize();
+            }
+
             let target = url.parse().expect("loopback URL is valid");
             let main_builder = WebviewBuilder::new("main", WebviewUrl::External(target))
                 .on_navigation(move |u| u.as_str().starts_with(&origin));
 
             let scale = window.scale_factor().unwrap_or(1.0);
-            let phys = window.inner_size().unwrap_or(tauri::PhysicalSize::new(1360, 860));
+            let phys = window.inner_size().unwrap_or(tauri::PhysicalSize::new(default_w as u32, default_h as u32));
             let init_logical = phys.to_logical::<f64>(scale);
             let main_wv = window.add_child(main_builder, LogicalPosition::new(0.0, 0.0), init_logical)?;
 
@@ -788,6 +949,9 @@ fn main() {
                         let _ = app_h.emit_to("main", "power:changed", json!(st));
                     }
                     "tray_quit" => {
+                        if let Some(win) = app_h.get_window("main") {
+                            capture_and_maybe_save_window(&win, &tray_state, true);
+                        }
                         tray_state.quitting.store(true, Ordering::SeqCst);
                         tray_state.engine.power.release();
                         app_h.exit(0);
@@ -844,8 +1008,13 @@ fn main() {
                 WindowEvent::Resized(new_size) => {
                     let s = win_resize.scale_factor().unwrap_or(1.0);
                     let _ = wv_resize.set_size(new_size.to_logical::<f64>(s));
+                    capture_and_maybe_save_window(&win_resize, &close_state, false);
+                }
+                WindowEvent::Moved(_) => {
+                    capture_and_maybe_save_window(&win_resize, &close_state, false);
                 }
                 WindowEvent::CloseRequested { api, .. } => {
+                    capture_and_maybe_save_window(&win_resize, &close_state, true);
                     if !close_state.quitting.load(Ordering::SeqCst)
                         && power::PowerGuard::read_tray_on_close(&close_state.engine.store)
                     {
@@ -859,6 +1028,12 @@ fn main() {
             });
 
             window.show()?;
+            if restore_maximized {
+                let s = window.scale_factor().unwrap_or(1.0);
+                if let Ok(cur) = window.inner_size() {
+                    let _ = main_wv.set_size(cur.to_logical::<f64>(s));
+                }
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { go, project, state } from '../store'
 import {
   ALL_RIGHT_TABS,
@@ -25,6 +25,38 @@ import FileTree from './FileTree.vue'
 import Icon from './Icon.vue'
 
 const dockEl = ref<HTMLElement | null>(null)
+const parentWidth = ref(typeof window !== 'undefined' ? Math.max(640, window.innerWidth - 48) : 1312)
+let parentObserver: ResizeObserver | null = null
+
+function measureParent() {
+  const pw = dockEl.value?.parentElement?.getBoundingClientRect().width
+  if (pw && pw > 200) {
+    parentWidth.value = Math.round(pw)
+  } else if (typeof window !== 'undefined') {
+    parentWidth.value = Math.max(640, window.innerWidth - 48)
+  }
+}
+
+onMounted(() => {
+  measureParent()
+  window.addEventListener('resize', measureParent)
+  const par = dockEl.value?.parentElement
+  if (par && typeof ResizeObserver !== 'undefined') {
+    parentObserver = new ResizeObserver(measureParent)
+    parentObserver.observe(par)
+  }
+})
+
+// Keep the chat column comfortable even when reopening on a smaller window (without overwriting the user's saved wide width).
+const sidebarReserve = computed(() => (state.view === 'workspace' && panels.wsSide ? 248 : 0))
+const maxRightWidth = computed(() => {
+  const avail = parentWidth.value - sidebarReserve.value
+  // Always reserve comfortable room for the chat composer (440px on standard/wide windows, 360px on narrow windows).
+  const minMain = avail >= 860 ? 440 : 360
+  return Math.max(300, Math.round(avail - minMain))
+})
+const effectiveRightWidth = computed(() => Math.min(panels.rightWidth, maxRightWidth.value))
+
 const isFullBrowser = computed(() => state.view === 'browser')
 const isExpanded = computed(() => isFullBrowser.value || (panels.rightOpen && panels.rightTabs.length > 0))
 
@@ -72,6 +104,9 @@ function onTransitionEnd(e: TransitionEvent) {
 onBeforeUnmount(() => {
   window.clearTimeout(transitionTimer)
   panels.rightTransitioning = false
+  window.removeEventListener('resize', measureParent)
+  parentObserver?.disconnect()
+  parentObserver = null
 })
 
 function startResize(e: PointerEvent) {
@@ -83,9 +118,9 @@ function startResize(e: PointerEvent) {
   }
   const startX = e.clientX
   const renderedW = dockEl.value?.getBoundingClientRect().width
-  const startW = renderedW && renderedW > 0 ? Math.round(renderedW) : panels.rightWidth
-  const parentW = dockEl.value?.parentElement?.getBoundingClientRect().width || window.innerWidth
-  const maxW = Math.max(320, Math.round(parentW - 220))
+  const startW = renderedW && renderedW > 0 ? Math.round(renderedW) : effectiveRightWidth.value
+  measureParent()
+  const maxW = maxRightWidth.value
   panels.rightDragging = true
   panels.browserDragging = true
   const move = (ev: PointerEvent) => {
@@ -111,12 +146,12 @@ function startResize(e: PointerEvent) {
 function resizeKey(e: KeyboardEvent) {
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
   e.preventDefault()
-  const parentW = dockEl.value?.parentElement?.getBoundingClientRect().width || window.innerWidth
-  const maxW = Math.max(320, Math.round(parentW - 220))
-  setRightWidth(panels.rightWidth + (e.key === 'ArrowLeft' ? 28 : -28), maxW)
+  measureParent()
+  setRightWidth(effectiveRightWidth.value + (e.key === 'ArrowLeft' ? 28 : -28), maxRightWidth.value)
 }
 function resetWidth() {
-  setRightWidth(Math.round(window.innerWidth * 0.44))
+  measureParent()
+  setRightWidth(Math.min(Math.round((parentWidth.value - sidebarReserve.value) * 0.45), maxRightWidth.value))
 }
 
 function tabMeta(id: RightTabId) {
@@ -151,7 +186,8 @@ function openFileInEditor(path: string) {
 const dockStyle = computed(() => {
   if (isFullBrowser.value) return undefined
   return {
-    '--rp-w': `${panels.rightWidth}px`,
+    '--rp-w': `${effectiveRightWidth.value}px`,
+    '--rp-max-w': `${maxRightWidth.value}px`,
   }
 })
 </script>
@@ -297,7 +333,7 @@ const dockStyle = computed(() => {
   flex-direction: row;
   flex: none;
   width: 0;
-  max-width: calc(100% - 220px);
+  max-width: var(--rp-max-w, calc(100% - 360px));
   min-width: 0;
   min-height: 0;
   height: 100%;

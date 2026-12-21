@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Draws the one open menu (right-click or dropdown). Arrow keys, Home/End, type-ahead, Enter, Esc.
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { menu, closeMenu, type MenuItem } from '../ui'
 import Icon from './Icon.vue'
 
@@ -57,12 +57,22 @@ function dismiss(e: Event) {
 }
 const off = () => closeMenu(false)
 
+function onWindowKey(e: KeyboardEvent) {
+  if (!menu.open) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeMenu(true)
+  }
+}
+
 watch(
   () => menu.open,
   async (open) => {
     if (!open) {
       window.removeEventListener('pointerdown', dismiss, true)
       window.removeEventListener('wheel', dismiss, true)
+      window.removeEventListener('keydown', onWindowKey, true)
       window.removeEventListener('resize', off)
       window.removeEventListener('blur', off)
       return
@@ -91,10 +101,18 @@ watch(
     m.focus()
     window.addEventListener('pointerdown', dismiss, true)
     window.addEventListener('wheel', dismiss, true)
+    window.addEventListener('keydown', onWindowKey, true)
     window.addEventListener('resize', off)
     window.addEventListener('blur', off)
   },
 )
+onBeforeUnmount(() => {
+  window.removeEventListener('pointerdown', dismiss, true)
+  window.removeEventListener('wheel', dismiss, true)
+  window.removeEventListener('keydown', onWindowKey, true)
+  window.removeEventListener('resize', off)
+  window.removeEventListener('blur', off)
+})
 </script>
 
 <template>

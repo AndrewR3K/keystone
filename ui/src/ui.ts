@@ -336,6 +336,7 @@ export const overlays = reactive({
   picker: false,
   pickerMode: 'open' as 'open' | 'create',
   imageStudio: false,
+  activeModals: 0,
 })
 
 export function openProjectPicker(mode: 'open' | 'create' = 'open') {
@@ -421,7 +422,7 @@ export const panels = reactive({
   rightOpen: initialRightOpen,
   rightTabs: initialRightTabs as RightTabId[],
   rightActiveTab: initialRightActive as RightTabId,
-  rightWidth: Math.max(240, Number(localStorage.getItem('ks.right.w') || localStorage.getItem('ks.browser.w')) || 520),
+  rightWidth: Math.max(280, Number(localStorage.getItem('ks.right.w') || localStorage.getItem('ks.browser.w')) || 480),
   rightDragging: false,
   rightTransitioning: false,
   changesCount: 0,
@@ -429,14 +430,204 @@ export const panels = reactive({
   // Kept in sync with rightOpen / rightActiveTab for backward compatibility across views & shortcuts.
   wsChanges: initialRightOpen && initialRightActive === 'changes',
   browser: initialRightOpen && initialRightActive === 'browser',
-  browserWidth: Math.max(240, Number(localStorage.getItem('ks.right.w') || localStorage.getItem('ks.browser.w')) || 520),
+  browserWidth: Math.max(280, Number(localStorage.getItem('ks.right.w') || localStorage.getItem('ks.browser.w')) || 480),
   browserDragging: false,
-  terminal: false,
+  terminal: localStorage.getItem('ks.term.open') === '1',
   bottomHeight: Math.min(540, Math.max(160, Number(localStorage.getItem('ks.term.h')) || 250)),
   bottomDragging: false,
 })
 
-function syncRightAliases() {
+// Durable cross-restart UI layout & workspace preferences (backed by SQLite `settings["ui.layout"]`
+// so saved layout survives desktop restarts, fallback ports, and switching between desktop & browser).
+export interface PersistedLayoutPrefs {
+  lastView?: string
+  lastProjectId?: string
+  lastThreadId?: string
+  activityView?: 'compact' | 'expanded' | 'clean'
+  liveThoughts?: boolean
+  defaultSeat?: string
+  defaultModel?: string
+  defaultEffort?: string
+  defaultMode?: string
+}
+
+export const layoutPrefs = reactive<PersistedLayoutPrefs>({
+  lastView: '',
+  lastProjectId: localStorage.getItem('ks.project') || '',
+  lastThreadId: localStorage.getItem('ks.lastThread') || '',
+  activityView: (localStorage.getItem('ks.activity_view') as PersistedLayoutPrefs['activityView']) || 'compact',
+  liveThoughts: localStorage.getItem('ks.live_thoughts') !== '0',
+  defaultSeat: localStorage.getItem('ks.seat') || '',
+  defaultModel: localStorage.getItem('ks.model') || 'auto',
+  defaultEffort: localStorage.getItem('ks.effort') || '',
+  defaultMode: localStorage.getItem('ks.mode') || '',
+})
+
+let layoutHydrated = false
+let layoutSaveTimer = 0
+let layoutDirty = false
+
+function buildLayoutSnapshot(): string {
+  return JSON.stringify({
+    v: 1,
+    wsSide: panels.wsSide,
+    codeSide: panels.codeSide,
+    codeChat: panels.codeChat,
+    codeChatWidth: panels.codeChatWidth,
+    rightOpen: panels.rightOpen,
+    rightTabs: panels.rightTabs,
+    rightActiveTab: panels.rightActiveTab,
+    rightWidth: panels.rightWidth,
+    terminal: panels.terminal,
+    bottomHeight: panels.bottomHeight,
+    theme: theme.value,
+    lastView: layoutPrefs.lastView || '',
+    lastProjectId: layoutPrefs.lastProjectId || '',
+    lastThreadId: layoutPrefs.lastThreadId || '',
+    activityView: layoutPrefs.activityView || 'compact',
+    liveThoughts: layoutPrefs.liveThoughts !== false,
+    defaultSeat: layoutPrefs.defaultSeat || '',
+    defaultModel: layoutPrefs.defaultModel || 'auto',
+    defaultEffort: layoutPrefs.defaultEffort || '',
+    defaultMode: layoutPrefs.defaultMode || '',
+  })
+}
+
+export function flushLayoutPersist(keepalive = false) {
+  if (!layoutHydrated || !layoutDirty) return
+  window.clearTimeout(layoutSaveTimer)
+  layoutSaveTimer = 0
+  layoutDirty = false
+  const body = JSON.stringify({ 'ui.layout': buildLayoutSnapshot() })
+  try {
+    void fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body,
+      keepalive,
+    }).catch(() => {})
+  } catch {
+    /* ignore */
+  }
+}
+
+export function schedulePersistLayout() {
+  if (!layoutHydrated) return
+  layoutDirty = true
+  window.clearTimeout(layoutSaveTimer)
+  layoutSaveTimer = window.setTimeout(() => flushLayoutPersist(false), 280)
+}
+
+export function updateLayoutPrefs(patch: Partial<PersistedLayoutPrefs>) {
+  Object.assign(layoutPrefs, patch)
+  schedulePersistLayout()
+}
+
+export function hydrateLayoutFromSettings(raw?: string): PersistedLayoutPrefs | null {
+  layoutHydrated = true
+  if (!raw || !raw.trim()) {
+    // First run on SQLite layout persistence: save clean initial defaults immediately so future restarts match.
+    schedulePersistLayout()
+    return null
+  }
+  try {
+    const d = JSON.parse(raw)
+    if (!d || typeof d !== 'object') return null
+    if (typeof d.wsSide === 'boolean') {
+      panels.wsSide = d.wsSide
+      localStorage.setItem('ks.side', d.wsSide ? '1' : '0')
+    }
+    if (typeof d.codeSide === 'boolean') {
+      panels.codeSide = d.codeSide
+      localStorage.setItem('ks.code.side', d.codeSide ? '1' : '0')
+    }
+    if (typeof d.codeChat === 'boolean') {
+      panels.codeChat = d.codeChat
+      localStorage.setItem('ks.code.chat', d.codeChat ? '1' : '0')
+    }
+    if (typeof d.codeChatWidth === 'number' && Number.isFinite(d.codeChatWidth)) {
+      panels.codeChatWidth = Math.round(Math.min(720, Math.max(260, d.codeChatWidth)))
+      localStorage.setItem('ks.code.chat.w', String(panels.codeChatWidth))
+    }
+    if (Array.isArray(d.rightTabs)) {
+      const valid = d.rightTabs.filter(
+        (x: unknown): x is RightTabId => x === 'changes' || x === 'browser' || x === 'files' || x === 'debug' || x === 'extensions',
+      )
+      if (valid.length) panels.rightTabs = valid
+    }
+    if (typeof d.rightActiveTab === 'string' && panels.rightTabs.includes(d.rightActiveTab as RightTabId)) {
+      panels.rightActiveTab = d.rightActiveTab as RightTabId
+    }
+    if (typeof d.rightOpen === 'boolean') {
+      panels.rightOpen = d.rightOpen
+    }
+    if (typeof d.rightWidth === 'number' && Number.isFinite(d.rightWidth)) {
+      const w = Math.round(Math.max(280, Math.min(1800, d.rightWidth)))
+      panels.rightWidth = w
+      panels.browserWidth = w
+      localStorage.setItem('ks.right.w', String(w))
+      localStorage.setItem('ks.browser.w', String(w))
+    }
+    if (typeof d.terminal === 'boolean') {
+      panels.terminal = d.terminal
+      localStorage.setItem('ks.term.open', d.terminal ? '1' : '0')
+    }
+    if (typeof d.bottomHeight === 'number' && Number.isFinite(d.bottomHeight)) {
+      panels.bottomHeight = Math.round(Math.min(640, Math.max(140, d.bottomHeight)))
+      localStorage.setItem('ks.term.h', String(panels.bottomHeight))
+    }
+    if (d.theme === 'system' || d.theme === 'light' || d.theme === 'dark') {
+      theme.value = d.theme
+      if (d.theme === 'system') localStorage.removeItem('ks.theme')
+      else localStorage.setItem('ks.theme', d.theme)
+      applyTheme()
+    }
+    syncRightAliases(false)
+
+    if (typeof d.lastView === 'string') layoutPrefs.lastView = d.lastView
+    if (typeof d.lastProjectId === 'string') {
+      layoutPrefs.lastProjectId = d.lastProjectId
+      localStorage.setItem('ks.project', d.lastProjectId)
+    }
+    if (typeof d.lastThreadId === 'string') {
+      layoutPrefs.lastThreadId = d.lastThreadId
+      if (d.lastThreadId) localStorage.setItem('ks.lastThread', d.lastThreadId)
+      else localStorage.removeItem('ks.lastThread')
+    }
+    if (d.activityView === 'compact' || d.activityView === 'expanded' || d.activityView === 'clean') {
+      layoutPrefs.activityView = d.activityView
+      localStorage.setItem('ks.activity_view', d.activityView)
+    }
+    if (typeof d.liveThoughts === 'boolean') {
+      layoutPrefs.liveThoughts = d.liveThoughts
+      localStorage.setItem('ks.live_thoughts', d.liveThoughts ? '1' : '0')
+    }
+    if (typeof d.defaultSeat === 'string' && d.defaultSeat) {
+      layoutPrefs.defaultSeat = d.defaultSeat
+      localStorage.setItem('ks.seat', d.defaultSeat)
+    }
+    if (typeof d.defaultModel === 'string' && d.defaultModel) {
+      layoutPrefs.defaultModel = d.defaultModel
+      localStorage.setItem('ks.model', d.defaultModel)
+    }
+    if (typeof d.defaultEffort === 'string') {
+      layoutPrefs.defaultEffort = d.defaultEffort
+      localStorage.setItem('ks.effort', d.defaultEffort)
+    }
+    if (typeof d.defaultMode === 'string' && d.defaultMode) {
+      layoutPrefs.defaultMode = d.defaultMode
+      localStorage.setItem('ks.mode', d.defaultMode)
+    }
+    return { ...layoutPrefs }
+  } catch {
+    return null
+  }
+}
+
+window.addEventListener('pagehide', () => flushLayoutPersist(true))
+window.addEventListener('beforeunload', () => flushLayoutPersist(true))
+
+function syncRightAliases(persist = true) {
   panels.wsChanges = panels.rightOpen && panels.rightActiveTab === 'changes' && panels.rightTabs.includes('changes')
   panels.browser = panels.rightOpen && panels.rightActiveTab === 'browser' && panels.rightTabs.includes('browser')
   panels.browserWidth = panels.rightWidth
@@ -445,13 +636,22 @@ function syncRightAliases() {
   localStorage.setItem('ks.right.tabs', JSON.stringify(panels.rightTabs))
   localStorage.setItem('ks.right.tab', panels.rightActiveTab)
   localStorage.setItem('ks.browser.dock', panels.browser ? '1' : '0')
+  if (persist) schedulePersistLayout()
 }
 
 export function setTerminal(open: boolean) {
   panels.terminal = open
+  localStorage.setItem('ks.term.open', open ? '1' : '0')
+  schedulePersistLayout()
 }
 export function toggleTerminal() {
-  panels.terminal = !panels.terminal
+  setTerminal(!panels.terminal)
+}
+export function setBottomHeight(h: number) {
+  const clamped = Math.round(Math.min(640, Math.max(120, h)))
+  panels.bottomHeight = clamped
+  localStorage.setItem('ks.term.h', String(clamped))
+  schedulePersistLayout()
 }
 export function setRightOpen(open: boolean) {
   if (open && !panels.rightTabs.length) {
@@ -490,12 +690,13 @@ export function toggleRightTab(tab: RightTabId) {
   }
 }
 export function setRightWidth(w: number, maxOverride?: number) {
-  const max = maxOverride ?? Math.max(480, Math.round(window.innerWidth - 260))
-  const clamped = Math.round(Math.max(240, Math.min(max, w)))
+  const max = maxOverride ?? Math.max(480, Math.round(window.innerWidth - 360))
+  const clamped = Math.round(Math.max(280, Math.min(max, w)))
   panels.rightWidth = clamped
   panels.browserWidth = clamped
   localStorage.setItem('ks.right.w', String(clamped))
   localStorage.setItem('ks.browser.w', String(clamped))
+  schedulePersistLayout()
 }
 export function setBrowserDock(open: boolean) {
   if (open) {
@@ -515,6 +716,7 @@ export function setBrowserWidth(w: number) {
 export function setWsSide(open: boolean) {
   panels.wsSide = open
   localStorage.setItem('ks.side', open ? '1' : '0')
+  schedulePersistLayout()
 }
 export function toggleWsSide() {
   setWsSide(!panels.wsSide)
@@ -522,6 +724,7 @@ export function toggleWsSide() {
 export function setCodeSide(open: boolean) {
   panels.codeSide = open
   localStorage.setItem('ks.code.side', open ? '1' : '0')
+  schedulePersistLayout()
 }
 export function toggleCodeSide() {
   setCodeSide(!panels.codeSide)
@@ -529,6 +732,7 @@ export function toggleCodeSide() {
 export function setCodeChat(open: boolean) {
   panels.codeChat = open
   localStorage.setItem('ks.code.chat', open ? '1' : '0')
+  schedulePersistLayout()
 }
 export function toggleCodeChat() {
   setCodeChat(!panels.codeChat)
@@ -538,6 +742,7 @@ export function setCodeChatWidth(w: number) {
   const clamped = Math.round(Math.max(240, Math.min(max, w)))
   panels.codeChatWidth = clamped
   localStorage.setItem('ks.code.chat.w', String(clamped))
+  schedulePersistLayout()
 }
 export function setWsChanges(open: boolean) {
   if (open) openRightTab('changes')
@@ -559,6 +764,7 @@ export function setTheme(t: Theme) {
   theme.value = t
   if (t === 'system') localStorage.removeItem('ks.theme')
   else localStorage.setItem('ks.theme', t)
+  schedulePersistLayout()
   // Colours cross-fade once instead of snapping.
   const root = document.documentElement
   root.classList.add('theme-shift')

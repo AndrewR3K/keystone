@@ -277,7 +277,7 @@ function onKey(e: KeyboardEvent) {
     <div class="pal-search">
       <Icon name="search" :size="17" />
       <input v-model="q" data-autofocus type="text" placeholder="Search commands, projects and threads" aria-label="Search commands, projects and threads" spellcheck="false" autocomplete="off" @keydown="onKey" />
-      <kbd>Esc</kbd>
+      <button type="button" class="pal-esc" aria-label="Close command palette" @click="close"><kbd>Esc</kbd></button>
     </div>
     <div ref="list" class="pal-list" role="listbox">
       <template v-for="(c, i) in results" :key="c.id">
@@ -317,6 +317,18 @@ function onKey(e: KeyboardEvent) {
   background: transparent;
   color: var(--ink);
   font-size: 15px;
+}
+.pal-esc {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+.pal-esc:hover kbd {
+  border-color: var(--line-strong);
+  color: var(--ink);
 }
 .pal-list {
   overflow-y: auto;

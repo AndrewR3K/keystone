@@ -2,6 +2,7 @@
 // The one dialog shell: scrim, pop-in, focus trap, Esc and click-outside to close,
 // focus returned to whatever opened it.
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { menu, overlays } from '../ui'
 import Icon from './Icon.vue'
 
 const props = withDefaults(defineProps<{ title?: string; width?: number; bare?: boolean; top?: boolean; label?: string }>(), { width: 480 })
@@ -18,6 +19,7 @@ function focusables(): HTMLElement[] {
 }
 function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape') {
+    if (menu.open) return
     e.preventDefault()
     e.stopPropagation()
     emit('close')
@@ -36,14 +38,27 @@ function onKey(e: KeyboardEvent) {
     first.focus()
   }
 }
+function onWindowKey(e: KeyboardEvent) {
+  if (e.key === 'Escape' && !menu.open) {
+    e.preventDefault()
+    e.stopPropagation()
+    emit('close')
+  }
+}
 onMounted(() => {
+  overlays.activeModals++
   returnTo = document.activeElement as HTMLElement | null
+  window.addEventListener('keydown', onWindowKey, true)
   nextTick(() => {
     const auto = box.value?.querySelector<HTMLElement>('[data-autofocus]')
     ;(auto || focusables().find((el) => !el.classList.contains('modal-x')) || box.value)?.focus()
   })
 })
-onBeforeUnmount(() => returnTo?.focus?.())
+onBeforeUnmount(() => {
+  overlays.activeModals = Math.max(0, overlays.activeModals - 1)
+  window.removeEventListener('keydown', onWindowKey, true)
+  returnTo?.focus?.()
+})
 </script>
 
 <template>
