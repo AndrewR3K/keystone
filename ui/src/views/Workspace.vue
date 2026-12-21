@@ -1182,6 +1182,161 @@ async function patch(body: Record<string, unknown>) {
   }
 }
 
+const hasDraft = computed(() => !!(text.value.trim() || attachments.value.length || codeClips.value.length))
+const shortSeatName = computed(() => {
+  const map: Record<string, string> = {
+    claude: 'Claude',
+    codex: 'Codex',
+    antigravity: 'Antigravity',
+    gemini: 'Gemini',
+    copilot: 'Copilot',
+    openrouter: 'OpenRouter',
+    ollama: 'Ollama',
+  }
+  return map[seatId.value] || seat.value?.name || ''
+})
+const modelSecondaryLabel = computed(() => {
+  if (showEffortPicker.value && effort.value) return effortLabel.value
+  return shortSeatName.value
+})
+const shortModeLabel = computed(() => {
+  if (mode.value === 'review') return 'Review'
+  if (mode.value === 'plan') return 'Plan'
+  if (mode.value === 'turbo') return 'Turbo'
+  return 'Auto'
+})
+const modelTriggerTip = computed(() => {
+  const parts = [seat.value?.name || 'Agent', modelLabel.value]
+  if (showEffortPicker.value && effort.value) parts.push(`${effortLabel.value} effort`)
+  return `${parts.join(' · ')} — switch agent, model, or effort`
+})
+
+function unifiedModelMenu(e: MouseEvent) {
+  const list = seat.value?.models || []
+  const levels = showEffortPicker.value ? effortLevelsForSeat(seatId.value) : []
+  const items: (MenuItem | false | null)[] = [
+    { heading: seatLocked.value ? 'Agent CLI (wait for turn to finish)' : 'Agent CLI' },
+    ...usableSeats.value.map(
+      (s): MenuItem => ({
+        label: s.name,
+        hint: s.version.match(/\d+\.\d+(\.\d+)?/)?.[0] || '',
+        checked: s.id === seatId.value,
+        disabled: seatLocked.value && s.id !== seatId.value,
+        run: () => setSeat(s.id),
+      }),
+    ),
+    { sep: true },
+    { heading: seat.value ? `Model · ${seat.value.name}` : 'Model' },
+    isAgent.value && {
+      label: 'Smart Tier',
+      icon: 'bolt',
+      hint: 'Picks per request',
+      checked: model.value === 'auto',
+      run: () => setModel('auto'),
+    },
+    ...list.map((m): MenuItem => {
+      const parts = [TIER_LABEL[m.tier] || '', m.badge || '', m.price_label || ''].filter(Boolean)
+      return {
+        label: m.label,
+        hint: parts.join(' · '),
+        checked: model.value === m.id || (!isAgent.value && model.value === 'auto' && m === list[0]),
+        run: () => setModel(m.id),
+      }
+    }),
+    isAgent.value && {
+      label: 'CLI default',
+      hint: 'Whatever the CLI picks',
+      checked: model.value === 'default',
+      run: () => setModel('default'),
+    },
+    ...(levels.length
+      ? [
+          { sep: true } as MenuItem,
+          { heading: 'Reasoning effort' } as MenuItem,
+          { label: 'Default effort', hint: 'Model decides', checked: !effort.value, run: () => setEffort('') } as MenuItem,
+          ...levels.map(
+            (lvl): MenuItem => ({
+              label: EFFORT_LABEL[lvl] || lvl,
+              hint: EFFORT_HINT[lvl] || '',
+              checked: effort.value === lvl,
+              run: () => setEffort(lvl),
+            }),
+          ),
+        ]
+      : []),
+    { sep: true },
+    { label: 'Agents, models & budgets…', icon: 'sliders', run: () => openSettings('models') },
+  ]
+  openMenu(e.currentTarget as HTMLElement, items)
+}
+
+function composerPlusMenu(e: MouseEvent) {
+  const customCmds = slashCommands.value.filter((c) => c.category === 'Custom Skills')
+  const repoSkills = activeSkills.value.filter((s) => ['deslop', 'diff_reviewer', 'dev_testing_guide', 'release_changelog'].includes(s.id))
+  const items: (MenuItem | false | null)[] = [
+    { heading: 'Attach & create' },
+    { label: 'Attach file, image or PDF…', icon: 'paperclip', disabled: uploading.value, run: () => fileInput.value?.click() },
+    { label: 'Generate image (Image Studio)', icon: 'image', hint: 'Nano Banana / GPT', run: () => (overlays.imageStudio = true) },
+    ...(isAgent.value
+      ? [
+          { sep: true } as MenuItem,
+          { heading: 'Workflows & slash commands (or type /)' } as MenuItem,
+          { label: '/btw · Quick side-question', icon: 'chats', hint: '0 context bloat', run: () => useStarter('/btw ') } as MenuItem,
+          { label: '/goal · Autonomous Goal Mode', icon: 'bolt', hint: 'Deep + verify', run: () => useStarter('/goal ') } as MenuItem,
+          { label: '/grill-me · Architecture interview', icon: 'brain', hint: 'Spec first', run: () => useStarter('/grill-me ') } as MenuItem,
+          { label: '/learn · Persist lesson / setup', icon: 'memory', hint: 'Memory/Rule/Skill', run: () => useStarter('/learn ') } as MenuItem,
+          { label: '/babysit · Keep PR merge-ready', icon: 'pr', hint: 'CI + comments', run: () => useStarter('/babysit') } as MenuItem,
+          { label: '/schedule · Recurring task', icon: 'schedule', hint: 'Scheduler', run: () => useStarter('/schedule 1h ') } as MenuItem,
+          { sep: true } as MenuItem,
+          { heading: 'Keystone Craft (Style System)' } as MenuItem,
+          {
+            label: 'Style System Studio (/craft edit)',
+            icon: 'palette',
+            hint: hasDesignSystem.value ? 'DESIGN.md' : 'Editable',
+            run: () => {
+              if (!project.value && !state.projects.length) toast('Add or open a project workspace first.', 'info')
+              else designModalOpen.value = true
+            },
+          } as MenuItem,
+          { label: 'Learn Style System (/craft learn)', icon: 'refresh', hint: 'Auto-scan', run: () => void runCraftLearnInstant() } as MenuItem,
+          ...(repoSkills.length
+            ? [
+                { sep: true } as MenuItem,
+                { heading: 'Code & release skills' } as MenuItem,
+                ...repoSkills.map(
+                  (s): MenuItem => ({
+                    label: SKILL_ACTION_LABEL[s.id] || s.title,
+                    icon: s.id === 'diff_reviewer' ? 'diff' : 'sparkles',
+                    hint: s.repo_override ? 'Repo skill' : 'Built-in',
+                    run: () => {
+                      if (s.quick_prompt) useStarter(s.quick_prompt)
+                    },
+                  }),
+                ),
+              ]
+            : []),
+          ...(customCmds.length
+            ? [
+                { sep: true } as MenuItem,
+                { heading: 'Custom skills' } as MenuItem,
+                ...customCmds.map(
+                  (c): MenuItem => ({
+                    label: c.name,
+                    icon: 'sparkles',
+                    hint: c.source,
+                    run: () => useStarter(c.insert),
+                  }),
+                ),
+              ]
+            : []),
+          { sep: true } as MenuItem,
+          { label: 'Guardrails, Style System & hooks…', icon: 'shield', run: () => openSettings('guardrails') } as MenuItem,
+        ]
+      : []),
+  ]
+  openMenu(e.currentTarget as HTMLElement, items)
+}
+
 function seatMenu(e: MouseEvent) {
   openMenu(e.currentTarget as HTMLElement, [
     { heading: 'Agent for this thread' },
@@ -3706,8 +3861,8 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
             </div>
           </div>
 
-          <!-- Attached workspace strip (Codex-style: instant assign / switch workspace on start) -->
-          <div v-if="isBlankCanvas || !project" class="ws-dock">
+          <!-- Attached workspace strip (shown on blank new chat to assign workspace before starting) -->
+          <div v-if="isBlankCanvas" class="ws-dock">
             <button
               type="button"
               class="ws-dock-btn"
@@ -3742,7 +3897,7 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
 
           <div
             class="composer panel"
-            :class="{ running, drag: dragOver, 'has-ws-dock': isBlankCanvas || !project }"
+            :class="{ running, drag: dragOver, 'has-ws-dock': isBlankCanvas }"
             @dragover.prevent="dragOver = true"
             @dragleave.self="dragOver = false"
             @drop.prevent="onDropFiles"
@@ -3916,8 +4071,8 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
               <textarea
                 ref="input"
                 v-model="text"
-                :rows="isBlankCanvas ? 2 : 1"
-                :placeholder="ghostSuffix ? '' : live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note into this live voice session…' : running ? 'Queue a follow-up, or type /btw <question>…' : thread?.turns ? 'Reply or type / for commands…' : project ? 'Describe a task, or type / for skills…' : 'Ask anything, type / for commands, or choose a workspace…'"
+                rows="1"
+                :placeholder="ghostSuffix ? '' : live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note…' : running ? 'Queue a follow-up, or /btw <question>…' : 'Ask anything, / for actions'"
                 aria-label="Message"
                 @keydown="onKey"
                 @paste="onPaste"
@@ -3925,128 +4080,151 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
             </div>
             <input ref="fileInput" type="file" multiple hidden accept="image/*,video/*,audio/*,.pdf,.html,.svg,.txt,.md,.json,.csv" @change="onPickFiles" />
             <div class="controls">
-              <button v-tip="'Attach image, video, PDF or file'" class="icon-btn" :disabled="uploading" aria-label="Attach file" @click="fileInput?.click()">
-                <span v-if="uploading" class="spin sm"></span><Icon v-else name="paperclip" :size="15" />
-              </button>
-              <button v-tip="'Generate an image with AI (Nano Banana / GPT Image)'" class="icon-btn" aria-label="Generate image" @click="overlays.imageStudio = true">
-                <Icon name="image" :size="15" />
-              </button>
-              <button v-tip="seatLocked ? 'Wait for the current turn to finish before switching agents' : 'Switch local agent for this thread'" class="pill" :disabled="seatLocked || !usableSeats.length" aria-haspopup="menu" @click="seatMenu">
-                <span class="dot" :class="{ on: seat?.installed }"></span>
-                <span class="truncate">{{ seat?.name || 'No agent' }}</span>
-                <Icon name="down" :size="13" />
-              </button>
-              <button class="pill" :class="{ smart: isSmartTier }" :disabled="!seat" aria-haspopup="menu" @click="modelMenu">
-                <Icon v-if="isSmartTier" name="bolt" :size="13" />
-                <span class="truncate">{{ modelLabel }}</span>
-                <Icon name="down" :size="13" />
-              </button>
-              <button
-                v-if="showEffortPicker"
-                v-tip="'Reasoning effort for this model (Smart Tier sets effort automatically per tier)'"
-                class="pill"
-                :class="{ smart: !!effort }"
-                :disabled="!seat"
-                aria-haspopup="menu"
-                @click="effortMenu"
-              >
-                <Icon name="brain" :size="13" />
-                <span class="truncate">{{ effort ? effortLabel : 'Effort' }}</span>
-                <Icon name="down" :size="13" />
-              </button>
-              <div v-if="isAgent" class="perm-wrap">
+              <div class="ctrl-left">
                 <button
                   type="button"
-                  class="pill"
-                  :class="{ risky: mode === 'turbo', smart: mode === 'review' }"
+                  v-tip="'Attach files, generate images, skills & slash commands'"
+                  class="c-icon"
+                  :disabled="uploading"
                   aria-haspopup="menu"
-                  :aria-expanded="permPopoverOpen"
-                  v-tip="'Local Permissions — control when agents ask for approval'"
-                  @click="togglePermPopover"
+                  aria-label="Attach files, generate images, or run skills"
+                  @click="composerPlusMenu"
                 >
-                  <Icon :name="modeMeta.icon" :size="13" />
-                  <span class="truncate">{{ modeMeta.label }}</span>
-                  <Icon name="down" :size="13" />
+                  <span v-if="uploading" class="spin sm"></span>
+                  <Icon v-else name="plus" :size="16" />
                 </button>
-                <Transition name="rise">
-                  <div v-if="permPopoverOpen" class="perm-pop panel" role="menu" aria-label="Local Permissions">
-                    <div class="perm-pop-head small muted">Local Permissions</div>
-                    <button
-                      v-for="opt in PERMISSION_MODES"
-                      :key="opt.id"
-                      type="button"
-                      role="menuitemradio"
-                      class="perm-opt"
-                      :class="{ on: mode === opt.id, risky: opt.risky }"
-                      :aria-checked="mode === opt.id"
-                      @click="pickPermissionMode(opt.id)"
-                    >
-                      <Icon :name="opt.icon" :size="15" class="perm-opt-ico" />
-                      <span class="perm-opt-body">
-                        <span class="perm-opt-top">
-                          <strong>{{ opt.label }}</strong>
-                          <span v-if="opt.id === state.permissions.default_mode" class="perm-from-badge">From settings</span>
-                        </span>
-                        <span class="perm-opt-desc small muted">{{ opt.desc }}</span>
-                      </span>
-                      <Icon v-if="mode === opt.id" name="check" :size="14" class="perm-opt-chk" />
-                    </button>
-                    <div class="perm-pop-foot">
-                      <button
-                        type="button"
-                        class="perm-foot-btn small muted"
-                        @click="permPopoverOpen = false; openSettings('guardrails')"
-                      >
-                        <Icon name="sliders" :size="12" />
-                        Default policy &amp; allowlist ({{ state.permissions.rules.length }})…
-                      </button>
-                    </div>
-                  </div>
-                </Transition>
+                <button
+                  type="button"
+                  v-tip="modelTriggerTip"
+                  class="c-ghost c-model"
+                  :class="{ smart: isSmartTier }"
+                  :disabled="!seat"
+                  aria-haspopup="menu"
+                  @click="unifiedModelMenu"
+                >
+                  <Icon :name="isSmartTier ? 'bolt' : 'sparkles'" :size="14" class="c-model-ico" />
+                  <span class="c-model-name truncate">{{ modelLabel }}</span>
+                  <span v-if="modelSecondaryLabel" class="c-model-sub truncate">{{ modelSecondaryLabel }}</span>
+                  <Icon name="down" :size="12" class="c-chev" />
+                </button>
               </div>
-              <button v-if="isAgent" v-tip="'Slash commands, workflows, Style System (/craft) & custom skills (or type /)'" class="pill" aria-haspopup="menu" @click="skillsMenu">
-                <Icon name="sparkles" :size="13" />
-                <span class="truncate">Skills</span>
-                <Icon name="down" :size="13" />
-              </button>
-              <span class="grow"></span>
-              <button
-                v-tip="(voiceState.dictating ? 'Finish dictation  ' : 'Dictate message  ') + kbd('alt+m')"
-                class="icon-btn voice-mic-btn"
-                :class="{ active: voiceState.dictating, busy: voiceState.transcribing }"
-                :aria-label="voiceState.dictating ? 'Finish dictation' : 'Dictate message'"
-                :aria-pressed="voiceState.dictating"
-                :disabled="voiceState.transcribing"
-                @click="toggleDictation"
-              >
-                <span v-if="voiceState.transcribing" class="spin sm"></span>
-                <Icon v-else :name="voiceState.dictating ? 'mic-off' : 'mic'" :size="15" />
-              </button>
-              <button
-                v-tip="'Start or switch Live Voice right inside this thread  ' + kbd('alt+v')"
-                class="pill voice-live-pill"
-                :class="{ active: voiceState.liveActive }"
-                aria-haspopup="menu"
-                :aria-pressed="voiceState.liveActive"
-                @click="liveMenu"
-              >
-                <span v-if="voiceState.liveActive" class="dot live"></span>
-                <Icon v-else name="audio-lines" :size="13" />
-                <span class="truncate">{{ voiceState.liveActive ? liveModeLabel : 'Live voice' }}</span>
-                <Icon name="down" :size="12" />
-              </button>
-              <span v-if="!running && text" class="hint-keys faint small"><kbd>Enter</kbd> send <kbd>Shift</kbd><kbd>Enter</kbd> new line</span>
-              <template v-if="running">
-                <button v-if="text.trim() || attachments.length || codeClips.length" class="btn sm" :class="{ busy: queueing }" :disabled="queueing" @click="send">
-                  <Icon name="list-plus" :size="13" /> Queue
+              <div class="ctrl-right">
+                <div v-if="isAgent" class="perm-wrap">
+                  <button
+                    type="button"
+                    class="c-ghost c-perm"
+                    :class="{ risky: mode === 'turbo', smart: mode === 'review' }"
+                    aria-haspopup="menu"
+                    :aria-expanded="permPopoverOpen"
+                    v-tip="'Local Permissions — ' + modeMeta.label"
+                    @click="togglePermPopover"
+                  >
+                    <Icon :name="modeMeta.icon" :size="14" />
+                    <span class="c-perm-lbl">{{ shortModeLabel }}</span>
+                    <Icon name="down" :size="11" class="c-chev" />
+                  </button>
+                  <Transition name="rise">
+                    <div v-if="permPopoverOpen" class="perm-pop panel" role="menu" aria-label="Local Permissions">
+                      <div class="perm-pop-head small muted">Local Permissions</div>
+                      <button
+                        v-for="opt in PERMISSION_MODES"
+                        :key="opt.id"
+                        type="button"
+                        role="menuitemradio"
+                        class="perm-opt"
+                        :class="{ on: mode === opt.id, risky: opt.risky }"
+                        :aria-checked="mode === opt.id"
+                        @click="pickPermissionMode(opt.id)"
+                      >
+                        <Icon :name="opt.icon" :size="15" class="perm-opt-ico" />
+                        <span class="perm-opt-body">
+                          <span class="perm-opt-top">
+                            <strong>{{ opt.label }}</strong>
+                            <span v-if="opt.id === state.permissions.default_mode" class="perm-from-badge">From settings</span>
+                          </span>
+                          <span class="perm-opt-desc small muted">{{ opt.desc }}</span>
+                        </span>
+                        <Icon v-if="mode === opt.id" name="check" :size="14" class="perm-opt-chk" />
+                      </button>
+                      <div class="perm-pop-foot">
+                        <button
+                          type="button"
+                          class="perm-foot-btn small muted"
+                          @click="permPopoverOpen = false; openSettings('guardrails')"
+                        >
+                          <Icon name="sliders" :size="12" />
+                          Default policy &amp; allowlist ({{ state.permissions.rules.length }})…
+                        </button>
+                      </div>
+                    </div>
+                  </Transition>
+                </div>
+                <button
+                  type="button"
+                  v-tip="(voiceState.dictating ? 'Finish dictation  ' : 'Dictate message  ') + kbd('alt+m')"
+                  class="c-icon voice-mic-btn"
+                  :class="{ active: voiceState.dictating, busy: voiceState.transcribing }"
+                  :aria-label="voiceState.dictating ? 'Finish dictation' : 'Dictate message'"
+                  :aria-pressed="voiceState.dictating"
+                  :disabled="voiceState.transcribing"
+                  @click="toggleDictation"
+                >
+                  <span v-if="voiceState.transcribing" class="spin sm"></span>
+                  <Icon v-else :name="voiceState.dictating ? 'mic-off' : 'mic'" :size="15" />
                 </button>
-                <button class="btn stop" :class="{ busy: stopping }" :disabled="stopping" @click="stop">
-                  <span v-if="stopping" class="spin"></span><Icon v-else name="stop" :size="13" /> Stop <kbd v-if="!stopping">Esc</kbd>
+                <template v-if="running">
+                  <button
+                    v-if="hasDraft"
+                    type="button"
+                    v-tip="'Queue follow-up message'"
+                    class="c-orb send"
+                    :class="{ busy: queueing }"
+                    :disabled="queueing"
+                    aria-label="Queue follow-up"
+                    @click="send"
+                  >
+                    <Icon name="arrow-up" :size="15" />
+                  </button>
+                  <button
+                    type="button"
+                    v-tip="'Stop current turn  Esc'"
+                    class="c-orb stop"
+                    :class="{ busy: stopping }"
+                    :disabled="stopping"
+                    aria-label="Stop"
+                    @click="stop"
+                  >
+                    <span v-if="stopping" class="spin sm"></span>
+                    <Icon v-else name="stop" :size="11" />
+                  </button>
+                </template>
+                <button
+                  v-else-if="hasDraft"
+                  type="button"
+                  v-tip="'Send message  Enter'"
+                  class="c-orb send"
+                  :class="{ busy: sending }"
+                  :disabled="sending || !seat"
+                  aria-label="Send message"
+                  @click="send"
+                >
+                  <span v-if="sending" class="spin sm"></span>
+                  <Icon v-else name="arrow-up" :size="15" />
                 </button>
-              </template>
-              <button v-else class="btn primary" :class="{ busy: sending }" :disabled="(!text.trim() && !attachments.length && !codeClips.length) || sending || !seat" @click="send">
-                <span v-if="sending" class="spin"></span><Icon v-else name="send" /> Send
-              </button>
+                <button
+                  v-else
+                  type="button"
+                  v-tip="'Live Voice  ' + kbd('alt+v')"
+                  class="c-orb voice"
+                  :class="{ active: voiceState.liveActive }"
+                  aria-haspopup="menu"
+                  :aria-pressed="voiceState.liveActive"
+                  aria-label="Live Voice"
+                  @click="liveMenu"
+                >
+                  <Icon name="audio-lines" :size="15" />
+                </button>
+              </div>
             </div>
           </div>
           </div>
@@ -5397,13 +5575,16 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
 }
 
 .composer-wrap {
-  padding: 6px 20px 16px;
+  padding: 4px 16px 12px;
   overflow: visible;
   min-width: 0;
   scrollbar-gutter: stable;
 }
 .composer-wrap.centered {
-  padding: 0 24px 16px;
+  padding: 0 20px 14px;
+}
+.ws.docked .composer-wrap {
+  padding: 4px 10px 10px;
 }
 .composer-wrap.centered .col {
   max-width: 740px;
@@ -5428,7 +5609,7 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   margin-bottom: -8px;
   border: 1px solid var(--line);
   border-bottom: 0;
-  border-radius: var(--r-lg) var(--r-lg) 0 0;
+  border-radius: 18px 18px 0 0;
   background: var(--surface);
 }
 .ws-dock-btn {
@@ -5505,16 +5686,18 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   color: var(--warn);
 }
 .composer {
+  container-type: inline-size;
   background: var(--raised);
-  border-color: var(--line-strong);
-  padding: 10px 10px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  padding: 9px 10px 7px 12px;
   transition:
     border-color var(--t-fast) ease,
     box-shadow var(--t-fast) ease;
 }
 .composer:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
 }
 .composer-input-wrap {
   position: relative;
@@ -5524,9 +5707,10 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
 .composer-input-wrap > .ghost-layer {
   grid-area: 1 / 1;
   width: 100%;
-  padding: 4px 6px 8px;
+  padding: 2px 4px 6px;
   font: inherit;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.48;
   white-space: pre-wrap;
   overflow-wrap: break-word;
   box-sizing: border-box;
@@ -5536,18 +5720,19 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   z-index: 1;
   display: block;
   width: 100%;
-  min-height: 36px;
+  min-height: 28px;
   border: 0;
   outline: 0;
   resize: none;
   background: transparent;
-  padding: 4px 6px 8px;
-  line-height: 1.5;
-  max-height: 260px;
+  padding: 2px 4px 6px;
+  font-size: 14px;
+  line-height: 1.48;
+  max-height: 220px;
   caret-color: var(--ink);
 }
 .center-blank .composer textarea {
-  min-height: 54px;
+  min-height: 36px;
 }
 .ghost-layer {
   position: relative;
@@ -5634,8 +5819,171 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
 .controls {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-height: 30px;
+  margin-top: 2px;
+}
+.ctrl-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.ctrl-right {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+.c-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.c-icon:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+.c-icon:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.c-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  min-width: 0;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.c-ghost:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+.c-ghost:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.c-model {
+  max-width: 100%;
+}
+.c-model-ico {
+  flex: none;
+  color: var(--ink-2);
+}
+.c-model.smart .c-model-ico {
+  color: var(--accent-strong);
+}
+.c-model-name {
+  color: var(--ink);
+  font-weight: 500;
+  min-width: 0;
+}
+.c-model-sub {
+  color: var(--ink-3);
+  font-weight: 400;
+  min-width: 0;
+}
+.c-chev {
+  flex: none;
+  color: var(--ink-3);
+  margin-left: -1px;
+}
+.c-perm.risky {
+  color: var(--warn);
+}
+.c-perm.risky:hover {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+.c-perm.smart {
+  color: var(--accent-strong);
+}
+.c-orb {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  transition:
+    transform var(--t-fast) ease,
+    background-color var(--t-fast) ease,
+    opacity var(--t-fast) ease,
+    box-shadow var(--t-fast) ease;
+}
+.c-orb:active:not(:disabled) {
+  transform: scale(0.95);
+}
+.c-orb:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.c-orb.voice {
+  background: var(--ink);
+  color: var(--page);
+}
+.c-orb.voice:hover:not(:disabled) {
+  opacity: 0.9;
+}
+.c-orb.voice.active {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.c-orb.send {
+  background: var(--ink);
+  color: var(--page);
+}
+.c-orb.send:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+.c-orb.stop {
+  background: color-mix(in srgb, var(--bad) 16%, var(--surface));
+  color: var(--bad);
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+}
+.c-orb.stop:hover:not(:disabled) {
+  background: var(--bad);
+  color: #fff;
+}
+@container (max-width: 360px) {
+  .c-model-sub {
+    display: none;
+  }
+}
+.ws.docked .c-model-sub {
+  max-width: 74px;
 }
 .pill {
   display: inline-flex;
@@ -6665,7 +7013,8 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
 .perm-pop {
   position: absolute;
   bottom: calc(100% + 8px);
-  left: 0;
+  right: 0;
+  left: auto;
   width: 340px;
   max-width: calc(100vw - 32px);
   padding: 6px;
