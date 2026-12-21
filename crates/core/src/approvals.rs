@@ -549,6 +549,13 @@ pub fn is_web_fetch_tool(tool_name: &str) -> bool {
     )
 }
 
+pub fn is_ask_user_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "ask_user" | "ask_user_question" | "askuserquestion" | "request_user_input" | "mcp__keystone__ask_user"
+    )
+}
+
 pub fn is_file_edit_tool(tool_name: &str) -> bool {
     matches!(
         tool_name.to_ascii_lowercase().as_str(),
@@ -682,8 +689,8 @@ impl ApprovalHub {
 
         // Keystone's local SQLite memory tools are secret-checked, non-destructive (soft-archived on delete),
         // and safe across Plan, Request Review, Auto, and Turbo modes so agents can proactively save context.
-        if kind == "tool" && is_keystone_memory_tool(tool_name) {
-            return Verdict::Allow("keystone_memory");
+        if kind == "tool" && (is_keystone_memory_tool(tool_name) || is_ask_user_tool(tool_name)) {
+            return Verdict::Allow("keystone_builtin");
         }
 
         // Plan mode blocks mutations and shell execution (except pure read commands).
@@ -835,11 +842,16 @@ impl ApprovalHub {
             );
         }
 
-        // Notify the thread's live stream right away so the UI pops the Approval Card instantaneously.
+        // Notify the thread's live stream right away so the UI pops the Approval / Question Card instantaneously.
         if !thread_id.is_empty() {
             let live = eng.hub.live(&eng.store, &thread_id);
             let _ = live.emit(&eng.store, &thread_id, "approval_request", json!(req), false);
-            live.set_phase(&eng.store, &thread_id, "Waiting for approval", &req.title);
+            let phase_lbl = if req.kind == "user_input" {
+                "Waiting for your answer"
+            } else {
+                "Waiting for approval"
+            };
+            live.set_phase(&eng.store, &thread_id, phase_lbl, &req.title);
         }
 
         let deadline = Instant::now() + Duration::from_secs(MAX_WAIT_SECS);
@@ -1104,6 +1116,346 @@ pub fn check_or_prompt(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Interactive Agent Questions (`ask_user` / Codex `requestUserInput` / Claude `AskUserQuestion`)
+// ---------------------------------------------------------------------------------------------
+
+/// Normalize flexible agent question payloads (`{ questions: [...] }`, `[...]`, or single `{ question, options }`)
+/// into a canonical array of rich question objects supporting single-select, multi-select, descriptions,
+/// and free-response inputs.
+pub fn normalize_user_questions(raw: &Value) -> Result<Vec<Value>, String> {
+    let list: Vec<Value> = if let Some(arr) = raw.get("questions").and_then(|x| x.as_array()) {
+        arr.clone()
+    } else if let Some(arr) = raw.as_array() {
+        arr.clone()
+    } else if raw.get("question").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        vec![raw.clone()]
+    } else {
+        return Err("ask_user requires a `questions` array (or a `question` string).".into());
+    };
+
+    let mut out: Vec<Value> = vec![];
+    for (idx, item) in list.iter().take(6).enumerate() {
+        let q_text = item
+            .get("question")
+            .or_else(|| item.get("prompt"))
+            .or_else(|| item.get("text"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        if q_text.is_empty() {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("q{}", idx + 1));
+        let header = item
+            .get("header")
+            .or_else(|| item.get("title"))
+            .or_else(|| item.get("label"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let multi_select = item
+            .get("multi_select")
+            .or_else(|| item.get("is_multi_select"))
+            .or_else(|| item.get("multiSelect"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let allow_other = item
+            .get("allow_other")
+            .or_else(|| item.get("allowOther"))
+            .or_else(|| item.get("free_response"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true);
+        let placeholder = item
+            .get("placeholder")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        let mut options: Vec<Value> = vec![];
+        if let Some(raw_opts) = item.get("options").and_then(|x| x.as_array()) {
+            for o in raw_opts.iter().take(12) {
+                if let Some(s) = o.as_str() {
+                    let clean = s.trim();
+                    if !clean.is_empty() {
+                        options.push(json!({ "label": clean, "description": "" }));
+                    }
+                } else if let Some(obj) = o.as_object() {
+                    let lbl = obj
+                        .get("label")
+                        .or_else(|| obj.get("title"))
+                        .or_else(|| obj.get("value"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !lbl.is_empty() {
+                        let desc = obj
+                            .get("description")
+                            .or_else(|| obj.get("detail"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        options.push(json!({ "label": lbl, "description": desc }));
+                    }
+                }
+            }
+        }
+
+        out.push(json!({
+            "id": id,
+            "header": header,
+            "question": q_text,
+            "multi_select": multi_select,
+            "allow_other": allow_other,
+            "placeholder": placeholder,
+            "options": options,
+        }));
+    }
+
+    if out.is_empty() {
+        return Err("Provide at least one non-empty question.".into());
+    }
+    Ok(out)
+}
+
+/// Format structured user answers (supporting single-select, multi-select, and custom free response)
+/// into both structured JSON and a concise readable summary for agents and timeline history.
+pub fn format_user_answers(questions: &[Value], decision: &ApprovalDecision) -> Value {
+    let answered = decision.is_allowed();
+    let cancelled = decision.action == "cancel";
+    let skipped = !answered && !cancelled;
+
+    let mut answers_map = serde_json::Map::new();
+    let mut items: Vec<Value> = vec![];
+    let mut lines: Vec<String> = vec![];
+
+    for (idx, q) in questions.iter().enumerate() {
+        let qid = q.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let header = q.get("header").and_then(|x| x.as_str()).unwrap_or("");
+        let question = q.get("question").and_then(|x| x.as_str()).unwrap_or("");
+        let raw_ans = decision.answers.get(qid).unwrap_or(&Value::Null);
+
+        let mut selected: Vec<String> = vec![];
+        let mut custom = String::new();
+        let answer_text = if !answered {
+            String::new()
+        } else if let Some(s) = raw_ans.as_str() {
+            let clean = s.trim().to_string();
+            if !clean.is_empty() {
+                selected.push(clean.clone());
+            }
+            clean
+        } else if let Some(arr) = raw_ans.as_array() {
+            for v in arr {
+                if let Some(s) = v.as_str().map(str::trim).filter(|x| !x.is_empty()) {
+                    selected.push(s.to_string());
+                }
+            }
+            selected.join(", ")
+        } else if let Some(obj) = raw_ans.as_object() {
+            if let Some(arr) = obj.get("selected").and_then(|x| x.as_array()) {
+                for v in arr {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|x| !x.is_empty()) {
+                        selected.push(s.to_string());
+                    }
+                }
+            } else if let Some(s) = obj.get("selected").and_then(|x| x.as_str()).map(str::trim).filter(|x| !x.is_empty()) {
+                selected.push(s.to_string());
+            }
+            if let Some(c) = obj.get("custom").and_then(|x| x.as_str()) {
+                custom = c.trim().to_string();
+            }
+            let explicit = obj.get("text").or_else(|| obj.get("answer")).and_then(|x| x.as_str()).unwrap_or("").trim();
+            if !explicit.is_empty() {
+                explicit.to_string()
+            } else {
+                let mut parts = selected.clone();
+                if !custom.is_empty() && !parts.iter().any(|p| p == &custom) {
+                    parts.push(custom.clone());
+                }
+                parts.join(" — ")
+            }
+        } else {
+            String::new()
+        };
+
+        let mut answer_list = selected.clone();
+        if !custom.is_empty() && !answer_list.iter().any(|p| p == &custom) {
+            answer_list.push(custom.clone());
+        }
+        if answer_list.is_empty() && !answer_text.is_empty() {
+            answer_list.push(answer_text.clone());
+        }
+
+        answers_map.insert(
+            qid.to_string(),
+            json!({
+                "header": header,
+                "question": question,
+                "answer": answer_text,
+                "answers": answer_list,
+                "selected": selected,
+                "custom": custom,
+            }),
+        );
+        items.push(json!({
+            "id": qid,
+            "header": header,
+            "question": question,
+            "answer": answer_text,
+            "selected": selected,
+            "custom": custom,
+        }));
+
+        if answered {
+            let label = if !header.is_empty() {
+                format!("Q{} ({})", idx + 1, header)
+            } else {
+                format!("Q{}", idx + 1)
+            };
+            lines.push(format!(
+                "- {} — {}: {}",
+                label,
+                question,
+                if answer_text.is_empty() { "(no answer)" } else { &answer_text }
+            ));
+        }
+    }
+
+    let summary = if cancelled {
+        "User stopped the turn before answering.".into()
+    } else if skipped {
+        if !decision.reason.trim().is_empty() {
+            format!("User skipped the question(s): {}", decision.reason.trim())
+        } else {
+            "User skipped the question(s) — proceed with sensible defaults and explain your assumptions.".into()
+        }
+    } else {
+        format!("User answered:\n{}", lines.join("\n"))
+    };
+
+    json!({
+        "answered": answered,
+        "skipped": skipped,
+        "cancelled": cancelled,
+        "reason": decision.reason,
+        "answers": Value::Object(answers_map),
+        "items": items,
+        "summary": summary,
+    })
+}
+
+/// Block the calling thread while showing an interactive Codex/Claude-style Question Card in Keystone,
+/// persist a compact `qa` recap event to the thread timeline, and return structured answers + summary.
+pub fn ask_user_blocking(
+    eng: &Engine,
+    thread_id: &str,
+    project_id: &str,
+    seat: &str,
+    title: &str,
+    raw_input: &Value,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    let questions = normalize_user_questions(raw_input)?;
+    let eff_tid = if !thread_id.trim().is_empty() {
+        thread_id.trim().to_string()
+    } else {
+        let running = eng.hub.running_ids();
+        if running.len() == 1 {
+            running[0].clone()
+        } else {
+            String::new()
+        }
+    };
+    if eff_tid.is_empty() {
+        return Err("No active Keystone thread to display interactive question card.".into());
+    }
+    let clean_title = if !title.trim().is_empty() {
+        title.trim().to_string()
+    } else if questions.len() == 1 {
+        let h = questions[0].get("header").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if !h.is_empty() { h.to_string() } else { "Quick question".into() }
+    } else {
+        format!("{} questions for you", questions.len())
+    };
+    let req = ApprovalRequest {
+        id: new_id("ask"),
+        thread_id: eff_tid.clone(),
+        project_id: project_id.to_string(),
+        seat: if seat.trim().is_empty() { "agent".into() } else { seat.trim().to_string() },
+        kind: "user_input".into(),
+        title: clean_title.clone(),
+        command: String::new(),
+        command_prefix: String::new(),
+        cwd: String::new(),
+        tool_name: "ask_user".into(),
+        reason: String::new(),
+        risk: "safe".into(),
+        details: json!({ "questions": questions }),
+        created_at: now_ms(),
+        status: "pending".into(),
+    };
+    let decision = eng.approvals.request_and_wait(eng, req, cancel_flag);
+    let formatted = format_user_answers(&questions, &decision);
+
+    // Persist a clean Q&A recap event in the thread timeline (unless the entire turn was stopped).
+    if !decision.action.eq_ignore_ascii_case("cancel") {
+        let live = eng.hub.live(&eng.store, &eff_tid);
+        let _ = live.emit(
+            &eng.store,
+            &eff_tid,
+            "qa",
+            json!({
+                "title": clean_title,
+                "seat": seat,
+                "skipped": !decision.is_allowed(),
+                "reason": decision.reason,
+                "items": formatted.get("items").cloned().unwrap_or_else(|| json!([])),
+            }),
+            true,
+        );
+    }
+
+    Ok(formatted)
+}
+
+/// Invoke `POST /api/approvals/ask` on the running Keystone desktop/web server from an out-of-process
+/// MCP server, hook, or `keystone ask` CLI command.
+pub fn call_ask_remote(data_dir: &std::path::Path, payload: Value) -> Result<Value, String> {
+    let api_url = std::env::var("KEYSTONE_API_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::browser::discover_api_url(data_dir));
+    if api_url.trim().is_empty() {
+        return Err("Keystone desktop app is not running (KEYSTONE_API_URL unavailable).".into());
+    }
+    let url = format!("{}/api/approvals/ask", api_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(MAX_WAIT_SECS + 60))
+        .build();
+    match agent.post(&url).set("Content-Type", "application/json").send_json(payload) {
+        Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("Invalid ask response: {}", e)),
+        Err(ureq::Error::Status(code, resp)) => {
+            let txt = resp.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&txt)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|x| x.as_str()).map(String::from))
+                .unwrap_or_else(|| format!("HTTP {}: {}", code, txt));
+            Err(msg)
+        }
+        Err(ureq::Error::Transport(e)) => Err(format!("Could not reach Keystone server: {}", e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,13 +1518,110 @@ mod tests {
         // Turbo allows everything
         assert!(matches!(hub.evaluate(&store, "t1", "p1", "turbo", "command", "Bash", "npm install axios", false), Verdict::Allow(_)));
 
-        // Keystone local memory tools run frictionlessly across Plan, Request Review, Auto, and Turbo
+        // Keystone local memory & interactive question tools run frictionlessly across all modes
         for mode in ["plan", "review", "auto", "turbo"] {
             assert!(matches!(hub.evaluate(&store, "t1", "p1", mode, "tool", "memory_save", "", false), Verdict::Allow(_)));
             assert!(matches!(hub.evaluate(&store, "t1", "p1", mode, "tool", "mcp__keystone__memory_save", "", false), Verdict::Allow(_)));
             assert!(matches!(hub.evaluate(&store, "t1", "p1", mode, "tool", "memory_update", "", false), Verdict::Allow(_)));
+            assert!(matches!(hub.evaluate(&store, "t1", "p1", mode, "tool", "ask_user", "", false), Verdict::Allow(_)));
+            assert!(matches!(hub.evaluate(&store, "t1", "p1", mode, "tool", "mcp__keystone__ask_user", "", false), Verdict::Allow(_)));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_and_round_trips_interactive_user_questions_and_free_response() {
+        // 1. Multi-question payload: single-select with descriptions, multi-select, and pure free-response
+        let raw = json!({
+            "questions": [
+                {
+                    "header": "Storage",
+                    "question": "Which store should hold user sessions?",
+                    "options": [
+                        { "label": "SQLite (Recommended)", "description": "Zero config local DB" },
+                        { "label": "Postgres", "description": "Multi-node scalable" }
+                    ]
+                },
+                {
+                    "header": "Extras",
+                    "question": "Which optional features should we include?",
+                    "is_multi_select": true,
+                    "options": ["Dark mode", "Keyboard shortcuts", "CSV export"]
+                },
+                {
+                    "header": "Notes",
+                    "question": "Any specific constraints or brand colors?",
+                    "placeholder": "e.g. Match our coral palette"
+                }
+            ]
+        });
+        let qs = normalize_user_questions(&raw).unwrap();
+        assert_eq!(qs.len(), 3);
+        assert_eq!(qs[0]["id"], "q1");
+        assert_eq!(qs[0]["multi_select"], false);
+        assert_eq!(qs[1]["multi_select"], true);
+        assert_eq!(qs[1]["options"].as_array().unwrap().len(), 3);
+        assert_eq!(qs[2]["options"].as_array().unwrap().len(), 0);
+        assert_eq!(qs[2]["allow_other"], true);
+
+        // 2. Live blocking round-trip through Engine + ApprovalHub + persisted `qa` event
+        let dir = std::env::temp_dir().join(format!("ks-ask-test-{}", new_id("q")));
+        let eng = Engine::open_at(dir.clone()).unwrap();
+        let t = eng.store.create_thread("", "claude", "auto", "auto", "", "", "Design Q&A").unwrap();
+        let tid = t.id.clone();
+
+        let eng_bg = eng.clone();
+        let raw_bg = raw.clone();
+        let tid_bg = tid.clone();
+        let handle = std::thread::spawn(move || {
+            ask_user_blocking(&eng_bg, &tid_bg, "", "claude", "Quick decisions", &raw_bg, None)
+        });
+
+        // Wait until the question request appears in pending
+        let mut req_id = String::new();
+        for _ in 0..40 {
+            let pending = eng.approvals.list_pending(Some(&tid));
+            if let Some(p) = pending.first() {
+                assert_eq!(p.kind, "user_input");
+                req_id = p.id.clone();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!req_id.is_empty(), "expected pending user_input request");
+
+        eng.approvals
+            .resolve(
+                &eng,
+                &req_id,
+                ApprovalDecision {
+                    action: "allow_once".into(),
+                    pattern: String::new(),
+                    scope: String::new(),
+                    reason: String::new(),
+                    answers: json!({
+                        "q1": { "selected": ["SQLite (Recommended)"], "custom": "" },
+                        "q2": { "selected": ["Dark mode", "Keyboard shortcuts"], "custom": "Also add Vim keys" },
+                        "q3": { "selected": [], "custom": "Keep accent warm amber" }
+                    }),
+                },
+            )
+            .unwrap();
+
+        let res = handle.join().unwrap().unwrap();
+        assert_eq!(res["answered"], true);
+        assert!(res["summary"].as_str().unwrap().contains("SQLite (Recommended)"));
+        assert!(res["summary"].as_str().unwrap().contains("Also add Vim keys"));
+        assert!(res["summary"].as_str().unwrap().contains("Keep accent warm amber"));
+
+        // Verify persisted `qa` event in SQLite thread history
+        let evs = eng.store.events_after(&tid, 0);
+        let qa = evs.iter().find(|e| e.kind == "qa").expect("expected persisted qa event");
+        assert_eq!(qa.data["skipped"], false);
+        assert_eq!(qa.data["items"].as_array().unwrap().len(), 3);
+
+        drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

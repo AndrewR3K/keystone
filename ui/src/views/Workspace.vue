@@ -63,7 +63,186 @@ const activeApproval = computed<ApprovalRequest | null>(() => pendingApprovals.v
 const apprBusy = ref(false)
 const apprShowDenyNote = ref(false)
 const apprDenyNote = ref('')
-const apprAnswers = reactive<Record<string, string>>({})
+interface AskOption {
+  label: string
+  description: string
+}
+interface AskQuestion {
+  id: string
+  header: string
+  question: string
+  multi_select: boolean
+  allow_other: boolean
+  placeholder: string
+  options: AskOption[]
+}
+interface AskDraft {
+  selected: string[]
+  otherOpen: boolean
+  custom: string
+}
+const askStep = ref(0)
+const askDrafts = reactive<Record<string, AskDraft>>({})
+
+const activeAskQuestions = computed<AskQuestion[]>(() => {
+  const req = activeApproval.value
+  if (!req || req.kind !== 'user_input') return []
+  const rawList = Array.isArray(req.details?.questions) ? req.details.questions : []
+  return rawList.map((q: any, idx: number) => {
+    const rawOpts = Array.isArray(q?.options) ? q.options : []
+    const options: AskOption[] = rawOpts
+      .map((o: any) =>
+        typeof o === 'string'
+          ? { label: o.trim(), description: '' }
+          : { label: String(o?.label || o?.title || o?.value || '').trim(), description: String(o?.description || o?.detail || '').trim() },
+      )
+      .filter((o: AskOption) => o.label.length > 0)
+    return {
+      id: String(q?.id || `q${idx + 1}`),
+      header: String(q?.header || q?.title || '').trim(),
+      question: String(q?.question || q?.prompt || '').trim(),
+      multi_select: !!(q?.multi_select || q?.is_multi_select || q?.multiSelect),
+      allow_other: q?.allow_other !== false && q?.allowOther !== false,
+      placeholder: String(q?.placeholder || '').trim(),
+      options,
+    }
+  })
+})
+const currentAskQuestion = computed<AskQuestion | null>(() => activeAskQuestions.value[askStep.value] || null)
+
+function ensureAskDraft(qid: string): AskDraft {
+  if (!askDrafts[qid]) {
+    askDrafts[qid] = { selected: [], otherOpen: false, custom: '' }
+  }
+  return askDrafts[qid]
+}
+
+function parseRecommended(label: string): { text: string; recommended: boolean } {
+  const m = label.match(/^(.*?)\s*\(recommended\)\s*$/i)
+  if (m) return { text: m[1].trim(), recommended: true }
+  const m2 = label.match(/^\(recommended\)\s*(.+)$/i)
+  if (m2) return { text: m2[1].trim(), recommended: true }
+  return { text: label, recommended: false }
+}
+
+function isAskQuestionAnswered(q: AskQuestion): boolean {
+  const d = askDrafts[q.id]
+  if (!d) return false
+  return d.selected.length > 0 || d.custom.trim().length > 0
+}
+
+const askAnsweredCount = computed(() => activeAskQuestions.value.filter(isAskQuestionAnswered).length)
+const currentAskAnswered = computed(() => (currentAskQuestion.value ? isAskQuestionAnswered(currentAskQuestion.value) : false))
+
+function selectAskOption(q: AskQuestion, optLabel: string) {
+  const d = ensureAskDraft(q.id)
+  if (q.multi_select) {
+    const i = d.selected.indexOf(optLabel)
+    if (i >= 0) d.selected.splice(i, 1)
+    else d.selected.push(optLabel)
+  } else {
+    d.selected = [optLabel]
+    d.otherOpen = false
+  }
+}
+
+function activateAskOther(q: AskQuestion) {
+  const d = ensureAskDraft(q.id)
+  d.otherOpen = true
+  if (!q.multi_select) {
+    d.selected = []
+  }
+  nextTick(() => {
+    const el = document.getElementById(`ask-other-${q.id}`) as HTMLInputElement | HTMLTextAreaElement | null
+    el?.focus()
+  })
+}
+
+function onAskCustomInput(q: AskQuestion) {
+  const d = ensureAskDraft(q.id)
+  if (d.custom.trim().length > 0) {
+    d.otherOpen = true
+    if (!q.multi_select) d.selected = []
+  }
+}
+
+function submitOrNextAsk() {
+  const qs = activeAskQuestions.value
+  if (!qs.length || apprBusy.value) return
+  if (askStep.value < qs.length - 1) {
+    askStep.value += 1
+    nextTick(() => {
+      const nq = currentAskQuestion.value
+      if (nq && nq.options.length === 0) {
+        ;(document.getElementById(`ask-free-${nq.id}`) as HTMLTextAreaElement | null)?.focus()
+      }
+    })
+    return
+  }
+  void answerApproval('allow_once')
+}
+
+watch(
+  () => activeApproval.value?.id,
+  () => {
+    askStep.value = 0
+    for (const k of Object.keys(askDrafts)) delete askDrafts[k]
+    for (const q of activeAskQuestions.value) {
+      askDrafts[q.id] = { selected: [], otherOpen: q.options.length === 0, custom: '' }
+    }
+    const first = activeAskQuestions.value[0]
+    if (first && first.options.length === 0) {
+      nextTick(() => (document.getElementById(`ask-free-${first.id}`) as HTMLTextAreaElement | null)?.focus())
+    }
+  },
+  { immediate: true },
+)
+
+function onAskWindowKeydown(e: KeyboardEvent) {
+  const req = activeApproval.value
+  if (!req || req.kind !== 'user_input' || apprBusy.value) return
+  const q = currentAskQuestion.value
+  if (!q) return
+  const target = e.target as HTMLElement | null
+  const inAskCard = !!target?.closest('.ask-card')
+  const inEditable = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+  if (inEditable && !inAskCard) return
+  if (e.metaKey || e.ctrlKey || e.altKey) return
+
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    void answerApproval('deny')
+    return
+  }
+  if (inEditable) return
+
+  if (e.key >= '1' && e.key <= '9') {
+    const idx = Number(e.key) - 1
+    if (idx < q.options.length) {
+      e.preventDefault()
+      selectAskOption(q, q.options[idx].label)
+    } else if (idx === q.options.length && q.allow_other && q.options.length > 0) {
+      e.preventDefault()
+      activateAskOther(q)
+    }
+    return
+  }
+  if (e.key === 'ArrowLeft' && askStep.value > 0) {
+    e.preventDefault()
+    askStep.value -= 1
+    return
+  }
+  if (e.key === 'ArrowRight' && askStep.value < activeAskQuestions.value.length - 1) {
+    e.preventDefault()
+    askStep.value += 1
+    return
+  }
+  if (e.key === 'Enter' && (currentAskAnswered.value || askAnsweredCount.value > 0)) {
+    e.preventDefault()
+    submitOrNextAsk()
+  }
+}
 interface Attachment {
   id: string
   name: string
@@ -902,18 +1081,33 @@ function closePermPopoverOnOutside(e: MouseEvent) {
   const el = e.target as HTMLElement | null
   if (!el?.closest('.perm-wrap')) permPopoverOpen.value = false
 }
-onMounted(() => window.addEventListener('pointerdown', closePermPopoverOnOutside))
-onBeforeUnmount(() => window.removeEventListener('pointerdown', closePermPopoverOnOutside))
+onMounted(() => {
+  window.addEventListener('pointerdown', closePermPopoverOnOutside)
+  window.addEventListener('keydown', onAskWindowKeydown, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('pointerdown', closePermPopoverOnOutside)
+  window.removeEventListener('keydown', onAskWindowKeydown, true)
+})
 
 async function answerApproval(action: 'allow_once' | 'allow_prefix' | 'allow_thread' | 'deny' | 'cancel', scope: 'global' | 'project' = 'global') {
   const req = activeApproval.value
   if (!req || apprBusy.value) return
   apprBusy.value = true
   try {
-    const answers: Record<string, string> = {}
-    if (req.kind === 'user_input' && Array.isArray(req.details?.questions)) {
-      for (const q of req.details.questions) {
-        answers[q.id] = apprAnswers[q.id] || q.options?.[0]?.label || ''
+    const answers: Record<string, { selected: string[]; custom: string; text: string }> = {}
+    if (req.kind === 'user_input' && activeAskQuestions.value.length) {
+      for (const q of activeAskQuestions.value) {
+        const d = askDrafts[q.id] || { selected: [], otherOpen: false, custom: '' }
+        const custom = d.custom.trim()
+        const selected = [...d.selected]
+        const parts = [...selected]
+        if (custom && !parts.includes(custom)) parts.push(custom)
+        answers[q.id] = {
+          selected,
+          custom,
+          text: parts.join(' — '),
+        }
       }
     }
     await resolveApproval(req.id, {
@@ -926,7 +1120,8 @@ async function answerApproval(action: 'allow_once' | 'allow_prefix' | 'allow_thr
     pendingApprovals.value = pendingApprovals.value.filter((a) => a.id !== req.id)
     apprDenyNote.value = ''
     apprShowDenyNote.value = false
-    for (const k of Object.keys(apprAnswers)) delete apprAnswers[k]
+    for (const k of Object.keys(askDrafts)) delete askDrafts[k]
+    askStep.value = 0
     if (action === 'allow_prefix') {
       const pat = req.command_prefix || req.tool_name
       toast(pat ? `Always allowing "${pat}"` : 'Allow rule saved', 'success', { duration: 2200 })
@@ -3707,6 +3902,28 @@ onBeforeUnmount(() => {
                 </Transition>
               </div>
 
+              <!-- Persisted interactive Q&A summary card -->
+              <div v-else-if="g.kind === 'qa'" class="qa-card panel" :class="{ skipped: g.item!.skipped, 'item-in': g.fresh }">
+                <div class="qa-head small">
+                  <Icon name="chat" :size="13" class="qa-ico" />
+                  <strong>{{ g.item!.skipped ? 'Skipped question' : g.item!.title || 'Answered question' }}</strong>
+                  <span v-if="g.item!.skipped" class="chip">Skipped</span>
+                  <span v-else class="chip good">Answered</span>
+                </div>
+                <div v-if="Array.isArray(g.item!.items) && g.item!.items.length" class="qa-rows">
+                  <div v-for="(qi, qidx) in g.item!.items" :key="qi.id || qidx" class="qa-row">
+                    <div class="qa-q small muted">
+                      <span v-if="qi.header" class="qa-hdr">{{ qi.header }}</span>
+                      <span>{{ qi.question }}</span>
+                    </div>
+                    <div class="qa-a">
+                      <span v-if="g.item!.skipped || !qi.answer" class="small faint italic">Skipped</span>
+                      <span v-else class="qa-ans-pill">{{ qi.answer }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div v-else-if="g.kind === 'handoff'" class="handoff panel" :class="{ 'item-in': g.fresh }">
                 <div>
                   <strong>Brief ready.</strong>
@@ -3889,10 +4106,180 @@ onBeforeUnmount(() => {
               <span>Type <span class="mono">/btw</span> anytime · even mid-turn</span>
             </div>
           </div>
-          <div v-if="activeApproval" class="appr-card panel" role="alertdialog" aria-label="Approval required">
+          <!-- Codex / Claude-style Interactive Agent Question Card (single/multi-select + free response) -->
+          <div
+            v-if="activeApproval && activeApproval.kind === 'user_input' && currentAskQuestion"
+            class="ask-card panel"
+            role="dialog"
+            aria-label="Agent question"
+          >
+            <div class="ask-head">
+              <span class="ask-badge-ico" aria-hidden="true"><Icon name="chat" :size="14" /></span>
+              <strong class="ask-title truncate">
+                {{ activeAskQuestions.length > 1 ? `Question ${askStep + 1} of ${activeAskQuestions.length}` : activeApproval.title || 'Quick question' }}
+              </strong>
+              <span class="chip">{{ seatById(activeApproval.seat)?.name || activeApproval.seat }}</span>
+              <span v-if="currentAskQuestion.multi_select" class="chip accent">Multi-select</span>
+              <span class="grow"></span>
+              <button
+                type="button"
+                class="icon-btn"
+                v-tip="'Skip question  Esc'"
+                aria-label="Skip question"
+                :disabled="apprBusy"
+                @click="answerApproval('deny')"
+              >
+                <Icon name="x" :size="14" />
+              </button>
+            </div>
+
+            <!-- Multi-question clickable progress tabs -->
+            <div v-if="activeAskQuestions.length > 1" class="ask-tabs" role="tablist" aria-label="Questions">
+              <button
+                v-for="(q, qi) in activeAskQuestions"
+                :key="q.id"
+                type="button"
+                role="tab"
+                class="ask-tab"
+                :class="{ active: qi === askStep, done: isAskQuestionAnswered(q) }"
+                :aria-selected="qi === askStep"
+                @click="askStep = qi"
+              >
+                <span class="ask-tab-num num">{{ qi + 1 }}</span>
+                <span class="truncate">{{ q.header || `Q${qi + 1}` }}</span>
+                <Icon v-if="isAskQuestionAnswered(q)" name="check" :size="11" class="ask-tab-chk" />
+              </button>
+            </div>
+
+            <div class="ask-body" :key="currentAskQuestion.id">
+              <p class="ask-prompt">
+                <span v-if="currentAskQuestion.header && activeAskQuestions.length === 1" class="ask-inline-hdr">{{ currentAskQuestion.header }} · </span>
+                {{ currentAskQuestion.question }}
+              </p>
+
+              <!-- Multiple-choice options (single or multi-select) + built-in Other free response -->
+              <div v-if="currentAskQuestion.options.length" class="ask-opts" :role="currentAskQuestion.multi_select ? 'group' : 'radiogroup'">
+                <button
+                  v-for="(opt, oi) in currentAskQuestion.options"
+                  :key="opt.label"
+                  type="button"
+                  class="ask-opt"
+                  :class="{ selected: ensureAskDraft(currentAskQuestion.id).selected.includes(opt.label) }"
+                  :role="currentAskQuestion.multi_select ? 'checkbox' : 'radio'"
+                  :aria-checked="ensureAskDraft(currentAskQuestion.id).selected.includes(opt.label)"
+                  @click="selectAskOption(currentAskQuestion, opt.label)"
+                >
+                  <span class="ask-num mono">{{ oi + 1 }}</span>
+                  <span class="ask-mark" :class="{ multi: currentAskQuestion.multi_select, on: ensureAskDraft(currentAskQuestion.id).selected.includes(opt.label) }">
+                    <Icon v-if="currentAskQuestion.multi_select && ensureAskDraft(currentAskQuestion.id).selected.includes(opt.label)" name="check" :size="10" />
+                  </span>
+                  <span class="ask-opt-copy">
+                    <span class="ask-opt-top">
+                      <span class="ask-opt-lbl">{{ parseRecommended(opt.label).text }}</span>
+                      <span v-if="parseRecommended(opt.label).recommended" class="ask-rec">Recommended</span>
+                    </span>
+                    <span v-if="opt.description" class="ask-opt-desc small muted">{{ opt.description }}</span>
+                  </span>
+                </button>
+
+                <!-- Built-in free-response "Other" row -->
+                <div
+                  v-if="currentAskQuestion.allow_other"
+                  class="ask-opt ask-other"
+                  :class="{
+                    selected:
+                      ensureAskDraft(currentAskQuestion.id).otherOpen &&
+                      (ensureAskDraft(currentAskQuestion.id).custom.trim().length > 0 || !currentAskQuestion.multi_select),
+                  }"
+                  @click="activateAskOther(currentAskQuestion)"
+                >
+                  <span class="ask-num mono">{{ currentAskQuestion.options.length + 1 }}</span>
+                  <span
+                    class="ask-mark"
+                    :class="{
+                      multi: currentAskQuestion.multi_select,
+                      on:
+                        ensureAskDraft(currentAskQuestion.id).custom.trim().length > 0 ||
+                        (!currentAskQuestion.multi_select && ensureAskDraft(currentAskQuestion.id).otherOpen),
+                    }"
+                  >
+                    <Icon v-if="currentAskQuestion.multi_select && ensureAskDraft(currentAskQuestion.id).custom.trim().length > 0" name="check" :size="10" />
+                  </span>
+                  <div class="ask-other-wrap">
+                    <input
+                      :id="'ask-other-' + currentAskQuestion.id"
+                      v-model="ensureAskDraft(currentAskQuestion.id).custom"
+                      type="text"
+                      class="ask-other-in"
+                      :placeholder="currentAskQuestion.placeholder || (currentAskQuestion.multi_select ? 'Add custom note or another option…' : 'Something else — type your own response…')"
+                      @focus="activateAskOther(currentAskQuestion)"
+                      @input="onAskCustomInput(currentAskQuestion)"
+                      @keydown.enter.prevent="submitOrNextAsk"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Pure free-response textarea (when agent asks an open-ended question without options) -->
+              <div v-else class="ask-free">
+                <textarea
+                  :id="'ask-free-' + currentAskQuestion.id"
+                  v-model="ensureAskDraft(currentAskQuestion.id).custom"
+                  rows="2"
+                  class="field ask-free-ta"
+                  :placeholder="currentAskQuestion.placeholder || 'Type your response… (Enter to submit, Shift+Enter for newline)'"
+                  @keydown.enter.exact.prevent="submitOrNextAsk"
+                ></textarea>
+              </div>
+            </div>
+
+            <div class="ask-foot">
+              <button
+                v-if="askStep > 0"
+                type="button"
+                class="btn sm quiet"
+                :disabled="apprBusy"
+                @click="askStep -= 1"
+              >
+                <Icon name="arrow-left" :size="12" /> Back
+              </button>
+              <button
+                type="button"
+                class="btn sm quiet"
+                :disabled="apprBusy"
+                @click="answerApproval('deny')"
+              >
+                Skip
+              </button>
+              <span class="ask-hint small faint">
+                <template v-if="currentAskQuestion.options.length">
+                  1–{{ currentAskQuestion.options.length + (currentAskQuestion.allow_other ? 1 : 0) }} pick ·
+                </template>
+                Enter {{ askStep < activeAskQuestions.length - 1 ? 'next' : 'submit' }} · Esc skip
+              </span>
+              <span class="grow"></span>
+              <button
+                type="button"
+                class="btn sm primary"
+                :disabled="apprBusy || (askStep === activeAskQuestions.length - 1 && askAnsweredCount === 0)"
+                @click="submitOrNextAsk"
+              >
+                <span v-if="apprBusy" class="spin sm"></span>
+                <template v-else-if="askStep < activeAskQuestions.length - 1">
+                  Next <Icon name="arrow" :size="12" />
+                </template>
+                <template v-else>
+                  <Icon name="send" :size="12" />
+                  {{ activeAskQuestions.length > 1 ? `Submit ${askAnsweredCount}/${activeAskQuestions.length}` : 'Submit answer' }}
+                </template>
+              </button>
+            </div>
+          </div>
+
+          <div v-else-if="activeApproval" class="appr-card panel" role="alertdialog" aria-label="Approval required">
             <div class="appr-head">
               <span class="dot live appr-dot" aria-hidden="true"></span>
-              <Icon :name="activeApproval.kind === 'command' ? 'terminal' : activeApproval.kind === 'file_change' ? 'edit' : activeApproval.kind === 'user_input' ? 'chat' : 'lock'" :size="14" />
+              <Icon :name="activeApproval.kind === 'command' ? 'terminal' : activeApproval.kind === 'file_change' ? 'edit' : 'lock'" :size="14" />
               <strong class="appr-title truncate">{{ activeApproval.title }}</strong>
               <span class="chip">{{ seatById(activeApproval.seat)?.name || activeApproval.seat }}</span>
               <span v-if="activeApproval.risk === 'high'" class="chip warn">High risk</span>
@@ -3905,30 +4292,6 @@ onBeforeUnmount(() => {
 
             <div v-else-if="approvalFileSummary(activeApproval).length" class="appr-files small mono">
               <span v-for="fp in approvalFileSummary(activeApproval)" :key="fp" class="chip">{{ fp }}</span>
-            </div>
-
-            <div v-else-if="activeApproval.kind === 'user_input' && Array.isArray(activeApproval.details?.questions)" class="appr-qs">
-              <div v-for="q in activeApproval.details.questions" :key="q.id" class="appr-q">
-                <p class="small"><strong>{{ q.header || 'Question' }}:</strong> {{ q.question }}</p>
-                <div v-if="Array.isArray(q.options) && q.options.length" class="appr-opts">
-                  <button
-                    v-for="opt in q.options"
-                    :key="opt.label"
-                    type="button"
-                    class="pill sm-pill"
-                    :class="{ smart: apprAnswers[q.id] === opt.label }"
-                    @click="apprAnswers[q.id] = opt.label"
-                  >
-                    {{ opt.label }}
-                  </button>
-                </div>
-                <input
-                  v-model="apprAnswers[q.id]"
-                  type="text"
-                  class="field appr-q-input"
-                  placeholder="Or type your answer…"
-                />
-              </div>
             </div>
 
             <p v-if="activeApproval.reason" class="appr-reason small muted">{{ activeApproval.reason }}</p>
@@ -3944,52 +4307,42 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="appr-acts">
-              <template v-if="activeApproval.kind === 'user_input'">
-                <button type="button" class="btn sm primary" :disabled="apprBusy" @click="answerApproval('allow_once')">
-                  <Icon name="send" :size="12" /> Submit answer
-                </button>
-                <button type="button" class="btn sm quiet danger" :disabled="apprBusy" @click="answerApproval('deny')">
-                  Skip
-                </button>
-              </template>
-              <template v-else>
-                <button type="button" class="btn sm primary" :disabled="apprBusy" @click="answerApproval('allow_once')">
-                  <Icon name="check" :size="12" /> Allow once
-                </button>
-                <button
-                  v-if="activeApproval.command_prefix || activeApproval.tool_name"
-                  type="button"
-                  class="btn sm"
-                  :disabled="apprBusy"
-                  v-tip="'Save a persistent rule so future matching actions run automatically'"
-                  @click="answerApproval('allow_prefix', 'global')"
-                >
-                  <Icon name="shield" :size="12" />
-                  Always allow <span class="mono">{{ activeApproval.command_prefix || activeApproval.tool_name }}</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn sm quiet"
-                  :disabled="apprBusy"
-                  v-tip="'Approve all remaining actions in this thread'"
-                  @click="answerApproval('allow_thread')"
-                >
-                  Allow for thread
-                </button>
-                <span class="grow"></span>
-                <button
-                  v-if="!apprShowDenyNote"
-                  type="button"
-                  class="btn sm quiet"
-                  :disabled="apprBusy"
-                  @click="apprShowDenyNote = true"
-                >
-                  Deny with note…
-                </button>
-                <button type="button" class="btn sm quiet danger" :disabled="apprBusy" @click="answerApproval('deny')">
-                  <Icon name="x" :size="12" /> Deny
-                </button>
-              </template>
+              <button type="button" class="btn sm primary" :disabled="apprBusy" @click="answerApproval('allow_once')">
+                <Icon name="check" :size="12" /> Allow once
+              </button>
+              <button
+                v-if="activeApproval.command_prefix || activeApproval.tool_name"
+                type="button"
+                class="btn sm"
+                :disabled="apprBusy"
+                v-tip="'Save a persistent rule so future matching actions run automatically'"
+                @click="answerApproval('allow_prefix', 'global')"
+              >
+                <Icon name="shield" :size="12" />
+                Always allow <span class="mono">{{ activeApproval.command_prefix || activeApproval.tool_name }}</span>
+              </button>
+              <button
+                type="button"
+                class="btn sm quiet"
+                :disabled="apprBusy"
+                v-tip="'Approve all remaining actions in this thread'"
+                @click="answerApproval('allow_thread')"
+              >
+                Allow for thread
+              </button>
+              <span class="grow"></span>
+              <button
+                v-if="!apprShowDenyNote"
+                type="button"
+                class="btn sm quiet"
+                :disabled="apprBusy"
+                @click="apprShowDenyNote = true"
+              >
+                Deny with note…
+              </button>
+              <button type="button" class="btn sm quiet danger" :disabled="apprBusy" @click="answerApproval('deny')">
+                <Icon name="x" :size="12" /> Deny
+              </button>
             </div>
           </div>
 
@@ -7167,6 +7520,315 @@ onBeforeUnmount(() => {
   max-height: 76vh;
   overflow-y: auto;
   padding-right: 2px;
+}
+
+/* Codex / Claude-style Interactive Agent Question Card */
+.ask-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  margin-bottom: 8px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--line-strong));
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24);
+}
+.ask-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ask-badge-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--accent-wash);
+  color: var(--accent-strong);
+  flex: none;
+}
+.ask-title {
+  font-size: 13px;
+  font-weight: 700;
+}
+.ask-tabs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.ask-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 170px;
+  height: 26px;
+  padding: 0 9px 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color var(--t-fast) ease, background-color var(--t-fast) ease, color var(--t-fast) ease;
+}
+.ask-tab:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.ask-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+  color: var(--ink);
+  font-weight: 600;
+}
+.ask-tab.done:not(.active) {
+  border-color: color-mix(in srgb, var(--good) 45%, var(--line));
+}
+.ask-tab-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex: none;
+}
+.ask-tab-chk {
+  color: var(--good);
+  flex: none;
+}
+.ask-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.ask-prompt {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ink);
+}
+.ask-inline-hdr {
+  color: var(--accent-strong);
+}
+.ask-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ask-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--t-fast) ease,
+    background-color var(--t-fast) ease,
+    box-shadow var(--t-fast) ease;
+}
+.ask-opt:hover {
+  border-color: var(--line-strong);
+  background: var(--hover);
+}
+.ask-opt.selected {
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--line-strong));
+  background: var(--accent-wash);
+}
+.ask-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-3);
+  font-size: 11px;
+  font-weight: 600;
+  flex: none;
+}
+.ask-opt.selected .ask-num {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  color: var(--accent-strong);
+}
+.ask-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--on-accent);
+  flex: none;
+  transition: border-color var(--t-fast) ease, background-color var(--t-fast) ease;
+}
+.ask-mark.multi {
+  border-radius: 5px;
+}
+.ask-mark.on {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.ask-mark:not(.multi).on::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--on-accent);
+}
+.ask-opt-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.ask-opt-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.ask-opt-lbl {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.38;
+}
+.ask-rec {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.ask-opt-desc {
+  line-height: 1.38;
+}
+.ask-other {
+  align-items: center;
+  padding: 6px 11px;
+  cursor: text;
+}
+.ask-other .ask-num,
+.ask-other .ask-mark {
+  margin-top: 0;
+}
+.ask-other-wrap {
+  flex: 1;
+  min-width: 0;
+}
+.ask-other-in {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13.5px;
+  padding: 3px 0;
+}
+.ask-other-in::placeholder {
+  color: var(--ink-3);
+}
+.ask-free-ta {
+  width: 100%;
+  min-height: 68px;
+  max-height: 180px;
+  resize: vertical;
+  font-size: 13.5px;
+  line-height: 1.48;
+  padding: 9px 11px;
+}
+.ask-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+.ask-hint {
+  opacity: 0.85;
+}
+
+/* Persisted Q&A recap card inside thread timeline */
+.qa-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.qa-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.qa-ico {
+  color: var(--accent-strong);
+}
+.qa-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.qa-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 5px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+}
+.qa-row:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.qa-q {
+  line-height: 1.4;
+}
+.qa-hdr {
+  font-weight: 600;
+  color: var(--ink-2);
+  margin-right: 6px;
+}
+.qa-ans-pill {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--accent-wash);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
 }
 
 /* Interactive Approval Card */

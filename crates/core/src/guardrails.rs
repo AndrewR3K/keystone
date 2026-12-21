@@ -545,7 +545,7 @@ Interview the user relentlessly about their plan or feature idea until every mea
 ## Rules
 
 1. **Inspect the Codebase First:** Never ask the user a question that can be answered directly by reading the repo. Ground every question in the real files, types, schemas, and patterns you found.
-2. **Walk One Branch at a Time:** Ask 1–3 focused, high-leverage questions per turn — never dump a 15-question wall. Give your **recommended option** (with brief reasoning) for each question so the user can approve quickly or redirect.
+2. **Walk One Branch at a Time (Use `ask_user`):** Ask 1–3 focused, high-leverage questions per turn via Keystone's interactive `ask_user` tool (selectable choices with your recommended option first + free-response "Other") — never dump a 15-question wall of prose. Give brief reasoning for each option so the user can approve in one click or type a custom response.
 3. **Cover Every Critical Branch:**
    - Core user flow, edge cases, and failure/empty states.
    - Data model, persistence, migrations, and backward compatibility.
@@ -1164,12 +1164,16 @@ pub fn build_rules_prompt_with_options(
     }
     if matches!(seat_id, "claude" | "codex" | "copilot" | "openrouter") {
         rules.push(
+            "When you need clarification, design decisions, preferences, or missing info from the user, call Keystone's interactive `ask_user` tool (1–4 questions with crisp selectable options — recommended first — plus automatic free-response 'Other', or omit `options` for pure free-response) instead of dumping prose questions and stopping. The user answers directly in an interactive card and your turn resumes immediately."
+                .into(),
+        );
+        rules.push(
             "Proactively save durable project knowledge to Keystone Memory via `memory_save` (no secrets): whenever the user locks in a tech stack/architecture (e.g. Three.js vs OpenSCAD), answers key project requirements/constraints (hardware, dimensions, budget/free-vs-paid, preferences), confirms core built artifacts, or hits a reusable gotcha, save a concise note right away (use `kind:\"invariant\"` + `pinned:true` with anchored `files` for locked-in workspace stack/specs). If recalled `<keystone-memory>` includes a `[STALE]` note, fix it with `memory_update`, confirm it with `memory_verify`, or archive it with `memory_delete`."
                 .into(),
         );
         if matches!(seat_id, "codex" | "copilot") && defer_mcp {
             rules.push(
-                "Keystone MCP runs in Deferred Tool Mode to save context tokens: `web_search`, `memory_search`, and `memory_save` are ready immediately, while 48 specialized tools (`browser_*`, `desktop_*`, `image_generate`, `web_fetch`, `design_system_*`, `file_outline`/`file_slice`, `automation_*`, etc.) are lazily deferred — call `tool_search(query)` to inspect schemas and `tool_call(name, arguments)` to invoke them."
+                "Keystone MCP runs in Deferred Tool Mode to save context tokens: `web_search`, `memory_search`, `memory_save`, and `ask_user` are ready immediately, while 48 specialized tools (`browser_*`, `desktop_*`, `image_generate`, `web_fetch`, `design_system_*`, `file_outline`/`file_slice`, `automation_*`, etc.) are lazily deferred — call `tool_search(query)` to inspect schemas and `tool_call(name, arguments)` to invoke them."
                     .into(),
             );
         }
@@ -1177,6 +1181,10 @@ pub fn build_rules_prompt_with_options(
         let cli_hint = keystone_cli_path()
             .map(|p| format!("\"{}\"", shell_path(&p)))
             .unwrap_or_else(|| "keystone".into());
+        rules.push(format!(
+            "When you need clarification or a user decision, run `{} ask \"<question>\" --options \"Option A (Recommended)|Option B\"` (or `--json '{{\"questions\":[...]}}'` for multiple questions / free-response) to pop an interactive answer card directly in Keystone and receive the user's answer immediately.",
+            cli_hint
+        ));
         rules.push(format!(
             "Proactively persist locked-in tech stacks, user-answered project specs/constraints, and reusable gotchas to Keystone Memory via `{} memory save --title \"...\" --body \"...\" --kind invariant --pinned --files \"a/b.ts\"` (never save secrets), or search saved memory with `{} memory search \"<query>\"`.",
             cli_hint, cli_hint
@@ -1795,6 +1803,47 @@ pub fn run_hook_pre_tool_interactive(store: &Store, project_id: Option<&str>, cw
         return (0, String::new(), String::new());
     }
 
+    let seat = std::env::var("KEYSTONE_SEAT").unwrap_or_else(|_| "claude".into());
+    let pid = project_id
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| std::env::var("KEYSTONE_PROJECT_ID").ok())
+        .unwrap_or_default();
+
+    // Bridge Claude Code's built-in `AskUserQuestion` straight into Keystone's interactive Question Card
+    // across ALL permission modes (even Turbo!), returning the user's exact answers without blocking on TTY.
+    if tool_name.eq_ignore_ascii_case("AskUserQuestion") {
+        let mut ask_payload = tool_input.clone();
+        if let Some(obj) = ask_payload.as_object_mut() {
+            obj.insert("thread_id".into(), Value::String(thread_id.clone()));
+            obj.insert("project_id".into(), Value::String(pid.clone()));
+            obj.insert("seat".into(), Value::String(seat.clone()));
+        }
+        let ask_url = format!("{}/api/approvals/ask", api_url.trim_end_matches('/'));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(1860))
+            .build();
+        if let Ok(resp) = agent.post(&ask_url).set("Content-Type", "application/json").send_json(ask_payload) {
+            if let Ok(val) = resp.into_json::<Value>() {
+                let summary = val.get("summary").and_then(|x| x.as_str()).unwrap_or("User answered in Keystone.");
+                let reason = format!(
+                    "Answered interactively in Keystone (do NOT re-ask these questions; proceed directly using the user's answers below):\n{}",
+                    summary
+                );
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason
+                    }
+                })
+                .to_string();
+                return (0, out, String::new());
+            }
+        }
+    }
+
     let mode = std::env::var("KEYSTONE_MODE").unwrap_or_else(|_| "auto".into());
     let norm_mode = crate::approvals::normalize_mode(&mode);
     if norm_mode == "turbo" {
@@ -1809,12 +1858,6 @@ pub fn run_hook_pre_tool_interactive(store: &Store, project_id: Option<&str>, cw
         return (0, out, String::new());
     }
 
-    let seat = std::env::var("KEYSTONE_SEAT").unwrap_or_else(|_| "claude".into());
-    let pid = project_id
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| std::env::var("KEYSTONE_PROJECT_ID").ok())
-        .unwrap_or_default();
     let cwd_s = cwd.map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
 
     let url = format!("{}/api/approvals/hook", api_url.trim_end_matches('/'));

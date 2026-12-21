@@ -11,7 +11,7 @@
 //!   keystone mcp                         MCP server on stdio (memory + sliced reads)
 
 use keystone_core::util::{fmt_tokens, which};
-use keystone_core::{audit, browser, computer, design_system, filter, git, guardrails, lighthouse, mcp, media, memory, optimizer, outline, server, store, updater, web, Engine};
+use keystone_core::{approvals, audit, browser, computer, design_system, filter, git, guardrails, lighthouse, mcp, media, memory, optimizer, outline, server, store, updater, web, Engine};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -33,6 +33,7 @@ fn usage() -> ! {
          keystone design [scan|show]          Learn or inspect the project's editable Style System (DESIGN.md)\n  \
          keystone browser <subcmd>            Control Keystone's in-app browser (open, tabs, read, eval, comments, lighthouse, close)\n  \
          keystone web <search|fetch|status>   SSRF-hardened web search & safe page reader for all agents\n  \
+         keystone ask <question|--json ...>   Ask the user interactive multiple-choice or free-response questions\n  \
          keystone memory <save|search|list>   Persist or query Keystone Memory from any CLI agent\n  \
          keystone desktop <subcmd>            Native Computer Use (screenshot, inspect, click-element, mouse, type, key, windows, launch, clipboard, wait)\n  \
          keystone image <subcmd>              Generate or edit images via CLI/API models (generate, status)\n  \
@@ -1159,6 +1160,84 @@ fn cmd_memory(args: &[String]) {
     }
 }
 
+fn cmd_ask(args: &[String]) {
+    let eng = engine();
+    let mut payload = if let Some(raw_json) = opt(args, "--json") {
+        match serde_json::from_str::<serde_json::Value>(&raw_json) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("keystone ask: invalid --json payload: {}", e);
+                std::process::exit(2);
+            }
+        }
+    } else {
+        // Positional question string
+        let mut q_parts: Vec<String> = vec![];
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            if matches!(a.as_str(), "--header" | "--options" | "--placeholder" | "--title" | "--thread") {
+                i += 2;
+                continue;
+            }
+            if matches!(a.as_str(), "--multi" | "--no-other") {
+                i += 1;
+                continue;
+            }
+            q_parts.push(a.clone());
+            i += 1;
+        }
+        let question = q_parts.join(" ").trim().to_string();
+        if question.is_empty() {
+            eprintln!("Usage: keystone ask \"<question>\" [--header \"...\"] [--options \"Opt A|Opt B\"] [--multi] [--placeholder \"...\"] | --json '<json>'");
+            std::process::exit(2);
+        }
+        let options: Vec<serde_json::Value> = opt(args, "--options")
+            .unwrap_or_default()
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|lbl| serde_json::json!({ "label": lbl, "description": "" }))
+            .collect();
+        serde_json::json!({
+            "title": opt(args, "--title").unwrap_or_default(),
+            "questions": [{
+                "id": "q1",
+                "header": opt(args, "--header").unwrap_or_default(),
+                "question": question,
+                "multi_select": flag(args, "--multi"),
+                "allow_other": !flag(args, "--no-other"),
+                "placeholder": opt(args, "--placeholder").unwrap_or_default(),
+                "options": options,
+            }]
+        })
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(tid) = opt(args, "--thread").or_else(|| std::env::var("KEYSTONE_THREAD_ID").ok()) {
+            if !tid.trim().is_empty() {
+                obj.insert("thread_id".into(), serde_json::Value::String(tid));
+            }
+        }
+        if let Ok(pid) = std::env::var("KEYSTONE_PROJECT_ID") {
+            if !pid.trim().is_empty() {
+                obj.insert("project_id".into(), serde_json::Value::String(pid));
+            }
+        }
+        if let Ok(seat) = std::env::var("KEYSTONE_SEAT") {
+            if !seat.trim().is_empty() {
+                obj.insert("seat".into(), serde_json::Value::String(seat));
+            }
+        }
+    }
+    match approvals::call_ask_remote(&eng.data_dir, payload) {
+        Ok(res) => println!("{}", serde_json_pretty(&res)),
+        Err(e) => {
+            eprintln!("keystone ask: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
 fn cmd_seats() {
     let eng = engine();
     for s in eng.seats(true) {
@@ -1194,6 +1273,7 @@ fn main() {
         "design" => cmd_design(rest),
         "browser" => cmd_browser(rest),
         "web" => cmd_web(rest),
+        "ask" => cmd_ask(rest),
         "memory" => cmd_memory(rest),
         "desktop" => cmd_desktop(rest),
         "image" => cmd_image(rest),

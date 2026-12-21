@@ -959,6 +959,7 @@ fn run_codex_app_server(
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
             let tid_toml = serde_json::to_string(&thread.id).unwrap_or_default();
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_THREAD_ID={}", tid_toml)]);
+            cmd.args(["-c", "mcp_servers.keystone.env.KEYSTONE_SEAT=\"codex\""]);
             if !project.id.is_empty() {
                 let pid_toml = serde_json::to_string(&project.id).unwrap_or_default();
                 cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_PROJECT_ID={}", pid_toml)]);
@@ -1000,6 +1001,7 @@ fn run_codex_app_server(
     cmd.env("KEYSTONE_API_URL", &api_url);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1334,32 +1336,25 @@ fn run_codex_app_server(
                     let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": res_body }));
                 }
                 "item/tool/requestUserInput" => {
-                    let dec = crate::approvals::check_or_prompt(
+                    let mut ans_map = serde_json::Map::new();
+                    if let Ok(res) = crate::approvals::ask_user_blocking(
                         sink.eng,
                         &thread.id,
                         &project.id,
                         "codex",
-                        &thread.mode,
-                        "user_input",
-                        "request_user_input",
-                        "",
-                        &project.path,
-                        "Codex needs your answer to continue.",
-                        params.clone(),
-                        false,
+                        "Codex has a question",
+                        params,
                         Some(&live.cancelled),
-                    );
-                    let mut ans_map = serde_json::Map::new();
-                    if let Some(obj) = dec.answers.as_object() {
-                        for (k, val) in obj {
-                            let arr: Vec<Value> = if let Some(a) = val.as_array() {
-                                a.clone()
-                            } else if let Some(st) = val.as_str() {
-                                vec![json!(st)]
-                            } else {
-                                vec![]
-                            };
-                            ans_map.insert(k.clone(), json!({ "answers": arr }));
+                    ) {
+                        if let Some(obj) = res.get("answers").and_then(|x| x.as_object()) {
+                            for (k, val) in obj {
+                                let arr: Vec<Value> = val
+                                    .get("answers")
+                                    .and_then(|x| x.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                ans_map.insert(k.clone(), json!({ "answers": arr }));
+                            }
                         }
                     }
                     let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "answers": Value::Object(ans_map) } }));
@@ -1619,6 +1614,7 @@ fn run_codex_exec(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Proje
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
             let tid_toml = serde_json::to_string(&thread.id).unwrap_or_default();
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_THREAD_ID={}", tid_toml)]);
+            cmd.args(["-c", "mcp_servers.keystone.env.KEYSTONE_SEAT=\"codex\""]);
             if !project.id.is_empty() {
                 let pid_toml = serde_json::to_string(&project.id).unwrap_or_default();
                 cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_PROJECT_ID={}", pid_toml)]);
@@ -1672,6 +1668,7 @@ fn run_codex_exec(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Proje
     cmd.env("KEYSTONE_API_URL", &api_url);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
 
     let turn = sink.turn;
@@ -1928,6 +1925,7 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
     cmd.env("KEYSTONE_API_URL", sink.eng.api_url());
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
     let turn = sink.turn;
     let mut acc = String::new();
@@ -2122,6 +2120,7 @@ fn run_antigravity(
     cmd.env("KEYSTONE_API_URL", sink.eng.api_url());
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
 
     let turn = sink.turn;
@@ -2452,6 +2451,7 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
     cmd.env("KEYSTONE_API_URL", &api_url);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
     sink.out.session = Some(session);
 
@@ -3566,6 +3566,24 @@ fn collect_clean_turns(events: &[Event], before_seq: Option<i64>) -> Vec<(String
                     continue;
                 }
                 turns.push(("User".to_string(), txt.to_string()));
+            }
+            "qa" => {
+                if ev.data.get("skipped").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                if let Some(items) = ev.data.get("items").and_then(|x| x.as_array()) {
+                    let mut qa_lines: Vec<String> = vec![];
+                    for it in items {
+                        let q = s(it, "question").trim();
+                        let a = s(it, "answer").trim();
+                        if !q.is_empty() && !a.is_empty() {
+                            qa_lines.push(format!("Q: {} -> A: {}", q, a));
+                        }
+                    }
+                    if !qa_lines.is_empty() {
+                        turns.push(("User (Q&A)".to_string(), qa_lines.join("\n")));
+                    }
+                }
             }
             "text" => {
                 let txt = s(&ev.data, "text").trim();

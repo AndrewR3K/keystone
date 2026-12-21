@@ -282,6 +282,19 @@ pub fn thread_digest(store: &Store, thread_id: &str) -> String {
                     }
                 }
             }
+            "qa" => {
+                if !ev.data.get("skipped").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    if let Some(items) = ev.data.get("items").and_then(|x| x.as_array()) {
+                        for it in items {
+                            let q = it.get("question").and_then(|x| x.as_str()).unwrap_or("").trim();
+                            let a = it.get("answer").and_then(|x| x.as_str()).unwrap_or("").trim();
+                            if !q.is_empty() && !a.is_empty() {
+                                lines.push(format!("User answered '{}': {}", truncate(q, 140), truncate(a, 240)));
+                            }
+                        }
+                    }
+                }
+            }
             "text" => {
                 if let Some(t) = ev.data.get("text").and_then(|x| x.as_str()) {
                     let clean = t.trim();

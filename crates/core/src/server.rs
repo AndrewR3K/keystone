@@ -1878,6 +1878,13 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             };
             from_res(eng.approvals.resolve(eng, id, dec))
         }
+        (Method::Post, ["approvals", "ask"]) => {
+            let thread_id = bs("thread_id");
+            let project_id = bs("project_id");
+            let seat = if bs("seat").is_empty() { "agent".to_string() } else { bs("seat") };
+            let title = bs("title");
+            from_res(approvals::ask_user_blocking(eng, &thread_id, &project_id, &seat, &title, body, None))
+        }
         (Method::Post, ["approvals", "hook"]) => {
             let thread_id = bs("thread_id");
             let project_id = bs("project_id");

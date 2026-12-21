@@ -366,7 +366,7 @@ fn tool_def_desc(def: &Value) -> &str {
 }
 
 pub fn openrouter_tool_category(name: &str) -> &'static str {
-    if matches!(name, "read_file" | "list_files" | "grep_search" | "write_file" | "edit_file" | "run_command" | "memory_save") {
+    if matches!(name, "read_file" | "list_files" | "grep_search" | "write_file" | "edit_file" | "run_command" | "memory_save" | "ask_user") {
         "core"
     } else if name.starts_with("web_") {
         "web"
@@ -876,6 +876,46 @@ fn tool_defs(mode: &str, in_app_browser: bool, computer_use: bool, web_search: b
                     "type": "object",
                     "properties": { "query": { "type": "string" } },
                     "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "ask_user",
+                "description": "Ask the user 1–4 interactive questions in Keystone with selectable multiple-choice options (single or multi-select, plus free-response 'Other') or pure free-response input (when options are empty). Waits for the user's answer so you can continue immediately.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Optional short card heading" },
+                        "questions": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "header": { "type": "string" },
+                                    "question": { "type": "string" },
+                                    "multi_select": { "type": "boolean" },
+                                    "allow_other": { "type": "boolean" },
+                                    "placeholder": { "type": "string" },
+                                    "options": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "label": { "type": "string" },
+                                                "description": { "type": "string" }
+                                            },
+                                            "required": ["label"]
+                                        }
+                                    }
+                                },
+                                "required": ["question"]
+                            }
+                        }
+                    },
+                    "required": ["questions"]
                 }
             }
         }),
@@ -1464,6 +1504,18 @@ fn execute_tool(
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 (true, txt, None)
+            }
+        }
+        "ask_user" => {
+            let title = s("title");
+            match crate::approvals::ask_user_blocking(eng, thread_id, &project.id, "openrouter", &title, args, None) {
+                Ok(res) => {
+                    let summary = res.get("summary").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let raw_json = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
+                    let msg = if summary.is_empty() { raw_json } else { format!("{}\n\n{}", summary, raw_json) };
+                    (true, msg, None)
+                }
+                Err(e) => (false, e, None),
             }
         }
         "memory_save" => {
@@ -2242,7 +2294,8 @@ mod tests {
         assert_eq!(deferred_a.len(), deferred_b.len());
         assert_eq!(note_a, note_b, "system catalog note must stay byte-stable across different prompts");
 
-        assert!(active_a.len() <= 9, "expected lean core + tool_search + tool_call, got {}", active_a.len());
+        assert!(active_a.len() <= 10, "expected lean core + tool_search + tool_call, got {}", active_a.len());
+        assert!(active_a.iter().any(|t| tool_def_name(t) == "ask_user"));
         assert!(deferred_a.len() >= 16, "expected specialized tools deferred, got {}", deferred_a.len());
         assert!(active_a.iter().any(|t| tool_def_name(t) == "tool_search"));
         assert!(active_a.iter().any(|t| tool_def_name(t) == "tool_call"));

@@ -37,7 +37,7 @@ fn mcp_tool_category(name: &str) -> &'static str {
 }
 
 fn is_eager_deferred_mcp_tool(name: &str) -> bool {
-    matches!(name, "web_search" | "memory_search" | "memory_save")
+    matches!(name, "web_search" | "memory_search" | "memory_save" | "ask_user")
 }
 
 /// Search deferred Keystone MCP tool schemas by `select:a,b`, category, or keywords.
@@ -125,9 +125,9 @@ pub fn search_tools(query: &str, max_results: usize) -> Value {
     })
 }
 
-/// Return either the full 51-tool MCP catalog (for clients with native deferral like Claude Code)
-/// or the ultra-lean 5-tool Deferred Gateway (`web_search`, `memory_search`, `memory_save`,
-/// `tool_search`, `tool_call`) saving ~6k prompt tokens per turn on Codex, Copilot, and Gemini.
+/// Return either the full MCP catalog (for clients with native deferral like Claude Code)
+/// or the ultra-lean 6-tool Deferred Gateway (`web_search`, `memory_search`, `memory_save`,
+/// `ask_user`, `tool_search`, `tool_call`) saving ~6k prompt tokens per turn on Codex, Copilot, and Gemini.
 pub fn tools_for_mode(deferred: bool) -> Value {
     if !deferred {
         return tools();
@@ -169,12 +169,56 @@ pub fn tools_for_mode(deferred: bool) -> Value {
 
 fn tools() -> Value {
     let mut list: Vec<Value> = vec![];
-    for chunk in [web_tools(), browser_and_image_tools(), desktop_tools(), core_tools()] {
+    for chunk in [web_tools(), interaction_tools(), browser_and_image_tools(), desktop_tools(), core_tools()] {
         if let Value::Array(arr) = chunk {
             list.extend(arr);
         }
     }
     Value::Array(list)
+}
+
+fn interaction_tools() -> Value {
+    json!([
+        {
+            "name": "ask_user",
+            "description": "Ask the user 1–4 interactive clarifying questions inside Keystone (multiple-choice single/multi-select with optional descriptions + free-response 'Other', or pure free-response when `options` is omitted/empty). Blocks until the user submits or skips, then returns their exact answers so you can continue immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Optional short card heading (e.g. 'Quick design choices')" },
+                    "questions": {
+                        "type": "array",
+                        "description": "1 to 4 concise questions",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Stable short key (e.g. 'storage', 'auth')" },
+                                "header": { "type": "string", "description": "Short 1–3 word tab label (e.g. 'Storage', 'Layout')" },
+                                "question": { "type": "string", "description": "Clear question text" },
+                                "multi_select": { "type": "boolean", "description": "Allow selecting multiple options (default false)" },
+                                "allow_other": { "type": "boolean", "description": "Include free-response 'Other' text input (default true)" },
+                                "placeholder": { "type": "string", "description": "Optional placeholder for free-response input" },
+                                "options": {
+                                    "type": "array",
+                                    "description": "Choice options (omit or leave empty for pure free-response). Put recommended option first with '(Recommended)' suffix.",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": { "type": "string" },
+                                            "description": { "type": "string" }
+                                        },
+                                        "required": ["label"]
+                                    }
+                                }
+                            },
+                            "required": ["question"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }
+        }
+    ])
 }
 
 fn web_tools() -> Value {
@@ -1069,6 +1113,36 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
             }));
             Ok(blocks)
         }
+        "ask_user" => {
+            let mut payload = args.clone();
+            if let Some(obj) = payload.as_object_mut() {
+                if let Ok(tid) = std::env::var("KEYSTONE_THREAD_ID") {
+                    if !tid.trim().is_empty() {
+                        obj.insert("thread_id".into(), Value::String(tid));
+                    }
+                }
+                if let Ok(pid) = std::env::var("KEYSTONE_PROJECT_ID") {
+                    if !pid.trim().is_empty() {
+                        obj.insert("project_id".into(), Value::String(pid));
+                    }
+                } else if let Some(pid) = project_scope(eng) {
+                    obj.insert("project_id".into(), Value::String(pid));
+                }
+                if let Ok(seat) = std::env::var("KEYSTONE_SEAT") {
+                    if !seat.trim().is_empty() {
+                        obj.insert("seat".into(), Value::String(seat));
+                    }
+                }
+            }
+            let res = crate::approvals::call_ask_remote(&eng.data_dir, payload)?;
+            let summary = res.get("summary").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let raw_json = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
+            if summary.is_empty() {
+                Ok(text_block(raw_json))
+            } else {
+                Ok(text_block(format!("{}\n\n{}", summary, raw_json)))
+            }
+        }
         "outline" => Ok(text_block(outline::render_outline(&s("path"))?)),
         "read_symbol" => Ok(text_block(outline::read_symbol(&s("path"), &s("symbol"))?)),
         "read_lines" => Ok(text_block(outline::read_lines(&s("path"), n("start"), n("end"))?)),
@@ -1426,13 +1500,13 @@ mod tests {
         let full_arr = full.as_array().unwrap();
         let def_arr = deferred.as_array().unwrap();
         assert!(full_arr.len() >= 45, "expected full catalog, got {}", full_arr.len());
-        assert_eq!(def_arr.len(), 5, "deferred gateway should expose only 5 lean tools");
+        assert_eq!(def_arr.len(), 6, "deferred gateway should expose only 6 lean tools");
 
         let full_bytes = full.to_string().len();
         let def_bytes = deferred.to_string().len();
         assert!(
-            def_bytes * 5 < full_bytes,
-            "deferred MCP schemas ({} bytes) should be >80% smaller than full ({} bytes)",
+            def_bytes * 4 < full_bytes,
+            "deferred MCP schemas ({} bytes) should be >75% smaller than full ({} bytes)",
             def_bytes,
             full_bytes
         );
@@ -1441,6 +1515,7 @@ mod tests {
         assert!(names.contains(&"web_search"));
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_save"));
+        assert!(names.contains(&"ask_user"));
         assert!(names.contains(&"tool_search"));
         assert!(names.contains(&"tool_call"));
 
