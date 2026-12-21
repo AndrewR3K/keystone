@@ -445,12 +445,12 @@ pub fn tool_search_schema() -> Value {
         "type": "function",
         "function": {
             "name": "tool_search",
-            "description": "Load full schemas for deferred tools on demand (web, memory, browser, desktop, image). Pass keywords, a category name, or 'select:tool_a,tool_b'. Matched tools become immediately callable on your next step.",
+            "description": "Discover full parameter schemas for deferred tools (web, memory, browser, desktop, image). Pass keywords, a category name, or 'select:tool_a,tool_b'. Invoke discovered tools via `tool_call(name, arguments)` so the prompt prefix stays cache-stable.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Category, keywords (e.g. 'desktop screenshot', 'web search', 'browser', 'image'), or 'select:tool_a,tool_b'" },
-                    "max_results": { "type": "integer", "description": "Max tools to hydrate (1-10, default 6)" }
+                    "max_results": { "type": "integer", "description": "Max tools to return (1-10, default 6)" }
                 },
                 "required": ["query"]
             }
@@ -458,17 +458,38 @@ pub fn tool_search_schema() -> Value {
     })
 }
 
-/// Partition full tool definitions into `(active_tools, deferred_pool, system_catalog_note)`.
-pub fn build_initial_tool_state(all_tools: &[Value], defer: bool, prompt: &str) -> (Vec<Value>, Vec<Value>, String) {
+pub fn tool_call_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "tool_call",
+            "description": "Invoke any deferred tool by name with its JSON arguments (use `tool_search` first to inspect required parameters). Keeps the active tool list byte-stable across turns for maximum prompt caching.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Exact deferred tool name (e.g. 'web_search', 'browser_open', 'desktop_screenshot')" },
+                    "arguments": { "type": "object", "description": "Arguments object matching the tool's parameters schema" }
+                },
+                "required": ["name"]
+            }
+        }
+    })
+}
+
+/// Partition full tool definitions into a byte-stable `(active_tools, deferred_pool, system_catalog_note)`.
+///
+/// Crucially, when `defer == true`, the returned `active_tools` and `system_catalog_note` are
+/// independent of the current user prompt so the `tools` + `system` prefix stays 100% byte-identical
+/// across turns and tool-loop steps (protecting prompt caching on Anthropic, Gemini, OpenAI, and local KV caches).
+pub fn build_initial_tool_state(all_tools: &[Value], defer: bool, _prompt: &str) -> (Vec<Value>, Vec<Value>, String) {
     if !defer {
         return (all_tools.to_vec(), vec![], String::new());
     }
-    let pre = prehydrate_categories_for_prompt(prompt);
     let mut active: Vec<Value> = vec![];
     let mut deferred: Vec<Value> = vec![];
     for t in all_tools {
         let cat = openrouter_tool_category(tool_def_name(t));
-        if cat == "core" || pre.contains(&cat) {
+        if cat == "core" {
             active.push(t.clone());
         } else {
             deferred.push(t.clone());
@@ -478,8 +499,9 @@ pub fn build_initial_tool_state(all_tools: &[Value], defer: bool, prompt: &str) 
         return (active, deferred, String::new());
     }
     active.push(tool_search_schema());
+    active.push(tool_call_schema());
 
-    // Build an ultra-compact 1-line catalog grouped by category so the model knows every deferred capability.
+    // Deterministic, sorted 1-line catalog grouped by category so `system` stays byte-identical across turns.
     let mut by_cat: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for t in &deferred {
         let name = tool_def_name(t);
@@ -487,13 +509,234 @@ pub fn build_initial_tool_state(all_tools: &[Value], defer: bool, prompt: &str) 
     }
     let groups: Vec<String> = by_cat
         .into_iter()
-        .map(|(cat, names)| format!("{} [{}]", cat, names.join(", ")))
+        .map(|(cat, mut names)| {
+            names.sort_unstable();
+            format!("{} [{}]", cat, names.join(", "))
+        })
         .collect();
     let note = format!(
-        "Deferred tools (call `tool_search(query)` to hydrate full schemas on demand before calling): {}.",
+        "Deferred tools (call `tool_search(query)` to inspect parameter schemas, then invoke via `tool_call(name, arguments)`): {}.",
         groups.join("; ")
     );
     (active, deferred, note)
+}
+
+/// Search deferred tools and return their full schemas WITHOUT mutating `active_tools`
+/// (preserving byte-stable `tools` prefixes for prompt caching across every loop step).
+pub fn search_deferred_tools(deferred_pool: &[Value], query: &str, max_results: usize) -> Value {
+    let q = query.trim().to_ascii_lowercase();
+    let cap = max_results.clamp(1, 10);
+    let mut scored: Vec<(i32, usize)> = vec![];
+
+    if let Some(sel) = q.strip_prefix("select:") {
+        let wanted: Vec<String> = sel
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for (i, t) in deferred_pool.iter().enumerate() {
+            let name = tool_def_name(t).to_ascii_lowercase();
+            if wanted.iter().any(|w| name == *w) {
+                scored.push((100, i));
+            }
+        }
+    } else {
+        let tokens: Vec<&str> = q
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|s| s.len() >= 2)
+            .collect();
+        for (i, t) in deferred_pool.iter().enumerate() {
+            let name = tool_def_name(t);
+            let name_l = name.to_ascii_lowercase();
+            let desc_l = tool_def_desc(t).to_ascii_lowercase();
+            let cat = openrouter_tool_category(name);
+            let mut score = 0i32;
+            if tokens.is_empty() {
+                score = 1;
+            } else {
+                for tok in &tokens {
+                    if name_l == *tok {
+                        score += 20;
+                    } else if name_l.contains(tok) {
+                        score += 10;
+                    }
+                    if cat == *tok
+                        || (*tok == "computer" && cat == "desktop")
+                        || (*tok == "screenshot" && (cat == "browser" || cat == "desktop"))
+                    {
+                        score += 8;
+                    }
+                    if desc_l.contains(tok) {
+                        score += 3;
+                    }
+                }
+            }
+            if score > 0 {
+                scored.push((score, i));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
+    let matches: Vec<Value> = scored
+        .into_iter()
+        .take(cap)
+        .map(|(_, idx)| {
+            let t = &deferred_pool[idx];
+            let name = tool_def_name(t);
+            json!({
+                "name": name,
+                "category": openrouter_tool_category(name),
+                "description": tool_def_desc(t),
+                "parameters": t.pointer("/function/parameters").cloned().unwrap_or_else(|| json!({})),
+            })
+        })
+        .collect();
+
+    json!({
+        "matches": matches,
+        "total_deferred": deferred_pool.len(),
+        "how_to_call": "Invoke any matched tool via `tool_call({\"name\": \"<tool_name>\", \"arguments\": {...}})`. You do not need to re-search a tool once you have its schema.",
+    })
+}
+
+fn is_anthropic_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("claude") || m.starts_with("anthropic/")
+}
+
+fn is_gemini_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("gemini") || m.starts_with("google/")
+}
+
+/// True when the OpenRouter target model benefits from explicit `cache_control: {"type": "ephemeral"}`
+/// breakpoints in chat-completions content blocks (Anthropic Claude and Google Gemini).
+pub fn model_uses_explicit_cache_control(model: &str) -> bool {
+    is_anthropic_model(model) || is_gemini_model(model)
+}
+
+fn attach_ephemeral_cache_control(msg: &mut Value, allow_tool_role: bool) -> bool {
+    let role = msg.get("role").and_then(|x| x.as_str()).unwrap_or("");
+    if role == "tool" && !allow_tool_role {
+        return false;
+    }
+    match msg.get_mut("content") {
+        Some(Value::String(s)) if !s.is_empty() => {
+            let text = s.clone();
+            msg["content"] = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": { "type": "ephemeral" }
+            }]);
+            true
+        }
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            if let Some(last_obj) = arr.iter_mut().rev().find_map(|p| p.as_object_mut()) {
+                last_obj.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Build a request-scoped copy of `messages` with up to 3 `cache_control: {"type": "ephemeral"}`
+/// breakpoints for Anthropic Claude / Google Gemini models on OpenRouter.
+///
+/// Breakpoints are computed fresh per request from clean `messages`, so Anthropic's 4-breakpoint limit
+/// is never exceeded:
+/// 1) `messages[0]` (`system`) — locks `tools + system` (Anthropic prefix order is `tools -> system -> messages`).
+/// 2) Last cacheable message — locks the full prefix up to this request for the next loop step / turn.
+/// 3) On Anthropic multi-turn threads (`len >= 4`), an earlier rolling anchor so prior turns stay cached too.
+pub fn apply_openrouter_cache_control(chosen_model: &str, messages: &[Value]) -> Vec<Value> {
+    let mut req = messages.to_vec();
+    if !model_uses_explicit_cache_control(chosen_model) || req.is_empty() {
+        return req;
+    }
+    let anthropic = is_anthropic_model(chosen_model);
+    let mut marked: Vec<usize> = vec![];
+
+    // Breakpoint 1: system prompt (caches tools + system prefix).
+    if req[0].get("role").and_then(|x| x.as_str()) == Some("system")
+        && attach_ephemeral_cache_control(&mut req[0], anthropic)
+    {
+        marked.push(0);
+    }
+
+    // Breakpoint 2: latest cacheable message so the next step/turn hits the full prefix.
+    let mut last_marked: Option<usize> = None;
+    for idx in (1..req.len()).rev() {
+        if attach_ephemeral_cache_control(&mut req[idx], anthropic) {
+            marked.push(idx);
+            last_marked = Some(idx);
+            break;
+        }
+    }
+
+    // Breakpoint 3 (Anthropic only): rolling history anchor before the latest message
+    // so multi-turn conversations stay cached even when a new turn appends fresh content.
+    if anthropic && req.len() >= 4 {
+        if let Some(lm) = last_marked {
+            for idx in (1..lm).rev() {
+                if !marked.contains(&idx) && attach_ephemeral_cache_control(&mut req[idx], true) {
+                    marked.push(idx);
+                    break;
+                }
+            }
+        }
+    }
+
+    req
+}
+
+/// Offload oversized tool output to a restorable `.log` file under `<data_dir>/runs/` and return a
+/// concise head+tail preview with the exact path so the agent can inspect omitted slices via `read_file`
+/// instead of re-running the command or bloating the context window.
+pub fn offload_large_output(data_dir: &Path, label: &str, full_text: &str, max_inline_chars: usize) -> String {
+    let total_chars = full_text.chars().count();
+    if total_chars <= max_inline_chars {
+        return full_text.to_string();
+    }
+    let runs_dir = data_dir.join("runs");
+    let _ = std::fs::create_dir_all(&runs_dir);
+    let safe_label: String = label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(24)
+        .collect();
+    let safe_label = if safe_label.is_empty() { "cmd".to_string() } else { safe_label };
+    let log_path = runs_dir.join(format!("or-{}-{}.log", crate::util::new_id("r"), safe_label));
+    let saved = std::fs::write(&log_path, full_text).is_ok();
+
+    let head_keep = (max_inline_chars / 5).clamp(1200, 2200);
+    let tail_keep = (max_inline_chars / 5).clamp(1200, 2200);
+    let head: String = full_text.chars().take(head_keep).collect();
+    let tail: String = full_text
+        .chars()
+        .rev()
+        .take(tail_keep)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let omitted_chars = total_chars.saturating_sub(head_keep + tail_keep);
+    let total_lines = full_text.lines().count();
+    if saved {
+        format!(
+            "{}\n\n... [omitted {} chars; full untruncated output ({} bytes, {} lines) saved to {} — call `read_file` with `path` and `start_line`/`end_line` to inspect omitted lines without re-running] ...\n\n{}",
+            head.trim_end(),
+            omitted_chars,
+            full_text.len(),
+            total_lines,
+            log_path.display(),
+            tail.trim_start()
+        )
+    } else {
+        truncate_middle(full_text, max_inline_chars)
+    }
 }
 
 /// Hydrate matching tools from `deferred_pool` into `active_tools` and return a concise JSON summary.
@@ -1013,6 +1256,29 @@ fn resolve_ws_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(full)
 }
 
+/// Resolve a path for `read_file`: allows workspace files AND read-only `.log` files offloaded into
+/// `<data_dir>/runs/` (preventing path traversal and blocking non-log files outside the workspace).
+fn resolve_readable_path(root: &Path, data_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    if let Ok(ws) = resolve_ws_path(root, rel) {
+        return Ok(ws);
+    }
+    let p = PathBuf::from(rel);
+    if p.is_absolute() && !rel.contains("..") {
+        let runs_dir = data_dir.join("runs");
+        if let (Ok(canon_runs), Ok(canon_file)) = (std::fs::canonicalize(&runs_dir), std::fs::canonicalize(&p)) {
+            let is_log = canon_file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("log"))
+                .unwrap_or(false);
+            if canon_file.starts_with(&canon_runs) && canon_file.is_file() && is_log {
+                return Ok(canon_file);
+            }
+        }
+    }
+    Err("Path escapes the workspace folder.".into())
+}
+
 fn is_secret_env_path(rel: &str) -> bool {
     let fname = Path::new(rel)
         .file_name()
@@ -1031,6 +1297,7 @@ fn is_secret_env_path(rel: &str) -> bool {
 fn execute_tool(
     eng: &Engine,
     project: &Project,
+    thread_id: &str,
     mode: &str,
     bundle: &RuntimeBundle,
     name: &str,
@@ -1046,7 +1313,7 @@ fn execute_tool(
             if bundle.policy.block_secrets && is_secret_env_path(&rel) {
                 return (false, "Blocked by guardrail: reading .env secret files is not allowed.".into(), None);
             }
-            match resolve_ws_path(root, &rel) {
+            match resolve_readable_path(root, &eng.data_dir, &rel) {
                 Ok(full) => match std::fs::read_to_string(&full) {
                     Ok(content) => {
                         let start = args.get("start_line").and_then(|x| x.as_u64()).unwrap_or(1).max(1) as usize;
@@ -1155,7 +1422,9 @@ fn execute_tool(
                         text.push_str(&err);
                     }
                     let code = o.status.code().unwrap_or(-1);
-                    let out = format!("{}\n[exit code: {}]", truncate_middle(text.trim(), 12_000), code);
+                    let trimmed = text.trim();
+                    let body = offload_large_output(&eng.data_dir, "cmd", trimmed, 10_000);
+                    let out = format!("{}\n[exit code: {}]", body, code);
                     (o.status.success(), out, None)
                 }
                 Err(e) => (false, format!("Command failed: {}", e), None),
@@ -1206,13 +1475,34 @@ fn execute_tool(
             if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
                 return (false, "Refused to save note containing secret/token material.".into(), None);
             }
-            let force_global = args.get("global").and_then(|v| v.as_bool()).unwrap_or(false);
-            let scope = if force_global || project.id.is_empty() {
+            let files = s("files");
+            let want_global = args.get("global").and_then(|v| v.as_bool()).unwrap_or(false);
+            let default_scope = if !project.id.is_empty() {
+                project.id.clone()
+            } else if !thread_id.is_empty() {
+                memory::thread_scope(thread_id)
+            } else {
+                String::new()
+            };
+            let mut demoted_global = false;
+            let scope = if want_global && memory::is_valid_global_memory(&title, &body, &files) {
+                "global".to_string()
+            } else if !default_scope.is_empty() {
+                if want_global {
+                    demoted_global = true;
+                }
+                default_scope
+            } else if memory::is_valid_global_memory(&title, &body, &files) {
                 "global".to_string()
             } else {
-                project.id.clone()
+                return (
+                    false,
+                    "Global memory is strictly for universal cross-project developer preferences (no project-specific specs or file paths). Assign a project workspace or thread first.".into(),
+                    None,
+                );
             };
-            let git_sha = if scope != "global" {
+            let is_proj_scope = scope != "global" && !memory::is_thread_scope(&scope);
+            let git_sha = if is_proj_scope {
                 crate::git::head_info(&project.path).map(|(sha, _)| sha).unwrap_or_default()
             } else {
                 String::new()
@@ -1221,39 +1511,39 @@ fn execute_tool(
             if kind.trim().is_empty() {
                 kind = "decision".into();
             }
-            let mut pinned = args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-            if scope == "global" && !force_global {
-                // Keep unscoped `No workspace` notes discoverable via FTS/files without pinning into unrelated workspaces.
-                pinned = false;
-                if kind == "invariant" {
-                    kind = "decision".into();
-                }
-            }
+            let pinned = args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
             match memory::upsert_dedup(
                 &eng.store,
                 &crate::store::MemoryInput {
-                    scope,
+                    scope: scope.clone(),
                     kind,
                     title,
                     body,
                     tags: s("tags"),
                     pinned,
-                    files: s("files"),
+                    files: if scope == "global" { String::new() } else { files },
                     git_sha,
                     confidence: Some(1.0),
                     expires_at: 0,
-                    source_thread: String::new(),
+                    source_thread: if memory::is_thread_scope(&scope) { thread_id.to_string() } else { String::new() },
                 },
             ) {
-                Ok((m, merged)) => (
-                    true,
-                    if merged {
-                        format!("Updated existing similar memory #{} ({}).", m.id, m.title)
+                Ok((m, merged)) => {
+                    let note_suffix = if demoted_global {
+                        format!(" (kept in {} scope — global is reserved for universal cross-project rules)", m.scope)
                     } else {
-                        format!("Saved {} memory #{} ({}).", m.kind, m.id, m.title)
-                    },
-                    None,
-                ),
+                        String::new()
+                    };
+                    (
+                        true,
+                        if merged {
+                            format!("Updated existing similar memory #{} ({}).{}", m.id, m.title, note_suffix)
+                        } else {
+                            format!("Saved {} memory #{} ({}).{}", m.kind, m.id, m.title, note_suffix)
+                        },
+                        None,
+                    )
+                }
                 Err(e) => (false, e, None),
             }
         }
@@ -1414,6 +1704,12 @@ pub fn run_turn(
     };
 
     let computer_on = computer::is_enabled(eng);
+    let all_tools = tool_defs(&thread.mode, bundle.policy.in_app_browser, computer_on, bundle.policy.web_search);
+    let defer_on = tools_defer_enabled(&eng.store);
+    let (active_tools, deferred_pool, deferred_note) = build_initial_tool_state(&all_tools, defer_on, prompt);
+
+    // Keep `messages[0]` (system) 100% byte-stable across turns so prompt caches (Anthropic, Gemini,
+    // OpenAI, DeepSeek, xAI) never invalidate on per-turn recalled memory!
     let mut sys = format!(
         "You are an autonomous AI coding and computer-use assistant running inside Keystone.\nWorkspace folder: {}\nPermission mode: {} ({}).\nBe concise, accurate, and verify your changes.",
         project.path,
@@ -1428,10 +1724,18 @@ pub fn run_turn(
         sys.push_str("\n\n");
         sys.push_str(&bundle.rules_prompt);
     }
+    if !deferred_note.is_empty() {
+        sys.push_str("\n\n");
+        sys.push_str(&deferred_note);
+    }
+
+    // Per-turn recalled Keystone Memory is volatile — attach it to the newest user turn, NOT `system`.
+    let mut recalled_memory_block = String::new();
     if eng.setting_bool("memory.inject", true) {
         let base_budget = eng.setting_i64("memory.budget", 600);
         let budget = if thread.turns > 0 { base_budget.max(1200) } else { base_budget };
-        let scope = if thread.project_id.is_empty() { None } else { Some(thread.project_id.as_str()) };
+        let (resolved_scope, _) = crate::runner::resolve_memory_scope_for_thread(eng, thread, &project.path);
+        let scope = Some(resolved_scope.as_str());
         let proj_path = if thread.project_id.is_empty() { None } else { Some(project.path.as_str()) };
         let mut extra_files = memory::parse_files(&thread.touched_files);
         for a in attachments {
@@ -1446,9 +1750,8 @@ pub fn run_turn(
         }
         query.push_str(prompt);
         let recalled = memory::recall_smart(&eng.store, &query, scope, proj_path, &extra_files, budget);
-        if !recalled.block.is_empty() {
-            sys.push_str("\n\n");
-            sys.push_str(recalled.block.trim());
+        if !recalled.block.trim().is_empty() {
+            recalled_memory_block = recalled.block.trim().to_string();
         }
     }
 
@@ -1522,22 +1825,19 @@ pub fn run_turn(
             }
         }
     }
-    if img_parts.is_empty() {
-        messages.push(json!({ "role": "user", "content": prompt }));
+    let user_prompt_content = if recalled_memory_block.is_empty() {
+        prompt.to_string()
     } else {
-        let mut parts = vec![json!({ "type": "text", "text": prompt })];
+        format!("{}\n\n{}", recalled_memory_block, prompt)
+    };
+    if img_parts.is_empty() {
+        messages.push(json!({ "role": "user", "content": user_prompt_content }));
+    } else {
+        let mut parts = vec![json!({ "type": "text", "text": user_prompt_content })];
         parts.extend(img_parts);
         messages.push(json!({ "role": "user", "content": parts }));
     }
 
-    let all_tools = tool_defs(&thread.mode, bundle.policy.in_app_browser, computer_on, bundle.policy.web_search);
-    let defer_on = tools_defer_enabled(&eng.store);
-    let (mut active_tools, mut deferred_pool, deferred_note) = build_initial_tool_state(&all_tools, defer_on, prompt);
-    if !deferred_note.is_empty() {
-        if let Some(sys_msg) = messages.first_mut().and_then(|m| m.get_mut("content")).and_then(|c| c.as_str().map(String::from)) {
-            messages[0]["content"] = Value::String(format!("{}\n\n{}", sys_msg, deferred_note));
-        }
-    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(300))
@@ -1566,9 +1866,10 @@ pub fn run_turn(
             break;
         }
         out.requests += 1;
+        let req_messages = apply_openrouter_cache_control(chosen_model, &messages);
         let mut payload = json!({
             "model": chosen_model,
-            "messages": messages,
+            "messages": req_messages,
             "tools": active_tools,
             "stream": true,
             "stream_options": { "include_usage": true }
@@ -1586,13 +1887,17 @@ pub fn run_turn(
             _ => {}
         }
 
-        let resp = agent
+        let mut req = agent
             .post(&endpoint)
             .set("Authorization", &format!("Bearer {}", api_key))
             .set("Content-Type", "application/json")
             .set("HTTP-Referer", "https://keystone.local")
-            .set("X-Title", "Keystone")
-            .send_json(payload);
+            .set("X-Title", "Keystone");
+        let ml = chosen_model.to_ascii_lowercase();
+        if ml.starts_with("x-ai/") || ml.contains("grok") {
+            req = req.set("x-grok-conv-id", &thread.id);
+        }
+        let resp = req.send_json(payload);
 
         let resp = match resp {
             Ok(r) => r,
@@ -1707,64 +2012,87 @@ pub fn run_turn(
                 "type": "function",
                 "function": { "name": name, "arguments": if raw_args.is_empty() { "{}".to_string() } else { raw_args.clone() } }
             }));
+            // Unwrap cache-stable `tool_call` gateway wrapper so approvals and UI reflect the real inner tool.
+            let (eff_name, eff_args, bad_wrapper) = if name == "tool_call" {
+                let inner_name = parsed_args.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let inner_args = match parsed_args.get("arguments") {
+                    Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+                    Some(v) if v.is_object() => v.clone(),
+                    _ => json!({}),
+                };
+                if inner_name.is_empty() || inner_name == "tool_call" || inner_name == "tool_search" {
+                    (name.clone(), parsed_args.clone(), Some("Invalid deferred tool name in `tool_call`.".to_string()))
+                } else {
+                    (inner_name, inner_args, None)
+                }
+            } else {
+                (name.clone(), parsed_args.clone(), None)
+            };
+
             let ui_id = format!("{}:tc:{}:{}", turn_seq, step, call_id);
-            let sum = parsed_args
+            let sum = eff_args
                 .get("command")
-                .or_else(|| parsed_args.get("path"))
-                .or_else(|| parsed_args.get("url"))
-                .or_else(|| parsed_args.get("action"))
-                .or_else(|| parsed_args.get("query"))
-                .or_else(|| parsed_args.get("target"))
+                .or_else(|| eff_args.get("path"))
+                .or_else(|| eff_args.get("url"))
+                .or_else(|| eff_args.get("action"))
+                .or_else(|| eff_args.get("query"))
+                .or_else(|| eff_args.get("target"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            on_event(TurnEvent::ToolStart { id: &ui_id, name: &name, summary: &sum, input: Some(&parsed_args) });
-            let kind = if name == "run_command" {
-                "command"
-            } else if crate::approvals::is_file_edit_tool(&name) {
-                "file_change"
-            } else {
-                "tool"
-            };
-            let cmd_str = parsed_args.get("command").and_then(|x| x.as_str()).unwrap_or("");
-            let dec = crate::approvals::check_or_prompt(
-                eng,
-                &thread.id,
-                &project.id,
-                "openrouter",
-                &thread.mode,
-                kind,
-                &name,
-                cmd_str,
-                &project.path,
-                "",
-                parsed_args.clone(),
-                false,
-                Some(&live.cancelled),
-            );
-            let (ok, output, img) = if name == "tool_search" {
-                let q = parsed_args.get("query").and_then(|x| x.as_str()).unwrap_or("");
-                let mr = parsed_args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(6) as usize;
-                let res = hydrate_tools_for_query(&mut active_tools, &mut deferred_pool, q, mr);
+            on_event(TurnEvent::ToolStart { id: &ui_id, name: &eff_name, summary: &sum, input: Some(&eff_args) });
+
+            let mut cancelled_by_user = false;
+            let (ok, output, img) = if let Some(err) = bad_wrapper {
+                (false, err, None)
+            } else if eff_name == "tool_search" {
+                let q = eff_args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                let mr = eff_args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(6) as usize;
+                let res = search_deferred_tools(&deferred_pool, q, mr);
                 (true, serde_json::to_string_pretty(&res).unwrap_or_default(), None)
-            } else if dec.is_allowed() {
-                // If the model called a deferred tool directly by name, hydrate its schema for follow-up steps too.
-                if let Some(pos) = deferred_pool.iter().position(|t| tool_def_name(t) == name) {
-                    let t = deferred_pool.remove(pos);
-                    active_tools.push(t);
-                }
-                execute_tool(eng, project, &thread.mode, bundle, &name, &parsed_args, &mut out.edited_files)
             } else {
-                let msg = if !dec.reason.is_empty() {
-                    format!("Denied by user: {}", dec.reason)
+                let kind = if eff_name == "run_command" {
+                    "command"
+                } else if crate::approvals::is_file_edit_tool(&eff_name) {
+                    "file_change"
                 } else {
-                    "Denied by user in Keystone.".into()
+                    "tool"
                 };
-                (false, msg, None)
+                let cmd_str = eff_args.get("command").and_then(|x| x.as_str()).unwrap_or("");
+                let dec = crate::approvals::check_or_prompt(
+                    eng,
+                    &thread.id,
+                    &project.id,
+                    "openrouter",
+                    &thread.mode,
+                    kind,
+                    &eff_name,
+                    cmd_str,
+                    &project.path,
+                    "",
+                    eff_args.clone(),
+                    false,
+                    Some(&live.cancelled),
+                );
+                if dec.action == "cancel" {
+                    cancelled_by_user = true;
+                }
+                if dec.is_allowed() {
+                    // Execute directly (including deferred tools) WITHOUT mutating `active_tools` so
+                    // the top-level `tools` prefix stays byte-stable for prompt caching!
+                    execute_tool(eng, project, &thread.id, &thread.mode, bundle, &eff_name, &eff_args, &mut out.edited_files)
+                } else {
+                    let msg = if !dec.reason.is_empty() {
+                        format!("Denied by user: {}", dec.reason)
+                    } else {
+                        "Denied by user in Keystone.".into()
+                    };
+                    (false, msg, None)
+                }
             };
             on_event(TurnEvent::ToolEnd { id: &ui_id, ok, output: &output });
             tool_results.push((call_id, output, img));
-            if dec.action == "cancel" {
+            if cancelled_by_user {
                 break;
             }
         }
@@ -1847,6 +2175,7 @@ mod tests {
         let (ok, msg, _) = execute_tool(
             &eng,
             &proj,
+            "t_cards",
             "plan",
             &bundle,
             "memory_save",
@@ -1865,10 +2194,30 @@ mod tests {
         assert!(saved[0].pinned);
         assert!(saved[0].body.contains("Three.js"));
 
+        // File-anchored note requesting global:true must stay scoped to project, never pollute global
+        let (ok_demote, msg_demote, _) = execute_tool(
+            &eng,
+            &proj,
+            "t_cards",
+            "plan",
+            &bundle,
+            "memory_save",
+            &json!({
+                "title": "Lucky Draw servo layout",
+                "body": "Four SG90 servos wired to PCA9685.",
+                "files": "model.js",
+                "global": true
+            }),
+            &mut edited,
+        );
+        assert!(ok_demote && msg_demote.contains("p_cards"), "expected demotion to p_cards: {}", msg_demote);
+        assert!(eng.store.list_memories_filtered(Some("global"), false).is_empty());
+
         // Secret material must be refused
         let (ok_sec, msg_sec, _) = execute_tool(
             &eng,
             &proj,
+            "t_cards",
             "plan",
             &bundle,
             "memory_save",
@@ -1882,19 +2231,25 @@ mod tests {
     }
 
     #[test]
-    fn tool_deferral_trims_initial_schemas_prehydrates_and_hydrates_on_demand() {
+    fn tool_deferral_is_byte_stable_across_prompts_and_returns_schemas_without_mutating() {
         let all = tool_defs("edit", true, true, true);
         assert!(all.len() >= 25, "expected full OpenRouter catalog, got {}", all.len());
 
-        // 1. Plain coding prompt loads only core tools + tool_search (drastically fewer schemas!)
-        let (mut active, mut deferred, note) = build_initial_tool_state(&all, true, "Refactor src/App.vue to split the sidebar");
-        assert!(active.len() <= 9, "expected lean core + tool_search, got {}", active.len());
-        assert!(deferred.len() >= 16, "expected specialized tools deferred, got {}", deferred.len());
-        assert!(active.iter().any(|t| tool_def_name(t) == "tool_search"));
-        assert!(note.contains("Deferred tools") && note.contains("desktop") && note.contains("browser"));
+        // 1. Different prompts MUST produce byte-identical active_tools & system catalog note for prompt caching!
+        let (active_a, deferred_a, note_a) = build_initial_tool_state(&all, true, "Refactor src/App.vue to split the sidebar");
+        let (active_b, deferred_b, note_b) = build_initial_tool_state(&all, true, "Take a desktop screenshot and search the web");
+        assert_eq!(active_a, active_b, "active_tools must stay byte-stable across different prompts");
+        assert_eq!(deferred_a.len(), deferred_b.len());
+        assert_eq!(note_a, note_b, "system catalog note must stay byte-stable across different prompts");
+
+        assert!(active_a.len() <= 9, "expected lean core + tool_search + tool_call, got {}", active_a.len());
+        assert!(deferred_a.len() >= 16, "expected specialized tools deferred, got {}", deferred_a.len());
+        assert!(active_a.iter().any(|t| tool_def_name(t) == "tool_search"));
+        assert!(active_a.iter().any(|t| tool_def_name(t) == "tool_call"));
+        assert!(note_a.contains("Deferred tools") && note_a.contains("desktop") && note_a.contains("browser"));
 
         let full_bytes = Value::Array(all.clone()).to_string().len();
-        let active_bytes = Value::Array(active.clone()).to_string().len();
+        let active_bytes = Value::Array(active_a.clone()).to_string().len();
         assert!(
             active_bytes * 2 < full_bytes,
             "deferred active schemas ({} bytes) should be >50% smaller than full ({} bytes)",
@@ -1902,26 +2257,80 @@ mod tests {
             full_bytes
         );
 
-        // 2. Calling tool_search dynamically hydrates matching tools directly into active_tools
-        let res = hydrate_tools_for_query(&mut active, &mut deferred, "browser", 5);
-        let loaded_names: Vec<&str> = res["loaded_now"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|x| x["name"].as_str())
-            .collect();
-        assert!(loaded_names.contains(&"browser_open") && loaded_names.contains(&"browser_screenshot"));
-        assert!(active.iter().any(|t| tool_def_name(t) == "browser_open"));
-        assert!(!deferred.iter().any(|t| tool_def_name(t) == "browser_open"));
+        // 2. search_deferred_tools returns full parameter schemas WITHOUT mutating active_tools
+        let res = search_deferred_tools(&deferred_a, "browser", 5);
+        let matches = res["matches"].as_array().unwrap();
+        let names: Vec<&str> = matches.iter().filter_map(|x| x["name"].as_str()).collect();
+        assert!(names.contains(&"browser_open") && names.contains(&"browser_screenshot"));
+        assert!(matches.iter().all(|m| m["parameters"].is_object()));
 
-        // 3. Explicit desktop prompt pre-hydrates desktop tools on Step 0 (zero extra roundtrip!)
-        let (active_desk, deferred_desk, _) = build_initial_tool_state(&all, true, "Take a desktop screenshot and click Save");
-        assert!(active_desk.iter().any(|t| tool_def_name(t) == "desktop_screenshot"));
-        assert!(!deferred_desk.iter().any(|t| tool_def_name(t) == "desktop_screenshot"));
-
-        // 4. Turning deferral off exposes the entire catalog eagerly
+        // 3. Turning deferral off exposes the entire catalog eagerly
         let (active_off, deferred_off, note_off) = build_initial_tool_state(&all, false, "hi");
         assert_eq!(active_off.len(), all.len());
         assert!(deferred_off.is_empty() && note_off.is_empty());
+    }
+
+    #[test]
+    fn openrouter_cache_control_breakpoints_and_restorable_log_offload() {
+        let msgs = vec![
+            json!({ "role": "system", "content": "Static system prompt" }),
+            json!({ "role": "user", "content": "First user turn" }),
+            json!({ "role": "assistant", "content": Value::Null, "tool_calls": [{ "id": "c1" }] }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "Tool output 1" }),
+            json!({ "role": "assistant", "content": "Assistant reply 1" }),
+            json!({ "role": "user", "content": "Second user turn" }),
+        ];
+
+        // Anthropic Claude gets <= 3 explicit ephemeral breakpoints (system + rolling anchor + latest)
+        let claude_msgs = apply_openrouter_cache_control("anthropic/claude-sonnet-4.6", &msgs);
+        let count_cc = |arr: &[Value]| -> usize {
+            arr.iter()
+                .filter_map(|m| m.get("content").and_then(|c| c.as_array()))
+                .flatten()
+                .filter(|p| p.pointer("/cache_control/type").and_then(|x| x.as_str()) == Some("ephemeral"))
+                .count()
+        };
+        assert_eq!(count_cc(&claude_msgs), 3);
+        assert!(claude_msgs[0]["content"][0]["cache_control"]["type"] == "ephemeral");
+        assert!(claude_msgs[5]["content"][0]["cache_control"]["type"] == "ephemeral");
+        assert!(claude_msgs[2]["content"].is_null(), "null tool-call assistant content must stay null");
+
+        // Gemini gets system + latest non-tool message breakpoints
+        let gemini_msgs = apply_openrouter_cache_control("google/gemini-3.1-pro-preview", &msgs);
+        assert_eq!(count_cc(&gemini_msgs), 2);
+
+        // OpenAI / openrouter/auto do NOT get cache_control injected
+        let oai_msgs = apply_openrouter_cache_control("openai/gpt-5.4", &msgs);
+        assert_eq!(count_cc(&oai_msgs), 0);
+        let auto_msgs = apply_openrouter_cache_control("openrouter/auto", &msgs);
+        assert_eq!(count_cc(&auto_msgs), 0);
+
+        // Restorable file offload writes full log under <data_dir>/runs/ and resolve_readable_path allows reading it
+        let dir = std::env::temp_dir().join(format!("ks-or-offload-{}", crate::util::new_id("t")));
+        let ws = dir.join("ws");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let big = (1..=600).map(|i| format!("log line #{:04}: deterministic payload data", i)).collect::<Vec<_>>().join("\n");
+        let preview = offload_large_output(&data, "pytest", &big, 4_000);
+        assert!(preview.contains("saved to "));
+        assert!(preview.contains("read_file"));
+
+        let runs_dir = data.join("runs");
+        let log_file = std::fs::read_dir(&runs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("log"))
+            .expect("expected offloaded .log file");
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), big);
+        assert!(resolve_readable_path(&ws, &data, log_file.to_str().unwrap()).is_ok());
+
+        // Non-.log files inside data_dir must still be blocked
+        let secret = data.join("keystone.db");
+        std::fs::write(&secret, "db").unwrap();
+        assert!(resolve_readable_path(&ws, &data, secret.to_str().unwrap()).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

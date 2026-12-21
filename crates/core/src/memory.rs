@@ -59,6 +59,136 @@ pub struct Recall {
     pub tokens: i64,
 }
 
+pub const THREAD_SCOPE_PREFIX: &str = "thread:";
+
+/// Build the isolated memory scope identifier for an unassigned ("No workspace") thread.
+pub fn thread_scope(thread_id: &str) -> String {
+    format!("{}{}", THREAD_SCOPE_PREFIX, thread_id.trim())
+}
+
+/// Extract the underlying thread ID from a `thread:<id>` memory scope.
+pub fn thread_id_from_scope(scope: &str) -> Option<&str> {
+    scope.trim().strip_prefix(THREAD_SCOPE_PREFIX).filter(|s| !s.is_empty())
+}
+
+pub fn is_thread_scope(scope: &str) -> bool {
+    thread_id_from_scope(scope).is_some()
+}
+
+/// Returns `true` ONLY if a memory is genuinely eligible to live in `scope = "global"`
+/// — i.e., a universal cross-project developer preference, machine/OS quirk, or general
+/// workflow rule that helps agents on ANY project.
+///
+/// Rejects file-anchored notes, notes citing repo/source file paths, and single-project,
+/// product, game, or hardware architecture/spec notes.
+pub fn is_valid_global_memory(title: &str, body: &str, files: &str) -> bool {
+    if !parse_files(files).is_empty() {
+        return false;
+    }
+    let clean_title = title.trim();
+    let clean_body = body.trim();
+    if clean_title.is_empty() || clean_body.is_empty() {
+        return false;
+    }
+    let combined = format!("{}\n{}", clean_title, clean_body);
+    if !extract_file_paths(&combined).is_empty() {
+        return false;
+    }
+    let title_l = clean_title.to_ascii_lowercase();
+    for bad_title in [
+        "architecture",
+        "project:",
+        "viewer stack",
+        "mechanism:",
+        "requirements",
+        "locked specs",
+        "refill ",
+        "electronics ",
+        "dispenser",
+        "vending machine",
+        "farming sim",
+    ] {
+        if title_l.contains(bad_title) {
+            return false;
+        }
+    }
+    let lower = combined.to_ascii_lowercase();
+    let universal_signals = [
+        "always ",
+        "never ",
+        "prefer ",
+        "prefers ",
+        "user prefers",
+        "user expects",
+        "on this machine",
+        "on windows",
+        "on mac",
+        "on macos",
+        "on linux",
+        "powershell",
+        "npm.cmd",
+        "cargo_target_dir",
+        "coding style",
+        "commit style",
+        "response style",
+        "communication style",
+        "across projects",
+        "all projects",
+        "every project",
+        "global preference",
+        "my workflow",
+        "agreed plan",
+        "do not re-plan",
+        "concise responses",
+    ];
+    let has_universal = universal_signals.iter().any(|k| lower.contains(k));
+
+    let project_specific_signals = [
+        "project:",
+        "project is",
+        "referred to as",
+        "architecture",
+        "stack is",
+        "viewer stack",
+        "refill",
+        "dispenser",
+        "vending machine",
+        "magazine",
+        "servo",
+        "esp32",
+        "xiao ",
+        "pca9685",
+        "mcp23017",
+        "gc9a01",
+        "pinout",
+        "first grader",
+        "1st grad",
+        "3d mockup",
+        "3d-printed",
+        "bambu",
+        "farming sim",
+        "stardew",
+        "lucky draw",
+        "pivoting feeler",
+        "roller feed",
+        "torque-hinge",
+        "quarter-turn latch",
+        "endpoint",
+        "database schema",
+        "migration",
+        "route /",
+        "api/",
+        "src/",
+        "crates/",
+        "ui/src",
+    ];
+    let has_project_specific = project_specific_signals.iter().any(|k| lower.contains(k));
+    if has_project_specific && !has_universal {
+        return false;
+    }
+    true
+}
+
 /// Parse comma/newline-separated repo-relative file paths.
 pub fn parse_files(csv: &str) -> Vec<String> {
     csv.split(|c| c == ',' || c == '\n' || c == ';')
@@ -857,5 +987,106 @@ mod tests {
         let q = fts_query("NEAR(\"x\" AND) * migrations -- drop");
         assert!(q.contains("\"migrations\""));
         assert!(!q.contains('*'));
+    }
+
+    #[test]
+    fn global_scope_validation_and_rescope_hygiene_isolate_thread_and_project_notes() {
+        assert!(!is_valid_global_memory(
+            "Lucky Draw child-focused engineering requirements",
+            "Four independently driven card magazines for first graders.",
+            "model.js, viewer.js, mechanism.js"
+        ));
+        assert!(!is_valid_global_memory(
+            "Card dispenser project: locked specs and priorities",
+            "Four card magazines, Bambu P1S build plate, roller feed.",
+            ""
+        ));
+        assert!(!is_valid_global_memory(
+            "Lucky Draw electronics architecture",
+            "Use XIAO ESP32-C6, four SG90 servos, PCA9685, MCP23017.",
+            ""
+        ));
+        assert!(is_valid_global_memory(
+            "Use npm.cmd on Windows PowerShell 5.1",
+            "Always run npm.cmd instead of npm on Windows PowerShell 5.1 to avoid execution policy errors.",
+            ""
+        ));
+        assert!(is_valid_global_memory(
+            "Follow agreed plan without re-planning",
+            "User expects the agreed plan to be followed directly rather than re-planning.",
+            ""
+        ));
+
+        let s = Store::open_memory().unwrap();
+        let mut t_lucky = s
+            .create_thread("", "codex", "auto", "edit", "", "", "I want to make card dispenser game for 1st graders")
+            .unwrap();
+        t_lucky.turns = 6;
+        s.save_thread(&t_lucky).unwrap();
+        s.insert_event(
+            &t_lucky.id,
+            &crate::store::Event {
+                seq: 1,
+                ts: 1,
+                kind: "user".into(),
+                data: json!({ "text": "Build Lucky Draw card dispenser with roller feed and model.js viewer." }),
+            },
+        );
+
+        // Polluted global notes (with and without source_thread, with and without files)
+        let n_src = s
+            .add_memory_full(&MemoryInput {
+                scope: "global".into(),
+                kind: "decision".into(),
+                title: "Lucky Draw electronics architecture".into(),
+                body: "Use XIAO ESP32-C6 and four SG90 servos.".into(),
+                files: "model.js".into(),
+                source_thread: t_lucky.id.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        let n_unlinked = s
+            .add_memory_full(&MemoryInput {
+                scope: "global".into(),
+                kind: "decision".into(),
+                title: "Card dispenser project: locked specs and priorities".into(),
+                body: "Four card magazines with roller feed for first graders.".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Genuine cross-project global preference
+        let n_true_global = s
+            .add_memory_full(&MemoryInput {
+                scope: "global".into(),
+                kind: "invariant".into(),
+                title: "Use npm.cmd on Windows PowerShell 5.1".into(),
+                body: "Always use npm.cmd on Windows PowerShell 5.1 across projects.".into(),
+                pinned: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (moved, _actions) = s.audit_and_rescope_global_memories();
+        assert_eq!(moved, 2);
+
+        let expected_ts = thread_scope(&t_lucky.id);
+        assert_eq!(s.get_memory(n_src.id).unwrap().scope, expected_ts);
+        assert_eq!(s.get_memory(n_unlinked.id).unwrap().scope, expected_ts);
+        assert_eq!(s.get_memory(n_true_global.id).unwrap().scope, "global");
+
+        // Recall inside an unrelated project MUST NOT see Lucky Draw notes, only true global!
+        let r_other = recall_smart(&s, "card dispenser electronics servo model.js", Some("p_unrelated"), None, &[], 800);
+        assert!(r_other.items.iter().all(|m| m.id == n_true_global.id), "got {:?}", r_other.items);
+
+        // Recall inside the Lucky Draw thread sees BOTH Lucky Draw notes and true global!
+        let r_lucky = recall_smart(&s, "card dispenser electronics model.js", Some(&expected_ts), None, &[], 800);
+        assert!(r_lucky.items.iter().any(|m| m.id == n_src.id));
+        assert!(r_lucky.items.iter().any(|m| m.id == n_true_global.id));
+
+        // Assigning the thread to a project migrates its thread-scoped notes seamlessly!
+        let mig = s.migrate_thread_memories_to_project(&t_lucky.id, "p_lucky");
+        assert_eq!(mig, 2);
+        assert_eq!(s.get_memory(n_src.id).unwrap().scope, "p_lucky");
+        assert_eq!(s.get_memory(n_unlinked.id).unwrap().scope, "p_lucky");
     }
 }

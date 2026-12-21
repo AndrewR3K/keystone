@@ -198,6 +198,19 @@ pub struct ReflectionRun {
     pub finished_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveRun {
+    pub thread_id: String,
+    pub turn_seq: i64,
+    pub prompt: String,
+    pub attachments: String,
+    pub handoff: bool,
+    pub queue_json: String,
+    pub attempts: i64,
+    pub started_at: i64,
+    pub updated_at: i64,
+}
+
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -316,6 +329,17 @@ CREATE TABLE IF NOT EXISTS prompt_predictions(
   created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS prompt_predictions_recent ON prompt_predictions(created_at DESC);
 CREATE INDEX IF NOT EXISTS prompt_predictions_outcome ON prompt_predictions(project_id, outcome, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS active_runs(
+  thread_id TEXT PRIMARY KEY,
+  turn_seq INTEGER NOT NULL DEFAULT 0,
+  prompt TEXT NOT NULL DEFAULT '',
+  attachments TEXT NOT NULL DEFAULT '[]',
+  handoff INTEGER NOT NULL DEFAULT 0,
+  queue_json TEXT NOT NULL DEFAULT '[]',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL);
 "#;
 
 const THREAD_COLS: &str = "id, project_id, title, seat, model, last_model, tier, mode, cli_session, pinned, \
@@ -995,9 +1019,83 @@ impl Store {
 
     pub fn delete_thread(&self, id: &str) -> Res<()> {
         let c = self.conn();
+        let _ = c.execute("DELETE FROM active_runs WHERE thread_id=?1", [id]);
         c.execute("DELETE FROM events WHERE thread_id=?1", [id]).map_err(e)?;
         c.execute("DELETE FROM threads WHERE id=?1", [id]).map_err(e)?;
         Ok(())
+    }
+
+    // ---- active runs (crash / restart auto-resume checkpoints) ----------
+
+    pub fn upsert_active_run(&self, r: &ActiveRun) -> Res<()> {
+        let now = now_ms();
+        self.conn()
+            .execute(
+                "INSERT INTO active_runs(thread_id, turn_seq, prompt, attachments, handoff, queue_json, attempts, started_at, updated_at) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+                 ON CONFLICT(thread_id) DO UPDATE SET \
+                 turn_seq=excluded.turn_seq, prompt=excluded.prompt, attachments=excluded.attachments, \
+                 handoff=excluded.handoff, queue_json=excluded.queue_json, attempts=excluded.attempts, \
+                 started_at=excluded.started_at, updated_at=excluded.updated_at",
+                params![
+                    r.thread_id,
+                    r.turn_seq,
+                    r.prompt,
+                    r.attachments,
+                    r.handoff as i64,
+                    r.queue_json,
+                    r.attempts,
+                    if r.started_at > 0 { r.started_at } else { now },
+                    now,
+                ],
+            )
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    pub fn update_active_run_turn_seq(&self, thread_id: &str, turn_seq: i64) {
+        let now = now_ms();
+        let _ = self.conn().execute(
+            "UPDATE active_runs SET turn_seq=?2, updated_at=?3 WHERE thread_id=?1",
+            params![thread_id, turn_seq, now],
+        );
+    }
+
+    pub fn update_active_run_queue(&self, thread_id: &str, queue_json: &str) {
+        let now = now_ms();
+        let _ = self.conn().execute(
+            "UPDATE active_runs SET queue_json=?2, updated_at=?3 WHERE thread_id=?1",
+            params![thread_id, queue_json, now],
+        );
+    }
+
+    pub fn clear_active_run(&self, thread_id: &str) {
+        let _ = self.conn().execute("DELETE FROM active_runs WHERE thread_id=?1", [thread_id]);
+    }
+
+    pub fn list_active_runs(&self) -> Vec<ActiveRun> {
+        let c = self.conn();
+        let Ok(mut st) = c.prepare(
+            "SELECT thread_id, turn_seq, prompt, attachments, handoff, queue_json, attempts, started_at, updated_at \
+             FROM active_runs ORDER BY started_at ASC",
+        ) else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok(ActiveRun {
+                thread_id: r.get(0)?,
+                turn_seq: r.get(1)?,
+                prompt: r.get(2)?,
+                attachments: r.get(3)?,
+                handoff: r.get::<_, i64>(4)? != 0,
+                queue_json: r.get(5)?,
+                attempts: r.get(6)?,
+                started_at: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     // ---- events ---------------------------------------------------------
@@ -1261,6 +1359,196 @@ impl Store {
 
     pub fn delete_memory(&self, id: i64) -> Res<()> {
         self.conn().execute("DELETE FROM memories WHERE id=?1", [id]).map(|_| ()).map_err(e)
+    }
+
+    /// Re-scope all `thread:<thread_id>` memories to `project_id` when a standalone thread
+    /// is assigned to a project workspace.
+    pub fn migrate_thread_memories_to_project(&self, thread_id: &str, project_id: &str) -> i64 {
+        let tid = thread_id.trim();
+        let pid = project_id.trim();
+        if tid.is_empty() || pid.is_empty() {
+            return 0;
+        }
+        let from_scope = crate::memory::thread_scope(tid);
+        let now = now_ms();
+        self.conn()
+            .execute(
+                "UPDATE memories SET scope=?1, updated_at=?2 WHERE scope=?3",
+                params![pid, now, from_scope],
+            )
+            .unwrap_or(0) as i64
+    }
+
+    /// Audit active `global` memories and move any project-specific or file-anchored notes
+    /// out of `global` into their matching project or `thread:<id>` scope (or archive orphaned
+    /// project-specific notes so they never pollute unrelated workspaces).
+    /// Returns `(moved_or_archived_count, action_log)`.
+    pub fn audit_and_rescope_global_memories(&self) -> (i64, Vec<Value>) {
+        let globals: Vec<Memory> = self
+            .list_memories_filtered(Some("global"), false)
+            .into_iter()
+            .filter(|m| m.scope == "global")
+            .collect();
+        if globals.is_empty() {
+            return (0, vec![]);
+        }
+
+        let projects = self.list_projects();
+        let threads = self.list_all_threads();
+        let mut thread_tokens: Option<Vec<(Thread, std::collections::HashSet<String>, Vec<String>)>> = None;
+
+        let mut moved = 0i64;
+        let mut actions: Vec<Value> = vec![];
+        let now = now_ms();
+
+        for m in globals {
+            let valid_global = crate::memory::is_valid_global_memory(&m.title, &m.body, &m.files);
+            if valid_global {
+                continue;
+            }
+
+            let mut target_scope: Option<String> = None;
+            let mut target_source_thread = m.source_thread.clone();
+            let mut reason = String::new();
+
+            // 1) Direct source_thread match
+            if !m.source_thread.is_empty() {
+                if let Some(t) = threads.iter().find(|t| t.id == m.source_thread) {
+                    if !t.project_id.is_empty() {
+                        target_scope = Some(t.project_id.clone());
+                        reason = format!("Moved project-specific note from global to project {}", t.project_id);
+                    } else {
+                        target_scope = Some(crate::memory::thread_scope(&t.id));
+                        reason = format!("Scoped thread-specific note from global to thread {}", t.id);
+                    }
+                }
+            }
+
+            // 2) Match against registered projects by anchored files on disk or explicit project name
+            if target_scope.is_none() {
+                let files = crate::memory::parse_files(&m.files);
+                if !files.is_empty() {
+                    let mut best_proj: Option<(&Project, usize)> = None;
+                    for p in &projects {
+                        let root = Path::new(&p.path);
+                        let hits = files.iter().filter(|f| root.join(f).exists()).count();
+                        if hits > 0 && best_proj.map(|(_, c)| hits > c).unwrap_or(true) {
+                            best_proj = Some((p, hits));
+                        }
+                    }
+                    if let Some((p, _)) = best_proj {
+                        target_scope = Some(p.id.clone());
+                        reason = format!("Matched anchored files on disk to project {}", p.name);
+                    }
+                }
+            }
+            if target_scope.is_none() {
+                let title_tags = format!("{} {}", m.title, m.tags).to_ascii_lowercase();
+                for p in &projects {
+                    let pname = p.name.trim().to_ascii_lowercase();
+                    if pname.len() >= 4 && title_tags.contains(&pname) {
+                        target_scope = Some(p.id.clone());
+                        reason = format!("Matched project name '{}' in note", p.name);
+                        break;
+                    }
+                }
+            }
+
+            // 3) Match against threads (preferring unassigned threads) by touched files & content token overlap
+            if target_scope.is_none() && !threads.is_empty() {
+                let cache = thread_tokens.get_or_insert_with(|| {
+                    threads
+                        .iter()
+                        .map(|t| {
+                            let mut text = format!("{} {}", t.title, t.touched_files);
+                            let evs = self.events_after(&t.id, 0);
+                            let mut sampled = 0usize;
+                            for ev in evs.iter() {
+                                if matches!(ev.kind.as_str(), "user" | "text" | "compact") {
+                                    if let Some(s) = ev.data.get("text").or_else(|| ev.data.get("summary")).and_then(|x| x.as_str()) {
+                                        text.push(' ');
+                                        text.push_str(&s.chars().take(600).collect::<String>());
+                                        sampled += 1;
+                                        if sampled >= 10 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let toks = crate::memory::token_set(&text);
+                            let tfiles = crate::memory::parse_files(&t.touched_files);
+                            (t.clone(), toks, tfiles)
+                        })
+                        .collect()
+                });
+
+                let m_toks = crate::memory::token_set(&format!("{} {} {} {}", m.title, m.body, m.tags, m.files));
+                let m_files = crate::memory::parse_files(&m.files);
+                let mut best: Option<(&Thread, usize)> = None;
+                for (t, t_toks, t_files) in cache.iter() {
+                    let mut score = m_toks.intersection(t_toks).count();
+                    for mf in &m_files {
+                        let mf_l = mf.to_ascii_lowercase();
+                        if t_files.iter().any(|tf| {
+                            let tf_l = tf.to_ascii_lowercase();
+                            tf_l == mf_l || tf_l.ends_with(&format!("/{}", mf_l)) || mf_l.ends_with(&format!("/{}", tf_l))
+                        }) {
+                            score += 6;
+                        }
+                    }
+                    // Slight preference for unassigned threads since polluted globals originate there
+                    if t.project_id.is_empty() && score >= 2 {
+                        score += 2;
+                    }
+                    if score >= 3 && best.map(|(_, bs)| score > bs).unwrap_or(true) {
+                        best = Some((t, score));
+                    }
+                }
+                if let Some((t, _)) = best {
+                    target_source_thread = t.id.clone();
+                    if !t.project_id.is_empty() {
+                        target_scope = Some(t.project_id.clone());
+                        reason = format!("Matched thread '{}' → project {}", t.title, t.project_id);
+                    } else {
+                        target_scope = Some(crate::memory::thread_scope(&t.id));
+                        reason = format!("Scoped thread-specific note to thread '{}'", t.title);
+                    }
+                }
+            }
+
+            if let Some(new_scope) = target_scope {
+                if self
+                    .conn()
+                    .execute(
+                        "UPDATE memories SET scope=?2, source_thread=?3, updated_at=?4 WHERE id=?1",
+                        params![m.id, new_scope, target_source_thread, now],
+                    )
+                    .is_ok()
+                {
+                    moved += 1;
+                    actions.push(serde_json::json!({
+                        "op": "rescope",
+                        "id": m.id,
+                        "title": m.title,
+                        "scope": new_scope,
+                        "reason": reason,
+                    }));
+                }
+            } else {
+                // Truly orphaned project/file-specific note with no matching project or thread in DB:
+                // archive (non-destructive) so it never pollutes unrelated projects.
+                if self.archive_memory(m.id, "archived", 0).is_ok() {
+                    moved += 1;
+                    actions.push(serde_json::json!({
+                        "op": "archive",
+                        "id": m.id,
+                        "title": m.title,
+                        "reason": "Archived project-specific note from global scope (no matching project or thread)"
+                    }));
+                }
+            }
+        }
+        (moved, actions)
     }
 
     pub fn bump_memory_use(&self, ids: &[i64]) {

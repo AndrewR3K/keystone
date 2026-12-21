@@ -907,11 +907,31 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     let mut marathon_value = 0.0;
     let mut marathon_n = 0;
     let mut all_value = 0.0;
+    let mut cache_break_sessions = 0usize;
+    let mut cache_break_value = 0.0f64;
+    let mut cliff_sessions = 0usize;
+    let mut cliff_examples: Vec<String> = vec![];
     for s in sessions.values() {
         all_value += s.value;
         if s.acc.tok.requests >= marathon_cut {
             marathon_value += s.value;
             marathon_n += 1;
+        }
+        let s_denom = s.acc.tok.inp + s.acc.tok.cw + s.acc.tok.cr;
+        if s.acc.tok.requests >= 3 && s_denom >= 5_000 {
+            let s_hit = s.acc.tok.cr as f64 / (s_denom as f64);
+            if s_hit < 0.80 {
+                cache_break_sessions += 1;
+                cache_break_value += s.value;
+            }
+        }
+        if let Some((cliff, _, _)) = crate::runner::model_surcharge_cliff(&s.model) {
+            if s.peak_ctx >= cliff {
+                cliff_sessions += 1;
+                if cliff_examples.len() < 3 && !cliff_examples.iter().any(|x| x == &s.model) {
+                    cliff_examples.push(s.model.clone());
+                }
+            }
         }
     }
     let mut sess_list: Vec<(&String, &Sess)> = sessions.iter().collect();
@@ -1005,18 +1025,23 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
         let hit = t.cr as f64 / denom;
         let churn = t.cw as f64 / ((t.cw + t.cr).max(1) as f64);
         if hit < 0.8 {
+            let extra = if cache_break_sessions > 0 {
+                format!(" ({} multi-turn {} fell below 80%)", cache_break_sessions, if cache_break_sessions == 1 { "session" } else { "sessions" })
+            } else {
+                String::new()
+            };
             insights.push(json!({
                 "id": "cache-low", "level": "high",
-                "title": format!("Cache hit rate is {:.0}%", hit * 100.0),
-                "detail": "Healthy agent sessions sit above 90%. Low rates usually mean the prompt prefix keeps changing: switching models mid-thread, editing instruction files during a session, or long idle gaps that let the cache expire.",
-                "action": "Keep model and instructions stable within a thread",
+                "title": format!("Cache hit rate is {:.0}%{}", hit * 100.0, extra),
+                "detail": "Healthy agent sessions sit above 84–94% (below 80% means something is breaking the prefix). Common causes: switching model or reasoning effort mid-thread, mutating tools or instruction files mid-session, or 5+ minute idle pauses on API keys.",
+                "action": "Keep model & effort stable per thread; set Claude prompt cache TTL to 1h for API keys",
             }));
         } else if churn > 0.12 {
             insights.push(json!({
                 "id": "cache-churn", "level": "medium",
                 "title": format!("{:.0}% of cached tokens were written rather than read", churn * 100.0),
-                "detail": "Cache writes cost more than plain input. A high write share points to many short sessions, frequent model switches, or sessions resumed after the cache expired.",
-                "action": "Batch related work into one thread; avoid mid-thread model switches",
+                "detail": "Cache writes cost 1.25×–2× plain input (25×–50× a read). A high write share points to many short sessions, frequent model/effort switches, or sessions resumed after the 5-minute TTL expired.",
+                "action": "Batch related work into one thread; enable 1h cache TTL if pauses exceed 5 minutes",
             }));
         } else {
             insights.push(json!({
@@ -1024,6 +1049,32 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
                 "title": format!("Prompt caching is working: {:.1}% hit rate", hit * 100.0),
                 "detail": "Don't try to fix this. The remaining spend comes from how much context is carried and which model carries it.",
                 "action": "",
+            }));
+        }
+        if hit >= 0.8 && cache_break_sessions > 0 {
+            let share_str = if all_value > 0.0 {
+                format!(" ({:.0}% of spend)", cache_break_value / all_value * 100.0)
+            } else {
+                String::new()
+            };
+            insights.push(json!({
+                "id": "cache-breaks", "level": "medium",
+                "title": format!("{} {} dropped below 80% cache hit rate{}", cache_break_sessions, if cache_break_sessions == 1 { "session" } else { "sessions" }, share_str),
+                "detail": "Overall caching is healthy, but those specific multi-turn sessions re-billed uncached input — usually after a 5+ minute idle gap on an API key or a mid-thread model/effort/MCP change.",
+                "action": "Use 1h Claude cache TTL for paused API-key threads and avoid mid-thread switches",
+            }));
+        }
+        if cliff_sessions > 0 {
+            let models_txt = if cliff_examples.is_empty() {
+                "long-prompt surcharge models".to_string()
+            } else {
+                cliff_examples.join(", ")
+            };
+            insights.push(json!({
+                "id": "long-prompt-cliff", "level": "high",
+                "title": format!("{} {} crossed a 2×–5× long-prompt surcharge cliff", cliff_sessions, if cliff_sessions == 1 { "session" } else { "sessions" }),
+                "detail": format!("Sessions on {} exceeded a discrete pricing cliff (Haiku 5.5 bills 5× >100k, Gemini 3.1 Pro & Grok 2× >200k, OpenAI GPT-5/6 2×/1.5× >272k). Keystone's auto-compact now caps strictly below each model's cliff.", models_txt),
+                "action": "Keep Auto-compact enabled so threads compact before hitting surcharge cliffs",
             }));
         }
         if tool_tokens_total > 0 {
@@ -1069,6 +1120,8 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     totals["sessions"] = json!(session_count);
     totals["subagent_tokens"] = json!(side_tok);
     totals["tool_result_tokens"] = json!(tool_tokens_total);
+    totals["cache_break_sessions"] = json!(cache_break_sessions);
+    totals["cliff_sessions"] = json!(cliff_sessions);
 
     json!({
         "days": days,

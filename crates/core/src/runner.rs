@@ -646,6 +646,31 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
     cmd.current_dir(&project.path);
     scrub_env(&mut cmd);
 
+    // Apply Keystone's Claude Code cost/caching guards AFTER `scrub_env` so parent env scrubbing
+    // can never clear them.
+    if sink.eng.setting_bool("claude.disable_fast_mode", true) {
+        // Block accidental 2x Fast Mode surcharges and mid-session cache rewrites at fast pricing.
+        cmd.env("CLAUDE_CODE_DISABLE_FAST_MODE", "1");
+    }
+    let cache_ttl = sink
+        .eng
+        .store
+        .get_setting("claude.cache_ttl")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match cache_ttl.as_str() {
+        "1h" => {
+            cmd.env("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h");
+            cmd.env("ENABLE_PROMPT_CACHING_1H", "1");
+        }
+        "5m" => {
+            cmd.env("CLAUDE_CODE_PROMPT_CACHE_TTL", "5m");
+            cmd.env("FORCE_PROMPT_CACHING_5M", "1");
+        }
+        _ => {}
+    }
+
     let mut blocks: HashMap<String, usize> = HashMap::new();
     let mut pending_tools: HashMap<String, (String, String, bool)> = HashMap::new();
     let mut last_ctx = 0i64;
@@ -932,6 +957,12 @@ fn run_codex_app_server(
             cmd.args(["-c", &format!("mcp_servers.keystone.command={}", cli_toml)]);
             cmd.args(["-c", mcp_args]);
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
+            let tid_toml = serde_json::to_string(&thread.id).unwrap_or_default();
+            cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_THREAD_ID={}", tid_toml)]);
+            if !project.id.is_empty() {
+                let pid_toml = serde_json::to_string(&project.id).unwrap_or_default();
+                cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_PROJECT_ID={}", pid_toml)]);
+            }
         }
     }
     let web_pol = crate::web::load_policy(&sink.eng.store, Some(&project.id));
@@ -967,6 +998,8 @@ fn run_codex_app_server(
         cmd.args(["-c", "model_reasoning_summary=\"detailed\""]);
     }
     cmd.env("KEYSTONE_API_URL", &api_url);
+    cmd.env("KEYSTONE_THREAD_ID", &thread.id);
+    cmd.env("KEYSTONE_PROJECT_ID", &project.id);
     cmd.current_dir(&project.path);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1584,6 +1617,12 @@ fn run_codex_exec(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Proje
             cmd.args(["-c", &format!("mcp_servers.keystone.command={}", cli_toml)]);
             cmd.args(["-c", mcp_args]);
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
+            let tid_toml = serde_json::to_string(&thread.id).unwrap_or_default();
+            cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_THREAD_ID={}", tid_toml)]);
+            if !project.id.is_empty() {
+                let pid_toml = serde_json::to_string(&project.id).unwrap_or_default();
+                cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_PROJECT_ID={}", pid_toml)]);
+            }
         }
     }
     let web_pol = crate::web::load_policy(&sink.eng.store, Some(&project.id));
@@ -1631,6 +1670,8 @@ fn run_codex_exec(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Proje
     }
     cmd.arg("-");
     cmd.env("KEYSTONE_API_URL", &api_url);
+    cmd.env("KEYSTONE_THREAD_ID", &thread.id);
+    cmd.env("KEYSTONE_PROJECT_ID", &project.id);
     cmd.current_dir(&project.path);
 
     let turn = sink.turn;
@@ -1885,6 +1926,8 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
         cmd.args(["--resume", &thread.cli_session]);
     }
     cmd.env("KEYSTONE_API_URL", sink.eng.api_url());
+    cmd.env("KEYSTONE_THREAD_ID", &thread.id);
+    cmd.env("KEYSTONE_PROJECT_ID", &project.id);
     cmd.current_dir(&project.path);
     let turn = sink.turn;
     let mut acc = String::new();
@@ -2077,6 +2120,8 @@ fn run_antigravity(
     let (args, stdin_payload) = antigravity_args(&thread.mode, &eff_model, effort, &thread.cli_session, prompt);
     cmd.args(&args);
     cmd.env("KEYSTONE_API_URL", sink.eng.api_url());
+    cmd.env("KEYSTONE_THREAD_ID", &thread.id);
+    cmd.env("KEYSTONE_PROJECT_ID", &project.id);
     cmd.current_dir(&project.path);
 
     let turn = sink.turn;
@@ -2405,6 +2450,8 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
         cmd.arg("--additional-mcp-config").arg(format!("@{}", mcp_cfg.display()));
     }
     cmd.env("KEYSTONE_API_URL", &api_url);
+    cmd.env("KEYSTONE_THREAD_ID", &thread.id);
+    cmd.env("KEYSTONE_PROJECT_ID", &project.id);
     cmd.current_dir(&project.path);
     sink.out.session = Some(session);
 
@@ -2590,14 +2637,17 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
 fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundle: &RuntimeBundle, attachments: &[Value]) -> Result<(), String> {
     let base = crate::seats::ollama_base(&sink.eng.store);
     let mut messages: Vec<Value> = vec![];
+    // Keep `messages[0]` (system) 100% static across turns so Ollama / llama.cpp KV prefix caching stays warm!
     let mut sys_parts: Vec<String> = vec![];
     if !bundle.rules_prompt.is_empty() {
         sys_parts.push(bundle.rules_prompt.clone());
     }
+    let mut recalled_memory_block = String::new();
     if sink.eng.setting_bool("memory.inject", true) {
         let base_budget = sink.eng.setting_i64("memory.budget", 600);
         let budget = if thread.turns > 0 { base_budget.max(1200) } else { base_budget };
-        let scope = if thread.project_id.is_empty() { None } else { Some(thread.project_id.as_str()) };
+        let (resolved_scope, _) = resolve_memory_scope_for_thread(sink.eng, thread, &sink.root);
+        let scope = Some(resolved_scope.as_str());
         let proj_path = if thread.project_id.is_empty() { None } else { Some(sink.root.as_str()) };
         let extra_files = memory::parse_files(&thread.touched_files);
         let mut query = String::new();
@@ -2607,8 +2657,8 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
         }
         query.push_str(prompt);
         let recalled = memory::recall_smart(&sink.eng.store, &query, scope, proj_path, &extra_files, budget);
-        if !recalled.block.is_empty() {
-            sys_parts.push(recalled.block.trim().to_string());
+        if !recalled.block.trim().is_empty() {
+            recalled_memory_block = recalled.block.trim().to_string();
         }
     }
     if !sys_parts.is_empty() {
@@ -2658,13 +2708,18 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
             _ => {}
         }
     }
-    // The newest user event is this turn's prompt; replace it with the full prompt (memory + brief) and any images.
+    // The newest user event is this turn's prompt; attach volatile recalled memory here (never in system) + images.
+    let newest_user_content = if recalled_memory_block.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{}\n\n{}", recalled_memory_block, prompt)
+    };
     if messages.last().map(|m| m["role"] != "user").unwrap_or(true) {
-        messages.push(json!({ "role": "user", "content": prompt }));
+        messages.push(json!({ "role": "user", "content": newest_user_content.clone() }));
     }
     if let Some(last) = messages.last_mut() {
         if last["role"] == "user" {
-            last["content"] = Value::String(prompt.to_string());
+            last["content"] = Value::String(newest_user_content);
             let mut imgs: Vec<Value> = vec![];
             for att in attachments {
                 if s(att, "kind") == "image" {
@@ -2747,36 +2802,22 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
         }
     }));
 
-    // Local LLM Tool Deferral: keep initial schema count tiny (often just `tool_search`) so small
-    // local models don't suffer attention degradation, and hydrate web/memory schemas on demand!
+    // Local LLM Tool Deferral: keep initial `tools` + `system` 100% byte-stable across turns and steps
+    // (exposing only `tool_search` + `tool_call`) so llama.cpp KV prefix caching stays warm and small
+    // local models don't suffer attention degradation.
     let defer_on = crate::openrouter::tools_defer_enabled(&sink.eng.store);
-    let (mut active_ollama_tools, mut deferred_ollama_pool, deferred_note) = if defer_on && sink.persist {
-        let pre = crate::openrouter::prehydrate_categories_for_prompt(prompt);
-        let mut active: Vec<Value> = vec![];
-        let mut deferred: Vec<Value> = vec![];
-        for t in full_ollama_tools {
-            let name = t.pointer("/function/name").and_then(|x| x.as_str()).unwrap_or("");
-            let cat = if name.starts_with("web_") { "web" } else { "memory" };
-            if pre.contains(&cat) {
-                active.push(t);
-            } else {
-                deferred.push(t);
-            }
-        }
-        let note = if deferred.is_empty() {
-            String::new()
-        } else {
-            active.push(crate::openrouter::tool_search_schema());
-            let names: Vec<&str> = deferred
-                .iter()
-                .filter_map(|t| t.pointer("/function/name").and_then(|x| x.as_str()))
-                .collect();
-            format!(
-                "Deferred tools (call `tool_search(query)` to load schemas on demand before calling): [{}].",
-                names.join(", ")
-            )
-        };
-        (active, deferred, note)
+    let (active_ollama_tools, deferred_ollama_pool, deferred_note) = if defer_on && sink.persist && !full_ollama_tools.is_empty() {
+        let active = vec![crate::openrouter::tool_search_schema(), crate::openrouter::tool_call_schema()];
+        let mut names: Vec<&str> = full_ollama_tools
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|x| x.as_str()))
+            .collect();
+        names.sort_unstable();
+        let note = format!(
+            "Deferred tools (call `tool_search(query)` to inspect schemas, then invoke via `tool_call(name, arguments)`): [{}].",
+            names.join(", ")
+        );
+        (active, full_ollama_tools, note)
     } else {
         (full_ollama_tools, vec![], String::new())
     };
@@ -2889,130 +2930,146 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
         }));
 
         for (idx, tc) in tool_calls.iter().enumerate() {
-            let tname = tc.pointer("/function/name").and_then(|x| x.as_str()).unwrap_or("");
+            let raw_name = tc.pointer("/function/name").and_then(|x| x.as_str()).unwrap_or("");
             let args_raw = tc.pointer("/function/arguments").cloned().unwrap_or_else(|| json!({}));
-            let args = if let Some(s_args) = args_raw.as_str() {
+            let raw_args = if let Some(s_args) = args_raw.as_str() {
                 serde_json::from_str::<Value>(s_args).unwrap_or_else(|_| json!({}))
             } else {
                 args_raw
             };
+            let (tname_owned, args, bad_wrapper) = if raw_name == "tool_call" {
+                let inner_name = raw_args.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let inner_args = match raw_args.get("arguments") {
+                    Some(Value::String(s_in)) => serde_json::from_str::<Value>(s_in).unwrap_or_else(|_| json!({})),
+                    Some(v) if v.is_object() => v.clone(),
+                    _ => json!({}),
+                };
+                if inner_name.is_empty() || inner_name == "tool_call" || inner_name == "tool_search" {
+                    (raw_name.to_string(), raw_args, Some("Invalid deferred tool name in `tool_call`.".to_string()))
+                } else {
+                    (inner_name, inner_args, None)
+                }
+            } else {
+                (raw_name.to_string(), raw_args, None)
+            };
+            let tname = tname_owned.as_str();
             let tid = format!("{}:oll:{}:{}", sink.turn, step, idx);
             let sum = tool_summary(&args);
             sink.tool_start(&tid, tname, &sum, Some(&args), false);
-            let dec = crate::approvals::check_or_prompt(
-                sink.eng,
-                &thread.id,
-                &thread.project_id,
-                "ollama",
-                &thread.mode,
-                "tool",
-                tname,
-                "",
-                &sink.root,
-                "",
-                args.clone(),
-                false,
-                Some(&sink.live.cancelled),
-            );
-            let (ok, output) = if tname == "tool_search" {
+            let mut cancelled_by_user = false;
+            let (ok, output) = if let Some(err) = bad_wrapper {
+                (false, err)
+            } else if tname == "tool_search" {
                 let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
                 let mr = args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(6) as usize;
-                let res = crate::openrouter::hydrate_tools_for_query(&mut active_ollama_tools, &mut deferred_ollama_pool, q, mr);
+                let res = crate::openrouter::search_deferred_tools(&deferred_ollama_pool, q, mr);
                 (true, serde_json::to_string_pretty(&res).unwrap_or_default())
-            } else if !dec.is_allowed() {
-                (false, if !dec.reason.is_empty() { dec.reason } else { "Denied by user in Keystone.".into() })
             } else {
-                // If the model called a deferred tool directly, hydrate it into active_ollama_tools too.
-                if let Some(pos) = deferred_ollama_pool
-                    .iter()
-                    .position(|t| t.pointer("/function/name").and_then(|x| x.as_str()) == Some(tname))
-                {
-                    let t = deferred_ollama_pool.remove(pos);
-                    active_ollama_tools.push(t);
+                let dec = crate::approvals::check_or_prompt(
+                    sink.eng,
+                    &thread.id,
+                    &thread.project_id,
+                    "ollama",
+                    &thread.mode,
+                    "tool",
+                    tname,
+                    "",
+                    &sink.root,
+                    "",
+                    args.clone(),
+                    false,
+                    Some(&sink.live.cancelled),
+                );
+                if dec.action == "cancel" {
+                    cancelled_by_user = true;
                 }
-                match tname {
-                    "web_search" => {
-                        let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
-                        let doms: Vec<String> = args
-                            .get("domains")
-                            .and_then(|x| x.as_array())
-                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                            .unwrap_or_default();
-                        let max_r = args.get("max_results").and_then(|x| x.as_u64()).map(|n| n as usize);
-                        match crate::web::search(sink.eng, pid_opt, "ollama", q, &doms, max_r, None) {
-                            Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
-                            Err(e) => (false, e),
-                        }
-                    }
-                    "web_fetch" => {
-                        let u = args.get("url").and_then(|x| x.as_str()).unwrap_or("");
-                        let mc = args.get("max_chars").and_then(|x| x.as_u64()).map(|n| n as usize);
-                        match crate::web::fetch(sink.eng, pid_opt, "ollama", u, mc) {
-                            Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
-                            Err(e) => (false, e),
-                        }
-                    }
-                    "memory_search" => {
-                        let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
-                        let hits = sink.eng.store.search_memories(&memory::fts_query(q), pid_opt, 6);
-                        if hits.is_empty() {
-                            (true, "No matching memory notes.".into())
-                        } else {
-                            let txt = hits
-                                .into_iter()
-                                .map(|m| format!("## #{} [{}] {}\n{}", m.id, m.kind, m.title, truncate(&m.body, 1200)))
-                                .collect::<Vec<_>>()
-                                .join("\n\n");
-                            (true, txt)
-                        }
-                    }
-                    "memory_save" => {
-                        let title = args.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                        let body = args.get("body").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                        if title.is_empty() || body.is_empty() {
-                            (false, "title and body are required".into())
-                        } else if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
-                            (false, "Refused to save note containing secret/token material.".into())
-                        } else {
-                            let scope = pid_opt.unwrap_or("global").to_string();
-                            let mut kind = args.get("kind").and_then(|x| x.as_str()).unwrap_or("decision").to_string();
-                            if scope == "global" && kind == "invariant" {
-                                kind = "decision".into();
-                            }
-                            match memory::upsert_dedup(
-                                &sink.eng.store,
-                                &crate::store::MemoryInput {
-                                    scope,
-                                    kind,
-                                    title,
-                                    body,
-                                    tags: args.get("tags").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                                    pinned: false,
-                                    files: String::new(),
-                                    git_sha: String::new(),
-                                    confidence: Some(1.0),
-                                    expires_at: 0,
-                                    source_thread: thread.id.clone(),
-                                },
-                            ) {
-                                Ok((m, merged)) => (
-                                    true,
-                                    if merged {
-                                        format!("Updated existing memory #{} ({}).", m.id, m.title)
-                                    } else {
-                                        format!("Saved {} memory #{} ({}).", m.kind, m.id, m.title)
-                                    },
-                                ),
+                if !dec.is_allowed() {
+                    (false, if !dec.reason.is_empty() { dec.reason } else { "Denied by user in Keystone.".into() })
+                } else {
+                    match tname {
+                        "web_search" => {
+                            let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                            let doms: Vec<String> = args
+                                .get("domains")
+                                .and_then(|x| x.as_array())
+                                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                                .unwrap_or_default();
+                            let max_r = args.get("max_results").and_then(|x| x.as_u64()).map(|n| n as usize);
+                            match crate::web::search(sink.eng, pid_opt, "ollama", q, &doms, max_r, None) {
+                                Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
                                 Err(e) => (false, e),
                             }
                         }
+                        "web_fetch" => {
+                            let u = args.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                            let mc = args.get("max_chars").and_then(|x| x.as_u64()).map(|n| n as usize);
+                            match crate::web::fetch(sink.eng, pid_opt, "ollama", u, mc) {
+                                Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
+                                Err(e) => (false, e),
+                            }
+                        }
+                        "memory_search" => {
+                            let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                            let hits = sink.eng.store.search_memories(&memory::fts_query(q), pid_opt, 6);
+                            if hits.is_empty() {
+                                (true, "No matching memory notes.".into())
+                            } else {
+                                let txt = hits
+                                    .into_iter()
+                                    .map(|m| format!("## #{} [{}] {}\n{}", m.id, m.kind, m.title, truncate(&m.body, 1200)))
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                (true, txt)
+                            }
+                        }
+                        "memory_save" => {
+                            let title = args.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                            let body = args.get("body").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                            if title.is_empty() || body.is_empty() {
+                                (false, "title and body are required".into())
+                            } else if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
+                                (false, "Refused to save note containing secret/token material.".into())
+                            } else {
+                                let scope = pid_opt.unwrap_or("global").to_string();
+                                let mut kind = args.get("kind").and_then(|x| x.as_str()).unwrap_or("decision").to_string();
+                                if scope == "global" && kind == "invariant" {
+                                    kind = "decision".into();
+                                }
+                                match memory::upsert_dedup(
+                                    &sink.eng.store,
+                                    &crate::store::MemoryInput {
+                                        scope,
+                                        kind,
+                                        title,
+                                        body,
+                                        tags: args.get("tags").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                        pinned: false,
+                                        files: String::new(),
+                                        git_sha: String::new(),
+                                        confidence: Some(1.0),
+                                        expires_at: 0,
+                                        source_thread: thread.id.clone(),
+                                    },
+                                ) {
+                                    Ok((m, merged)) => (
+                                        true,
+                                        if merged {
+                                            format!("Updated existing memory #{} ({}).", m.id, m.title)
+                                        } else {
+                                            format!("Saved {} memory #{} ({}).", m.kind, m.id, m.title)
+                                        },
+                                    ),
+                                    Err(e) => (false, e),
+                                }
+                            }
+                        }
+                        other => (false, format!("Unsupported tool for Ollama: {}", other)),
                     }
-                    other => (false, format!("Unsupported tool for Ollama: {}", other)),
                 }
             };
             sink.tool_end(&tid, ok, &output);
             messages.push(json!({ "role": "tool", "content": output }));
-            if dec.action == "cancel" {
+            if cancelled_by_user {
                 break;
             }
         }
@@ -3681,6 +3738,52 @@ At the very end, extract 1 to 6 durable facts into Keystone Memory so future ses
 [{\"kind\":\"invariant|decision|gotcha\",\"title\":\"Short title\",\"body\":\"1-3 concrete sentences with exact stack/specs/files\",\"files\":[\"relative/path.ts\"],\"tags\":\"space separated\",\"pinned\":true}]\n\
 </keystone-memories-json>";
 
+/// Known provider long-prompt surcharge cliffs: returns `(cliff_tokens, compact_target_tokens, reason)`.
+///
+/// Crossing these thresholds multiplies the cost of EVERY token in the request (2x to 5x), so
+/// auto-compaction caps strictly below the cliff even when the user's global `budget.ctx` is higher.
+pub fn model_surcharge_cliff(model: &str) -> Option<(i64, i64, &'static str)> {
+    let m = model.to_ascii_lowercase();
+    if m.is_empty() || m == "auto" || m == "default" {
+        return None;
+    }
+    if m.contains("haiku-5-5") || m.contains("haiku-5.5") || m.contains("haiku 5.5") {
+        return Some((100_000, 90_000, "Haiku 5.5 bills 5x on all tokens above 100k"));
+    }
+    if m.contains("gemini-3.1-pro") || m.contains("gemini-3-1-pro") || m.contains("gemini 3.1 pro") {
+        return Some((200_000, 185_000, "Gemini 3.1 Pro doubles input pricing above 200k tokens"));
+    }
+    if m.contains("grok") {
+        return Some((200_000, 185_000, "xAI Grok doubles all rates at 200k+ prompt tokens"));
+    }
+    if m.contains("gpt-5") || m.contains("gpt-6") || m.contains("codex") {
+        return Some((272_000, 250_000, "OpenAI bills 2x input / 1.5x output above 272k tokens"));
+    }
+    None
+}
+
+/// Effective auto-compaction token threshold for a thread, honoring both the user's `budget.ctx`
+/// setting, 75% of the model's context window, and any model-specific long-prompt surcharge cliff.
+pub fn effective_compact_threshold(store: &Store, thread: &Thread) -> (i64, Option<&'static str>) {
+    let window = if thread.ctx_window > 0 { thread.ctx_window } else { 200_000 };
+    let soft_cfg = store.get_setting("budget.ctx").and_then(|s| s.parse::<i64>().ok()).unwrap_or(120_000);
+    let mut soft = soft_cfg.min((window as f64 * 0.75).round() as i64).max(20_000);
+    let active_model = if !thread.last_model.is_empty() {
+        thread.last_model.as_str()
+    } else {
+        thread.model.as_str()
+    };
+    let mut cliff_reason = None;
+    if let Some((_, cliff_target, reason)) = model_surcharge_cliff(active_model) {
+        let cap = cliff_target.max(20_000);
+        if cap < soft {
+            soft = cap;
+            cliff_reason = Some(reason);
+        }
+    }
+    (soft, cliff_reason)
+}
+
 /// Returns true when automatic in-place compaction should run before the next turn.
 pub fn should_auto_compact(store: &Store, thread: &Thread) -> bool {
     let enabled = store
@@ -3690,15 +3793,44 @@ pub fn should_auto_compact(store: &Store, thread: &Thread) -> bool {
     if !enabled || thread.turns < 3 || thread.ctx_tokens <= 0 {
         return false;
     }
-    let window = if thread.ctx_window > 0 { thread.ctx_window } else { 200_000 };
-    let soft_cfg = store.get_setting("budget.ctx").and_then(|s| s.parse::<i64>().ok()).unwrap_or(120_000);
-    let soft = soft_cfg.min((window as f64 * 0.75).round() as i64).max(20_000);
+    let (soft, _) = effective_compact_threshold(store, thread);
     thread.ctx_tokens >= soft
 }
 
+fn last_thread_effort(store: &Store, thread: &Thread) -> String {
+    let events = store.events_after(&thread.id, 0);
+    for ev in events.iter().rev() {
+        if ev.kind == "user" {
+            let e = ev.data.get("effort").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if !e.is_empty() {
+                return e.to_string();
+            }
+            break;
+        }
+    }
+    thread.effort.clone()
+}
+
+/// Walk `parent_id` up to the root thread for unassigned thread lineages so forked branches
+/// share the same isolated `thread:<root_id>` memory scope.
+fn root_unassigned_thread_id(store: &Store, thread: &Thread) -> String {
+    let mut cur = thread.clone();
+    let mut hops = 0;
+    while !cur.parent_id.is_empty() && hops < 8 {
+        let Some(parent) = store.get_thread(&cur.parent_id) else { break };
+        if !parent.project_id.is_empty() {
+            break;
+        }
+        cur = parent;
+        hops += 1;
+    }
+    cur.id
+}
+
 /// Resolve the best memory scope for a thread: its explicit project_id, or a matching registered
-/// project inferred from edited/touched file roots (for `No workspace` threads), else `"global"`.
-fn resolve_memory_scope_for_thread(eng: &Engine, thread: &Thread, project_path: &str) -> (String, bool) {
+/// project inferred from edited/touched file roots (for `No workspace` threads), else an isolated
+/// `thread:<root_thread_id>` scope (NEVER `"global"`, which is strictly reserved for cross-project rules).
+pub(crate) fn resolve_memory_scope_for_thread(eng: &Engine, thread: &Thread, project_path: &str) -> (String, bool) {
     if !thread.project_id.is_empty() {
         return (thread.project_id.clone(), true);
     }
@@ -3715,8 +3847,10 @@ fn resolve_memory_scope_for_thread(eng: &Engine, thread: &Thread, project_path: 
             }
         }
     }
-    // Truly unscoped general thread: store in global without auto-pinning so unrelated projects aren't polluted.
-    ("global".to_string(), false)
+    // Standalone thread without a registered project: isolate inside `thread:<root_id>` so its
+    // decisions/specs stay pinned & recalled here without EVER leaking into global or other projects.
+    let root_tid = root_unassigned_thread_id(&eng.store, thread);
+    (memory::thread_scope(&root_tid), true)
 }
 
 /// Silently compact a thread's context in-place (like Claude Code / Codex `/compact`):
@@ -3972,8 +4106,27 @@ pub fn send(eng: &Arc<Engine>, thread_id: &str, text: &str, handoff: bool) -> Re
     send_with_attachments(eng, thread_id, text, handoff, vec![])
 }
 
+struct ResumeContext {
+    orig_turn_seq: i64,
+    continuation_prompt: String,
+    attempts: i64,
+    started_at: i64,
+}
+
 /// Start a turn with optional user-attached images/files.
 pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, handoff: bool, attachments: Vec<Value>) -> Result<Value, String> {
+    send_inner(eng, thread_id, text, handoff, attachments, None)
+}
+
+fn send_inner(
+    eng: &Arc<Engine>,
+    thread_id: &str,
+    text: &str,
+    handoff: bool,
+    attachments: Vec<Value>,
+    resume: Option<ResumeContext>,
+) -> Result<Value, String> {
+    let is_resume = resume.is_some();
     let mut thread = eng.store.get_thread(thread_id).ok_or("Thread not found")?;
     let mut project = if thread.project_id.is_empty() {
         let scratch = eng.data_dir.join("scratch");
@@ -4004,7 +4157,7 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
     if user_text.is_empty() && attachments.is_empty() {
         return Err("Write a message or attach a file first.".into());
     }
-    let slash_exp = if handoff {
+    let slash_exp = if handoff || is_resume {
         None
     } else {
         let proj_opt = if project.id.is_empty() { None } else { Some(&project) };
@@ -4017,6 +4170,23 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
     eng.predict.invalidate_thread(thread_id);
     live.cancelled.store(false, Ordering::SeqCst);
     eng.power.sync(eng);
+
+    // On crash/restart recovery, start a fresh CLI session seeded with our full continuity bridge
+    // so an interrupted CLI transcript with an unmatched tool_use never causes a 400 error.
+    let effective_prompt_text = if let Some(ref rc) = resume {
+        if !matches!(seat.id.as_str(), "openrouter" | "ollama") {
+            thread.cli_session.clear();
+            if thread.turns > 0 {
+                let bridge = build_continuity_seed(&eng.store, &thread, &project.path, "resuming interrupted turn");
+                if !bridge.trim().is_empty() {
+                    thread.seed = bridge;
+                }
+            }
+        }
+        rc.continuation_prompt.clone()
+    } else {
+        user_text.clone()
+    };
 
     // --- routing (model + reasoning effort) ----------------------------------------------
     let (model, effort, route) = if seat.kind == "chat" {
@@ -4031,7 +4201,8 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
         let m = if thread.last_model.is_empty() { tiering::model_for(&eng.store, &seat, "standard").unwrap_or_default() } else { thread.last_model.clone() };
         (m, "low".to_string(), None)
     } else if thread.model == "auto" || thread.model.is_empty() {
-        let mut r = tiering::route(&eng.store, &seat, &user_text, &thread.last_model, thread.ctx_tokens);
+        let prev_effort = last_thread_effort(&eng.store, &thread);
+        let mut r = tiering::route_with_effort(&eng.store, &seat, &user_text, &thread.last_model, &prev_effort, thread.ctx_tokens);
         if let Some(forced) = slash_exp.as_ref().and_then(|e| e.force_tier) {
             if let Some(fm) = tiering::model_for(&eng.store, &seat, forced) {
                 r.tier = forced.to_string();
@@ -4054,7 +4225,7 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
     // --- guardrails & runtime bundle (materialised cleanly under Keystone's data dir) ---
     let claude_lean = eng.setting_bool("claude.lean", false);
     let bundle = guardrails::materialize_runtime(&eng.data_dir, &eng.store, &project, &seat.id, claude_lean);
-    let will_auto_compact = !handoff && should_auto_compact(&eng.store, &thread);
+    let will_auto_compact = !handoff && !is_resume && should_auto_compact(&eng.store, &thread);
     let is_http_seat = matches!(seat.id.as_str(), "openrouter" | "ollama");
 
     // Shared prompt assembler used for normal turns, manual /compact resumes, seat/workspace switches,
@@ -4090,7 +4261,7 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
                 let base_budget = eng.setting_i64("memory.budget", 600);
                 let budget = if fresh_after_reset { base_budget.max(1200) } else { base_budget };
                 let (resolved_scope, _) = resolve_memory_scope_for_thread(eng, t_cur, &project.path);
-                let scope = if resolved_scope == "global" { None } else { Some(resolved_scope.as_str()) };
+                let scope = Some(resolved_scope.as_str());
                 let proj_path = if t_cur.project_id.is_empty() { None } else { Some(project.path.as_str()) };
                 let mut extra_files = memory::parse_files(&t_cur.touched_files);
                 for a in attachments {
@@ -4188,7 +4359,7 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
             &project,
             &seat,
             &bundle,
-            &user_text,
+            &effective_prompt_text,
             slash_exp.as_ref(),
             &attachments,
             handoff,
@@ -4225,15 +4396,43 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
         ev
     };
 
-    // Emit the user message immediately on normal turns; when auto-compacting, emit the compact
-    // divider first so the conversation timeline stays chronologically clean AND newly promoted
-    // memories from compaction are recalled onto the user turn!
-    let pre_turn_seq = if will_auto_compact {
+    // Emit the user message immediately on normal turns; on crash/restart resume, DO NOT duplicate
+    // the user bubble — emit a clean status notice under the existing interrupted turn instead.
+    let pre_turn_seq = if let Some(ref rc) = resume {
+        live.emit(
+            &eng.store,
+            thread_id,
+            "status",
+            json!({ "text": "Keystone restarted mid-turn — picking up right where it left off…" }),
+            true,
+        );
+        live.set_phase(&eng.store, thread_id, "Resuming interrupted turn", &model);
+        rc.orig_turn_seq
+    } else if will_auto_compact {
         0
     } else {
         live.emit(&eng.store, thread_id, "user", make_user_ev(&recalled, memory_tokens), true)
     };
     let user_ev_base = if will_auto_compact { Some(make_user_ev(&[], 0)) } else { None };
+
+    // Persist durable active-run checkpoint so a crash or app restart automatically resumes this turn!
+    let queue_snapshot = serde_json::to_string(&*lock(&live.queue)).unwrap_or_else(|_| "[]".into());
+    let att_snapshot = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into());
+    let (cp_attempts, cp_started) = match &resume {
+        Some(rc) => (rc.attempts, rc.started_at),
+        None => (0, now_ms()),
+    };
+    let _ = eng.store.upsert_active_run(&crate::store::ActiveRun {
+        thread_id: thread_id.to_string(),
+        turn_seq: pre_turn_seq,
+        prompt: user_text.clone(),
+        attachments: att_snapshot,
+        handoff,
+        queue_json: queue_snapshot,
+        attempts: cp_attempts,
+        started_at: cp_started,
+        updated_at: now_ms(),
+    });
 
     let eng2 = eng.clone();
     let tid = thread_id.to_string();
@@ -4270,6 +4469,7 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
                 uev["memory_tokens"] = json!(post_mem_tokens);
             }
             let seq = live.emit(&eng2.store, &tid, "user", uev, true);
+            eng2.store.update_active_run_turn_seq(&tid, seq);
             (p, seq, consumed_seed)
         } else {
             (initial_prompt, pre_turn_seq, initial_consumed_mid_seed)
@@ -4417,8 +4617,8 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
 
         if handoff && out.ok && !out.final_text.trim().is_empty() {
             let title = format!("{} (continued)", t.title.trim_end_matches(" (continued)"));
-            let mem_scope = if t.project_id.is_empty() { "global" } else { t.project_id.as_str() };
-            let (mut clean_brief, extracted) = memory::split_handoff_memories(&out.final_text, mem_scope, &head_sha_now, &t.id);
+            let (mem_scope, _) = resolve_memory_scope_for_thread(&eng2, &t, &project.path);
+            let (mut clean_brief, extracted) = memory::split_handoff_memories(&out.final_text, &mem_scope, &head_sha_now, &t.id);
             let mut promoted: Vec<Value> = vec![];
             for item in extracted {
                 if let Ok((mem, was_merged)) = memory::upsert_dedup(&eng2.store, &item) {
@@ -4444,6 +4644,10 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
                 );
             }
         }
+
+        // Clear active-run checkpoint before releasing lock (if a queued follow-up starts right
+        // below, `send_with_attachments` immediately writes a fresh checkpoint for that next turn).
+        eng2.store.clear_active_run(&tid);
 
         // Release `running` lock before dispatching any queued follow-up message.
         drop(_guard);
@@ -4489,6 +4693,9 @@ pub fn queue_add(eng: &Arc<Engine>, thread_id: &str, text: &str, attachments: Ve
         q.push(item.clone());
         q.clone()
     };
+    if let Ok(qj) = serde_json::to_string(&items) {
+        eng.store.update_active_run_queue(thread_id, &qj);
+    }
     live.emit(&eng.store, thread_id, "queue", json!({ "items": items }), false);
     Ok(json!({ "queued": true, "item": item, "items": items }))
 }
@@ -4500,6 +4707,9 @@ pub fn queue_remove(eng: &Engine, thread_id: &str, qid: &str) -> Vec<QueuedMessa
         q.retain(|x| x.id != qid);
         q.clone()
     };
+    if let Ok(qj) = serde_json::to_string(&items) {
+        eng.store.update_active_run_queue(thread_id, &qj);
+    }
     live.emit(&eng.store, thread_id, "queue", json!({ "items": items }), false);
     items
 }
@@ -4576,6 +4786,8 @@ pub fn fork_thread(eng: &Engine, thread_id: &str, up_to_seq: i64, include_turn: 
 }
 
 pub fn cancel(eng: &Engine, thread_id: &str) -> bool {
+    // Intentional user stop: clear active-run checkpoint so this thread never auto-resumes on restart.
+    eng.store.clear_active_run(thread_id);
     let live = eng.hub.live(&eng.store, thread_id);
     if !live.running.load(Ordering::SeqCst) {
         eng.approvals.cancel_for_thread(eng, thread_id);
@@ -4587,6 +4799,281 @@ pub fn cancel(eng: &Engine, thread_id: &str) -> bool {
         kill_tree(pid);
     }
     true
+}
+
+/// Build a concise continuation prompt summarizing what already executed before an app restart/crash
+/// cut off `orig_turn_seq`, so the resumed turn picks up seamlessly without repeating completed work.
+pub fn build_interrupted_recovery_prompt(
+    store: &Store,
+    thread: &Thread,
+    project_path: &str,
+    orig_turn_seq: i64,
+    orig_prompt: &str,
+) -> String {
+    let post_events = store.events_after(&thread.id, orig_turn_seq);
+    // Track each tool's final status during the interrupted turn.
+    let mut tool_order: Vec<String> = vec![];
+    let mut tool_info: HashMap<String, (String, String, String)> = HashMap::new(); // id -> (name, summary, status)
+    let mut partial_text = String::new();
+
+    for ev in &post_events {
+        match ev.kind.as_str() {
+            "tool" => {
+                let id = s(&ev.data, "id");
+                let key = if id.is_empty() { format!("seq:{}", ev.seq) } else { id.to_string() };
+                let name = s(&ev.data, "name");
+                let summary = s(&ev.data, "summary");
+                let status = s(&ev.data, "status");
+                if !tool_info.contains_key(&key) {
+                    tool_order.push(key.clone());
+                }
+                let entry = tool_info
+                    .entry(key)
+                    .or_insert_with(|| (String::new(), String::new(), "in_progress".into()));
+                if !name.is_empty() {
+                    entry.0 = name.to_string();
+                }
+                if !summary.is_empty() {
+                    entry.1 = summary.to_string();
+                }
+                if !status.is_empty() {
+                    entry.2 = status.to_string();
+                }
+            }
+            "text" => {
+                let txt = s(&ev.data, "text").trim();
+                if !txt.is_empty() {
+                    if !partial_text.is_empty() {
+                        partial_text.push_str("\n\n");
+                    }
+                    partial_text.push_str(txt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = String::from(
+        "<interrupted-turn-recovery>\n\
+         Keystone restarted or recovered while you were mid-turn on the user's request below.\n\
+         Pick up seamlessly right where you left off:\n\
+         - Do NOT repeat completed edits, commands, or explanations already shown to the user.\n\
+         - If a tool call was interrupted mid-flight, quickly inspect disk state if needed before continuing.\n\
+         - Finish the remaining work and deliver the complete response.\n\n",
+    );
+    out.push_str(&format!("Original user request:\n{}\n", truncate(orig_prompt.trim(), 3200)));
+
+    if !tool_order.is_empty() {
+        out.push_str("\nTools executed before interruption:\n");
+        for key in tool_order.iter().rev().take(18).rev() {
+            if let Some((name, summary, status)) = tool_info.get(key) {
+                let lbl = if name.is_empty() { "tool" } else { name.as_str() };
+                let st = if status == "ok" || status == "error" { status.as_str() } else { "interrupted mid-flight" };
+                if summary.is_empty() {
+                    out.push_str(&format!("- {} ({})\n", lbl, st));
+                } else {
+                    out.push_str(&format!("- {}: {} ({})\n", lbl, truncate(summary, 140), st));
+                }
+            }
+        }
+    }
+
+    if !partial_text.trim().is_empty() {
+        out.push_str("\nPartial assistant response already shown to the user (continue from here without repeating it):\n");
+        let tail = if partial_text.len() > 1400 {
+            let mut idx = partial_text.len() - 1400;
+            while idx < partial_text.len() && !partial_text.is_char_boundary(idx) {
+                idx += 1;
+            }
+            format!("…{}", &partial_text[idx..])
+        } else {
+            partial_text
+        };
+        out.push_str(tail.trim());
+        out.push('\n');
+    }
+
+    let inv = build_ground_truth_inventory(store, thread, project_path);
+    if !inv.is_empty() {
+        out.push_str("\nCurrent verified workspace files on disk:\n");
+        out.push_str(&truncate(&inv, 1400));
+        out.push('\n');
+    }
+    out.push_str("</interrupted-turn-recovery>");
+    out
+}
+
+/// Detect any recent thread whose persisted event log has a `user` turn without a closing `turn_end`
+/// (catches turns interrupted prior to `active_runs` checkpointing or during an abrupt power loss).
+pub fn detect_uncheckpointed_interrupted_runs(store: &Store, max_age_ms: i64) -> Vec<crate::store::ActiveRun> {
+    let now = now_ms();
+    let existing: std::collections::HashSet<String> = store.list_active_runs().into_iter().map(|r| r.thread_id).collect();
+    let mut found: Vec<crate::store::ActiveRun> = vec![];
+    for t in store.list_all_threads() {
+        if existing.contains(&t.id) || t.updated_at <= 0 || now - t.updated_at > max_age_ms {
+            continue;
+        }
+        let evs = store.events_after(&t.id, 0);
+        let mut last_user: Option<&Event> = None;
+        let mut last_end_seq = 0i64;
+        let mut stopped_after = false;
+        for ev in &evs {
+            match ev.kind.as_str() {
+                "user" => {
+                    last_user = Some(ev);
+                    stopped_after = false;
+                }
+                "turn_end" => {
+                    last_end_seq = ev.seq;
+                }
+                "error" => {
+                    if s(&ev.data, "text").eq_ignore_ascii_case("Stopped.") {
+                        stopped_after = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(u) = last_user {
+            if u.seq > last_end_seq && !stopped_after {
+                let prompt = s(&u.data, "text").trim().to_string();
+                let handoff = u.data.get("handoff").and_then(|x| x.as_bool()).unwrap_or(false);
+                let attachments = u
+                    .data
+                    .get("attachments")
+                    .and_then(|x| serde_json::to_string(x).ok())
+                    .unwrap_or_else(|| "[]".into());
+                if !prompt.is_empty() {
+                    found.push(crate::store::ActiveRun {
+                        thread_id: t.id,
+                        turn_seq: u.seq,
+                        prompt,
+                        attachments,
+                        handoff,
+                        queue_json: "[]".into(),
+                        attempts: 0,
+                        started_at: u.ts,
+                        updated_at: t.updated_at,
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Automatically recover and resume any turns that were cut off by an app restart or crash.
+/// Runs once in the background right after the local server binds.
+pub fn recover_interrupted_runs(eng: Arc<Engine>) {
+    std::thread::spawn(move || {
+        // Give the desktop UI and seat detection ~1.8s to finish booting before spawning agent processes.
+        std::thread::sleep(Duration::from_millis(1800));
+
+        let mut runs = eng.store.list_active_runs();
+        runs.extend(detect_uncheckpointed_interrupted_runs(&eng.store, 30 * 60 * 1000));
+        if runs.is_empty() {
+            return;
+        }
+
+        let auto_resume = eng.setting_bool("runner.auto_resume", true);
+        let now = now_ms();
+        let max_resume_age_ms = 6 * 3_600_000i64; // 6 hours
+
+        for run in runs {
+            let Some(thread) = eng.store.get_thread(&run.thread_id) else {
+                eng.store.clear_active_run(&run.thread_id);
+                continue;
+            };
+            if eng.hub.is_running(&run.thread_id) {
+                continue;
+            }
+            let live = eng.hub.live(&eng.store, &run.thread_id);
+
+            let close_gracefully = |msg: &str, is_err: bool| {
+                if is_err {
+                    live.emit(&eng.store, &run.thread_id, "error", json!({ "text": msg }), true);
+                } else {
+                    live.emit(&eng.store, &run.thread_id, "status", json!({ "text": msg }), true);
+                }
+                live.emit(
+                    &eng.store,
+                    &run.thread_id,
+                    "turn_end",
+                    json!({ "ok": false, "interrupted": true }),
+                    true,
+                );
+                eng.store.clear_active_run(&run.thread_id);
+            };
+
+            if !auto_resume {
+                close_gracefully(
+                    "Previous run was cut off when Keystone restarted. Send 'continue' to pick up where it left off (enable Auto-resume in Settings to resume automatically).",
+                    false,
+                );
+                continue;
+            }
+            if run.started_at > 0 && now - run.started_at > max_resume_age_ms {
+                close_gracefully(
+                    "Previous run was interrupted over 6 hours ago. Send 'continue' if you still want to pick up where it left off.",
+                    false,
+                );
+                continue;
+            }
+            if run.attempts >= 2 {
+                close_gracefully(
+                    "This turn was interrupted twice in a row before completing. Auto-resume paused to prevent a restart loop — send 'continue' to retry.",
+                    true,
+                );
+                continue;
+            }
+
+            // Restore any queued follow-up messages that were waiting behind the interrupted turn!
+            if let Ok(q_items) = serde_json::from_str::<Vec<QueuedMessage>>(&run.queue_json) {
+                if !q_items.is_empty() {
+                    let mut q = lock(&live.queue);
+                    if q.is_empty() {
+                        *q = q_items.clone();
+                    }
+                    drop(q);
+                    live.emit(&eng.store, &run.thread_id, "queue", json!({ "items": q_items }), false);
+                }
+            }
+
+            let proj_path = if !thread.worktree_path.is_empty() && Path::new(&thread.worktree_path).is_dir() {
+                thread.worktree_path.clone()
+            } else if !thread.project_id.is_empty() {
+                eng.store
+                    .get_project(&thread.project_id)
+                    .map(|p| p.path)
+                    .unwrap_or_default()
+            } else {
+                eng.data_dir.join("scratch").to_string_lossy().to_string()
+            };
+
+            let attachments: Vec<Value> = serde_json::from_str(&run.attachments).unwrap_or_default();
+            let continuation_prompt =
+                build_interrupted_recovery_prompt(&eng.store, &thread, &proj_path, run.turn_seq, &run.prompt);
+            let next_attempts = run.attempts + 1;
+
+            // Update checkpoint attempt counter BEFORE launching so a crash mid-resume increments cleanly.
+            let _ = eng.store.upsert_active_run(&crate::store::ActiveRun {
+                attempts: next_attempts,
+                updated_at: now,
+                ..run.clone()
+            });
+
+            let rc = ResumeContext {
+                orig_turn_seq: run.turn_seq,
+                continuation_prompt,
+                attempts: next_attempts,
+                started_at: run.started_at,
+            };
+
+            if let Err(err) = send_inner(&eng, &run.thread_id, &run.prompt, run.handoff, attachments, Some(rc)) {
+                close_gracefully(&format!("Couldn't auto-resume interrupted turn: {}", err), true);
+            }
+        }
+    });
 }
 
 /// Run an ephemeral, read-only single-shot text completion on any installed seat without creating
@@ -5064,5 +5551,125 @@ mod antigravity_tests {
         assert!(anchor.contains("hinged chute door"), "anchor should preserve recent exchange:\n{}", anchor);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_turn_checkpoint_detection_and_recovery_prompt() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let mut t = store
+            .create_thread("", "codex", "auto", "edit", "", "", "Lucky Draw interactive")
+            .unwrap();
+        let now = crate::util::now_ms();
+        t.updated_at = now - 30_000;
+        store.save_thread(&t).unwrap();
+
+        // Turn 1 finished cleanly
+        store.insert_event(
+            &t.id,
+            &crate::store::Event { seq: 1, ts: now - 120_000, kind: "user".into(), data: serde_json::json!({ "text": "Build model.js" }) },
+        );
+        store.insert_event(
+            &t.id,
+            &crate::store::Event { seq: 2, ts: now - 110_000, kind: "turn_end".into(), data: serde_json::json!({ "ok": true }) },
+        );
+
+        // Turn 2 was cut off mid-flight (tool 1 finished, tool 2 in-progress, partial text streamed, no turn_end!)
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq: 3,
+                ts: now - 40_000,
+                kind: "user".into(),
+                data: serde_json::json!({ "text": "Make the card dispenser clickable and animated" }),
+            },
+        );
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq: 4,
+                ts: now - 35_000,
+                kind: "tool".into(),
+                data: serde_json::json!({ "id": "call_1", "name": "edit_file", "summary": "viewer.js", "status": "ok" }),
+            },
+        );
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq: 5,
+                ts: now - 32_000,
+                kind: "tool".into(),
+                data: serde_json::json!({ "id": "call_2", "name": "bash", "summary": "node mechanism.test.mjs", "status": "running" }),
+            },
+        );
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq: 6,
+                ts: now - 31_000,
+                kind: "text".into(),
+                data: serde_json::json!({ "text": "Wired raycasting click handlers in viewer.js; verifying physics next." }),
+            },
+        );
+
+        // Uncheckpointed detector picks it up automatically
+        let detected = super::detect_uncheckpointed_interrupted_runs(&store, 10 * 60 * 1000);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].thread_id, t.id);
+        assert_eq!(detected[0].turn_seq, 3);
+
+        // Recovery prompt captures original request, completed tool, mid-flight tool, and partial text
+        let rec_prompt = super::build_interrupted_recovery_prompt(
+            &store,
+            &t,
+            "",
+            3,
+            "Make the card dispenser clickable and animated",
+        );
+        assert!(rec_prompt.contains("Make the card dispenser clickable and animated"));
+        assert!(rec_prompt.contains("edit_file: viewer.js (ok)"));
+        assert!(rec_prompt.contains("bash: node mechanism.test.mjs (interrupted mid-flight)"));
+        assert!(rec_prompt.contains("Wired raycasting click handlers"));
+
+        // Explicit active_runs CRUD + queue update + clear work cleanly
+        store.upsert_active_run(&detected[0]).unwrap();
+        store.update_active_run_queue(&t.id, r#"[{"id":"q1","text":"Follow up","attachments":[]}]"#);
+        let listed = store.list_active_runs();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].queue_json.contains("Follow up"));
+        // Once checkpointed, uncheckpointed detector does not duplicate it
+        assert!(super::detect_uncheckpointed_interrupted_runs(&store, 10 * 60 * 1000).is_empty());
+        store.clear_active_run(&t.id);
+        assert!(store.list_active_runs().is_empty());
+    }
+
+    #[test]
+    fn surcharge_cliff_caps_auto_compact_threshold() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let mut t = store.create_thread("", "claude", "claude-haiku-5-5", "edit", "", "", "Haiku run").unwrap();
+        t.last_model = "claude-haiku-5-5".into();
+        t.turns = 4;
+        t.ctx_window = 200_000;
+        t.ctx_tokens = 91_000;
+
+        // Default budget.ctx is 120k, but Haiku 5.5 bills 5x above 100k -> auto-compact MUST cap at 90k!
+        let (thr, reason) = super::effective_compact_threshold(&store, &t);
+        assert_eq!(thr, 90_000);
+        assert!(reason.unwrap().contains("5x"));
+        assert!(super::should_auto_compact(&store, &t));
+
+        // Sonnet 5.5 has no 100k cliff -> stays at 120k and does NOT compact at 91k.
+        t.last_model = "claude-sonnet-5-5".into();
+        let (thr_s, reason_s) = super::effective_compact_threshold(&store, &t);
+        assert_eq!(thr_s, 120_000);
+        assert!(reason_s.is_none());
+        assert!(!super::should_auto_compact(&store, &t));
+
+        // When user raises budget.ctx to 300k, Gemini 3.1 Pro caps at 185k and GPT-5.4 caps at 250k.
+        store.set_setting("budget.ctx", "300000").unwrap();
+        t.ctx_window = 1_000_000;
+        t.last_model = "google/gemini-3.1-pro-preview".into();
+        assert_eq!(super::effective_compact_threshold(&store, &t).0, 185_000);
+        t.last_model = "openai/gpt-5.4".into();
+        assert_eq!(super::effective_compact_threshold(&store, &t).0, 250_000);
     }
 }

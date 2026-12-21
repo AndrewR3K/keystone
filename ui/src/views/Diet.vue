@@ -203,12 +203,15 @@ const kindLabel: Record<string, string> = { lockfile: 'Lockfile', generated: 'Ge
             <p v-if="!scan.hogs.length" class="small muted">No single file over about 5k tokens.</p>
 
             <h2 style="margin-top: 14px">Instruction files</h2>
-            <p class="small muted">Loaded into every session, so keep them short.</p>
-            <div v-for="f in scan.instruction_files.filter((x: any) => x.exists)" :key="f.name" class="hog" @contextmenu="pathMenu($event, f.name)">
-              <span class="chip" :class="f.heavy ? 'warn' : 'good'">{{ f.heavy ? 'Heavy' : 'Fine' }}</span>
-              <span class="mono truncate">{{ f.name }}</span>
-              <span class="num">{{ tokens(f.tokens) }}</span>
-            </div>
+            <p class="small muted">Loaded into every session, so keep root files under 200 human-written lines (move path-specific rules to <code>.claude/rules/*.md</code>).</p>
+            <template v-for="f in scan.instruction_files.filter((x: any) => x.exists)" :key="f.name">
+              <div class="hog" @contextmenu="pathMenu($event, f.name)">
+                <span class="chip" :class="f.heavy ? 'warn' : 'good'">{{ f.over_200_lines ? '>200 lines' : f.heavy ? 'Heavy' : 'Fine' }}</span>
+                <span class="mono truncate">{{ f.name }}</span>
+                <span class="num">{{ f.lines ? `${f.lines}L · ` : '' }}{{ tokens(f.tokens) }}</span>
+              </div>
+              <p v-if="f.advice" class="small muted" style="margin: 2px 0 8px 4px">{{ f.advice }}</p>
+            </template>
             <p v-if="!scan.instruction_files.some((x: any) => x.exists)" class="small muted">None yet. Applying the instruction rules creates AGENTS.md and CLAUDE.md.</p>
           </section>
         </div>

@@ -835,6 +835,9 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
                     t.project_id = pid.to_string();
                     t.worktree_path.clear();
                     t.worktree_branch.clear();
+                    if !pid.is_empty() {
+                        eng.store.migrate_thread_memories_to_project(&t.id, pid);
+                    }
                     if t.turns > 0 {
                         // Start a fresh CLI session in the new workspace cwd with a lossless continuity bridge.
                         t.cli_session.clear();
@@ -1137,13 +1140,37 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
                 .into_iter()
                 .map(|p| (p.id, p.path))
                 .collect();
+            let threads_map: std::collections::HashMap<String, String> = eng
+                .store
+                .list_all_threads()
+                .into_iter()
+                .map(|t| (t.id, t.title))
+                .collect();
             let mut out = vec![];
             for m in raw_list {
                 if !kind_filter.is_empty() && !m.kind.eq_ignore_ascii_case(&kind_filter) {
                     continue;
                 }
                 let proj_path = projects.get(&m.scope).map(|s| s.as_str());
-                let enriched = memory::memory_with_freshness_json(&m, proj_path);
+                let mut enriched = memory::memory_with_freshness_json(&m, proj_path);
+                if let Some(tid) = memory::thread_id_from_scope(&m.scope) {
+                    let lbl = threads_map
+                        .get(tid)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if one_line.chars().count() > 44 {
+                                format!("{}…", one_line.chars().take(43).collect::<String>())
+                            } else {
+                                one_line
+                            }
+                        })
+                        .unwrap_or_else(|| tid.to_string());
+                    if let Some(obj) = enriched.as_object_mut() {
+                        obj.insert("scope_label".into(), Value::String(lbl));
+                    }
+                }
                 if stale_only {
                     let st = enriched.get("freshness").and_then(|f| f.get("state")).and_then(|x| x.as_str()).unwrap_or("");
                     if !matches!(st, "stale" | "missing_files" | "aging" | "expired") {
@@ -2086,6 +2113,7 @@ pub fn start(eng: Arc<Engine>, port: u16) -> Result<Running, String> {
     let server = Arc::new(server);
     workstation::start_scheduler(eng.clone());
     updater::start_background_checker(eng.clone());
+    runner::recover_interrupted_runs(eng.clone());
     std::thread::spawn(move || {
         for req in server.incoming_requests() {
             let eng = eng.clone();

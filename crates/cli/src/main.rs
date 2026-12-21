@@ -231,11 +231,14 @@ fn cmd_run(args: &[String]) {
     let f = filter::compress(&raw, 120);
     println!("{}", f.text);
     if f.out_lines < f.in_lines {
-        // Keep the full log so the agent can grep it instead of re-running the command.
+        // Keep the full log in a unique file so parallel agents never clobber each other's log,
+        // and also refresh `last.log` for convenience.
         let dir = keystone_core::util::data_dir().join("runs");
         let _ = std::fs::create_dir_all(&dir);
-        let log = dir.join("last.log");
-        let _ = std::fs::write(&log, filter::clean(&raw).join("\n"));
+        let cleaned = filter::clean(&raw).join("\n");
+        let log = dir.join(format!("run-{}.log", keystone_core::util::new_id("r")));
+        let _ = std::fs::write(&log, &cleaned);
+        let _ = std::fs::write(dir.join("last.log"), &cleaned);
         println!(
             "[keystone: showed {} of {} lines, about {} tokens saved; exit code {}; full log: {}]",
             f.out_lines,

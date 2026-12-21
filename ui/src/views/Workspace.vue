@@ -1661,16 +1661,134 @@ watch([text, seatId, model, () => state.threadId], () => {
   }, 300)
 })
 
+const COMPOSER_H_KEY = 'ks.composer.h'
+const composerWrap = ref<HTMLElement | null>(null)
+const composerExpanded = ref(false)
+const composerDragging = ref(false)
+const composerManualH = ref<number>(
+  (() => {
+    const raw = Number(localStorage.getItem(COMPOSER_H_KEY) || 0)
+    return Number.isFinite(raw) && raw >= 48 ? Math.round(raw) : 0
+  })(),
+)
+const isMultiLineDraft = ref(false)
+const showComposerExpandBtn = computed(
+  () => composerExpanded.value || composerManualH.value > 0 || isMultiLineDraft.value || text.value.length >= 60,
+)
+
+function composerMaxHeight(): number {
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 900
+  return Math.max(220, Math.min(540, Math.round(vh * 0.56)))
+}
+function composerAutoMax(): number {
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 900
+  return Math.max(160, Math.min(300, Math.round(vh * 0.34)))
+}
+function composerExpandedTarget(): number {
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 900
+  return Math.max(220, Math.min(440, Math.round(vh * 0.42)))
+}
+
 function autosize() {
   const el = input.value
   if (!el) return
-  if (!el.value) {
-    el.style.height = ''
+  const maxH = composerMaxHeight()
+  const autoMax = composerAutoMax()
+
+  // Measure true unwrapped content height cleanly without scrollbar width distortion.
+  el.style.overflowY = 'hidden'
+  el.style.height = '0px'
+  const natural = el.scrollHeight
+  const baseMin = el.closest('.center-blank') ? 36 : 28
+  isMultiLineDraft.value = !!el.value && (natural > baseMin + 12 || el.value.includes('\n'))
+
+  if (composerExpanded.value) {
+    const target = Math.min(maxH, Math.max(composerExpandedTarget(), Math.min(natural, maxH)))
+    el.style.height = target + 'px'
+    el.style.overflowY = natural > target + 2 ? 'auto' : 'hidden'
     return
   }
-  el.style.height = 'auto'
-  el.style.height = Math.min(el.scrollHeight, 260) + 'px'
+
+  if (composerManualH.value > 0) {
+    const target = Math.min(maxH, Math.max(48, composerManualH.value))
+    el.style.height = target + 'px'
+    el.style.overflowY = natural > target + 2 ? 'auto' : 'hidden'
+    return
+  }
+
+  if (!el.value) {
+    el.style.height = ''
+    el.style.overflowY = 'hidden'
+    return
+  }
+
+  const target = Math.min(Math.max(natural, baseMin), autoMax)
+  el.style.height = target + 'px'
+  el.style.overflowY = natural > target + 2 ? 'auto' : 'hidden'
 }
+
+function toggleComposerExpand() {
+  if (composerExpanded.value) {
+    composerExpanded.value = false
+  } else {
+    composerExpanded.value = true
+  }
+  nextTick(() => {
+    autosize()
+    input.value?.focus()
+  })
+}
+
+function resetComposerHeight() {
+  composerExpanded.value = false
+  composerManualH.value = 0
+  localStorage.removeItem(COMPOSER_H_KEY)
+  nextTick(autosize)
+}
+
+function startComposerResize(e: PointerEvent) {
+  if (e.button !== 0) return
+  const el = input.value
+  if (!el) return
+  e.preventDefault()
+  const startY = e.clientY
+  const startH = Math.round(el.getBoundingClientRect().height)
+  const maxH = composerMaxHeight()
+  composerExpanded.value = false
+  composerDragging.value = true
+  document.body.style.cursor = 'ns-resize'
+  document.body.style.userSelect = 'none'
+
+  const onMove = (ev: PointerEvent) => {
+    const delta = startY - ev.clientY
+    const nextH = Math.round(startH + delta)
+    if (nextH <= 44) {
+      composerManualH.value = 0
+    } else {
+      composerManualH.value = Math.min(maxH, Math.max(48, nextH))
+    }
+    autosize()
+  }
+  const onUp = () => {
+    composerDragging.value = false
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    if (composerManualH.value > 0) {
+      localStorage.setItem(COMPOSER_H_KEY, String(composerManualH.value))
+    } else {
+      localStorage.removeItem(COMPOSER_H_KEY)
+    }
+    autosize()
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+}
+
+let composerRO: ResizeObserver | null = null
 
 // Unsent text survives switching threads and restarting the app.
 const draftKey = computed(() => 'ks.draft.' + (state.threadId || 'new'))
@@ -1678,6 +1796,7 @@ watch(
   draftKey,
   (k) => {
     text.value = localStorage.getItem(k) || ''
+    nextTick(autosize)
   },
   { immediate: true },
 )
@@ -1686,6 +1805,7 @@ watch(text, (v) => {
   else localStorage.removeItem(draftKey.value)
   nextTick(autosize)
 })
+watch([composerExpanded, composerManualH], () => nextTick(autosize))
 
 // ---------------------------------------------------------------- code context clips (from Code / Markdown editor)
 const codeClips = ref<CodeContextClip[]>([])
@@ -1921,6 +2041,7 @@ async function send() {
       const r = await api.post(`threads/${state.threadId}/queue`, { text: body, attachments: atts })
       if (Array.isArray(r.items)) queued.value = r.items
       text.value = ''
+      composerExpanded.value = false
       attachments.value = []
       codeClips.value = []
       toast('Follow-up queued — will send when the current turn finishes', 'success', { duration: 2200 })
@@ -1945,6 +2066,7 @@ async function send() {
     }
     await api.post(`threads/${id}/send`, { text: body, attachments: atts })
     text.value = ''
+    composerExpanded.value = false
     attachments.value = []
     codeClips.value = []
     route.value = null
@@ -2915,8 +3037,18 @@ onMounted(() => {
     onAct('voice:handsfree', () => void beginLive('seat')),
     onAct('voice:live', toggleQuickLive),
   )
+  nextTick(autosize)
+  document.fonts?.ready.then(() => autosize()).catch(() => {})
+  if (typeof ResizeObserver !== 'undefined' && composerWrap.value) {
+    composerRO = new ResizeObserver(() => autosize())
+    composerRO.observe(composerWrap.value)
+  }
 })
-onBeforeUnmount(() => offs.forEach((f) => f()))
+onBeforeUnmount(() => {
+  offs.forEach((f) => f())
+  composerRO?.disconnect()
+  composerRO = null
+})
 </script>
 
 <template>
@@ -3897,11 +4029,22 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
 
           <div
             class="composer panel"
-            :class="{ running, drag: dragOver, 'has-ws-dock': isBlankCanvas }"
+            :class="{ running, drag: dragOver, 'has-ws-dock': isBlankCanvas, expanded: composerExpanded, resizing: composerDragging }"
             @dragover.prevent="dragOver = true"
             @dragleave.self="dragOver = false"
             @drop.prevent="onDropFiles"
           >
+            <div
+              class="composer-resize"
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize message input height"
+              v-tip="'Drag to resize input · Double-click to reset'"
+              @pointerdown="startComposerResize"
+              @dblclick.stop="resetComposerHeight"
+            >
+              <span class="composer-resize-pill" aria-hidden="true"></span>
+            </div>
             <div v-if="codeClips.length || (props.docked && activeCodeTab && !activeCodeAlreadyAttached)" class="clip-bar">
               <div
                 v-for="(c, ci) in codeClips"
@@ -4052,7 +4195,11 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
               <button v-if="voiceState.dictating" type="button" class="btn sm primary" @click="toggleDictation"><Icon name="check" :size="12" /> Done</button>
               <button v-if="voiceState.dictating" type="button" class="btn sm quiet" @click="cancelDictation">Cancel</button>
             </div>
-            <div class="composer-input-wrap" :class="{ 'has-ghost': !!ghostSuffix }">
+            <div
+              ref="composerWrap"
+              class="composer-input-wrap"
+              :class="{ 'has-ghost': !!ghostSuffix, 'has-expand-btn': showComposerExpandBtn }"
+            >
               <div v-if="ghostSuffix" class="ghost-layer" aria-hidden="true">
                 <span class="ghost-typed">{{ text }}</span><span class="ghost-suffix">{{ ghostSuffix }}</span><button
                   type="button"
@@ -4074,9 +4221,21 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
                 rows="1"
                 :placeholder="ghostSuffix ? '' : live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note…' : running ? 'Queue a follow-up, or /btw <question>…' : 'Ask anything, / for actions'"
                 aria-label="Message"
+                @input="autosize"
                 @keydown="onKey"
                 @paste="onPaste"
               ></textarea>
+              <button
+                type="button"
+                class="composer-expand"
+                :class="{ visible: showComposerExpandBtn, on: composerExpanded }"
+                v-tip="composerExpanded ? 'Collapse input' : composerManualH > 0 ? 'Expand input (or double-click top edge to reset)' : 'Expand input'"
+                :aria-label="composerExpanded ? 'Collapse message input' : 'Expand message input'"
+                :aria-pressed="composerExpanded"
+                @click="toggleComposerExpand"
+              >
+                <Icon :name="composerExpanded ? 'minimize' : 'maximize'" :size="13" />
+              </button>
             </div>
             <input ref="fileInput" type="file" multiple hidden accept="image/*,video/*,audio/*,.pdf,.html,.svg,.txt,.md,.json,.csv" @change="onPickFiles" />
             <div class="controls">
@@ -5686,6 +5845,7 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   color: var(--warn);
 }
 .composer {
+  position: relative;
   container-type: inline-size;
   background: var(--raised);
   border: 1px solid var(--line-strong);
@@ -5694,6 +5854,43 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   transition:
     border-color var(--t-fast) ease,
     box-shadow var(--t-fast) ease;
+}
+.composer.resizing {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--line-strong));
+}
+.composer-resize {
+  position: absolute;
+  top: -5px;
+  left: 24px;
+  right: 24px;
+  height: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  z-index: 4;
+  touch-action: none;
+}
+.composer-resize-pill {
+  width: 36px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--ink-3);
+  opacity: 0;
+  transition:
+    opacity var(--t-fast) ease,
+    width var(--t-fast) ease,
+    background-color var(--t-fast) ease;
+}
+.composer:hover .composer-resize-pill,
+.composer.expanded .composer-resize-pill {
+  opacity: 0.42;
+}
+.composer-resize:hover .composer-resize-pill,
+.composer.resizing .composer-resize-pill {
+  opacity: 1;
+  width: 52px;
+  background: var(--accent);
 }
 .composer:focus-within {
   border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
@@ -5715,6 +5912,10 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   overflow-wrap: break-word;
   box-sizing: border-box;
 }
+.composer-input-wrap.has-expand-btn > textarea,
+.composer-input-wrap.has-expand-btn > .ghost-layer {
+  padding-right: 30px;
+}
 .composer textarea {
   position: relative;
   z-index: 1;
@@ -5725,14 +5926,57 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   outline: 0;
   resize: none;
   background: transparent;
-  padding: 2px 4px 6px;
-  font-size: 14px;
-  line-height: 1.48;
-  max-height: 220px;
+  overflow-y: hidden;
   caret-color: var(--ink);
 }
 .center-blank .composer textarea {
   min-height: 36px;
+}
+.composer-expand {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--t-fast) ease,
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.composer-expand.visible {
+  opacity: 0.72;
+  pointer-events: auto;
+}
+.composer:hover .composer-expand {
+  pointer-events: auto;
+  opacity: 0.45;
+}
+.composer:hover .composer-expand.visible,
+.composer-expand:hover,
+.composer-expand:focus-visible,
+.composer-expand.on {
+  opacity: 1;
+  pointer-events: auto;
+}
+.composer-expand:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.composer-expand.on {
+  color: var(--accent-strong);
+  background: var(--accent-wash);
 }
 .ghost-layer {
   position: relative;

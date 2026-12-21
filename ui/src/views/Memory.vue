@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, qs } from '../api'
-import { state, project, go, selectProject, setting, settingBool, saveSettings } from '../store'
+import { state, project, go, selectProject, selectThread, setting, settingBool, saveSettings } from '../store'
 import { act, toast, undoable, confirm, openMenu, copyText, onAct, kbd } from '../ui'
 import { tokens, ago } from '../format'
 import Icon from '../components/Icon.vue'
@@ -37,6 +37,7 @@ interface Note {
   superseded_by: number
   source_thread: string
   last_used_at: number
+  scope_label?: string
   freshness?: Freshness
 }
 
@@ -89,7 +90,7 @@ const kindOptions = [
 const notes = ref<Note[]>([])
 const loaded = ref(false)
 const q = ref('')
-const scope = ref<'all' | 'global' | 'project'>('all')
+const scope = ref<'all' | 'global' | 'project' | 'threads'>('all')
 const filterView = ref<'all' | 'invariant' | 'decision' | 'gotcha' | 'working' | 'stale' | 'archived'>('all')
 const editing = ref<Note | null>(null)
 const form = reactive({
@@ -113,7 +114,10 @@ const reflections = ref<ReflectionRun[]>([])
 const hygieneBusy = ref(false)
 let dreamPollTimer = 0
 
-const activeScopeId = computed(() => (scope.value === 'project' ? project.value?.id : scope.value === 'global' ? 'global' : project.value?.id || 'global'))
+const activeScopeId = computed(() =>
+  scope.value === 'project' ? project.value?.id : scope.value === 'global' || scope.value === 'threads' ? 'global' : project.value?.id || 'global',
+)
+const hasThreadNotes = computed(() => notes.value.some((n) => n.scope.startsWith('thread:')) || scope.value === 'threads')
 
 async function load() {
   try {
@@ -121,6 +125,7 @@ async function load() {
     let list: Note[] = await api.get('memories' + qs({ q: q.value || undefined, scope: scopeArg, include_archived: '1' }))
     if (scope.value === 'global') list = list.filter((n) => n.scope === 'global')
     if (scope.value === 'project') list = list.filter((n) => n.scope === project.value?.id)
+    if (scope.value === 'threads') list = list.filter((n) => n.scope.startsWith('thread:'))
     notes.value = list.filter((n) => !hidden.has(n.id))
   } catch (e: any) {
     toast(e.message, 'error')
@@ -212,14 +217,36 @@ const filteredNotes = computed(() => {
   return activeNotes.value.filter((n) => n.kind === filterView.value)
 })
 
-function scopeName(s: string) {
-  if (s === 'global') return 'Personal'
-  return state.projects.find((p) => p.id === s)?.name || 'Removed project'
+function scopeName(n: Note) {
+  if (n.scope === 'global') return 'Global'
+  if (n.scope.startsWith('thread:')) {
+    const tid = n.scope.slice(7)
+    const label = n.scope_label || state.threads.find((t) => t.id === tid)?.title || tid
+    return `Thread · ${label.length > 26 ? label.slice(0, 26) + '…' : label}`
+  }
+  return state.projects.find((p) => p.id === n.scope)?.name || 'Removed project'
 }
-const scopeOptions = computed(() => [
-  { value: 'global', label: 'Personal (every project)' },
-  ...state.projects.map((p) => ({ value: p.id, label: p.name, icon: 'folder' })),
-])
+function scopeTip(n: Note) {
+  if (n.scope === 'global') return 'Global — recalled across every project (universal preferences & rules only)'
+  if (n.scope.startsWith('thread:')) {
+    const label = n.scope_label || n.scope.slice(7)
+    return `Thread-only — recalled only in "${label}" (auto-moves to a project if you assign a workspace)`
+  }
+  return `Project — recalled only in ${scopeName(n)}`
+}
+const scopeOptions = computed(() => {
+  const opts: { value: string; label: string; icon?: string }[] = [
+    { value: 'global', label: 'Global (all projects)', icon: 'globe' },
+    ...state.projects.map((p) => ({ value: p.id, label: p.name, icon: 'folder' })),
+  ]
+  if (form.scope.startsWith('thread:')) {
+    const tid = form.scope.slice(7)
+    const lbl = editing.value?.scope_label || state.threads.find((t) => t.id === tid)?.title || tid
+    opts.push({ value: form.scope, label: `Thread: ${lbl.slice(0, 32)}`, icon: 'chat' })
+  }
+  return opts
+})
+const globalFilesWarn = computed(() => form.scope === 'global' && form.files.trim().length > 0)
 
 function fileList(csv: string): string[] {
   return (csv || '')
@@ -370,7 +397,9 @@ async function restoreNote(n: Note) {
 }
 
 function recheckWithAgent(n: Note) {
-  if (n.scope !== 'global' && n.scope !== state.projectId) {
+  if (n.scope.startsWith('thread:')) {
+    selectThread(n.scope.slice(7))
+  } else if (n.scope !== 'global' && n.scope !== state.projectId) {
     selectProject(n.scope)
   }
   const filesHint = n.files ? ` Anchored files: ${n.files}.` : ''
@@ -536,8 +565,9 @@ onBeforeUnmount(() => {
             </label>
             <div class="seg" role="group" aria-label="Scope">
               <button :aria-pressed="scope === 'all'" @click="scope = 'all'">All</button>
-              <button :aria-pressed="scope === 'global'" @click="scope = 'global'">Personal</button>
+              <button :aria-pressed="scope === 'global'" v-tip="'Universal preferences & workflow rules shared across all projects'" @click="scope = 'global'">Global</button>
               <button :aria-pressed="scope === 'project'" :disabled="!project" @click="scope = 'project'">{{ project?.name || 'Project' }}</button>
+              <button v-if="hasThreadNotes" :aria-pressed="scope === 'threads'" v-tip="'Notes isolated to standalone (No workspace) threads'" @click="scope = 'threads'">Threads</button>
             </div>
           </div>
 
@@ -586,7 +616,11 @@ onBeforeUnmount(() => {
               <header>
                 <span class="kind-badge" :class="n.kind">{{ KIND_META[n.kind]?.label || 'Note' }}</span>
                 <h3 class="truncate">{{ n.title }}</h3>
-                <span class="chip" :class="n.scope === 'global' ? '' : 'accent'">{{ scopeName(n.scope) }}</span>
+                <span
+                  class="chip"
+                  :class="n.scope === 'global' ? 'global' : n.scope.startsWith('thread:') ? 'thread' : 'accent'"
+                  v-tip="scopeTip(n)"
+                >{{ scopeName(n) }}</span>
                 <span
                   v-if="freshnessLabel(n)"
                   class="fresh-badge"
@@ -673,6 +707,12 @@ onBeforeUnmount(() => {
                   <Picker id="m-scope" v-model="form.scope" class="wide" label="Applies to" :options="scopeOptions" />
                 </div>
               </div>
+              <p v-if="globalFilesWarn" class="scope-warn small">
+                <Icon name="warn" :size="13" /> Global notes apply to every project — consider moving file-anchored notes to a specific project or thread scope.
+              </p>
+              <p v-else-if="form.scope === 'global'" class="scope-hint small faint">
+                Global notes are recalled across every project — reserve for universal developer preferences, machine quirks, and workflow standards.
+              </p>
               <div>
                 <label class="lbl" for="m-body">Note</label>
                 <textarea id="m-body" v-model="form.body" class="field wide" rows="6" placeholder="One fact per note. Say what to do and why." required></textarea>
@@ -802,6 +842,31 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.scope-hint {
+  margin: -4px 0 0;
+  line-height: 1.4;
+}
+.scope-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: -2px 0 0;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: var(--warn-wash);
+  color: var(--warn);
+  line-height: 1.4;
+}
+.chip.thread {
+  border-color: color-mix(in srgb, var(--series-1) 42%, var(--line));
+  background: color-mix(in srgb, var(--series-1) 10%, transparent);
+  color: var(--ink-2);
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .head-acts {
   display: flex;
   align-items: center;

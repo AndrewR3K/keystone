@@ -264,12 +264,26 @@ fn analyse(root: &Path) -> Plan {
     for f in ["CLAUDE.md", "AGENTS.md", "GEMINI.md", ".github/copilot-instructions.md"] {
         let p = root.join(f);
         let text = std::fs::read_to_string(&p).unwrap_or_default();
+        let lines = text.lines().count();
+        let toks = est_tokens(text.len());
+        let over_200 = lines > 200;
+        let heavy = over_200 || toks > 2500;
+        let advice = if over_200 {
+            "Over 200 lines — paid on every turn and lowers rule adherence. Trim to non-obvious human-written rules and move path-specific rules into .claude/rules/*.md with paths: frontmatter."
+        } else if toks > 2500 {
+            "Over ~2.5k tokens — paid on every turn. Move multi-step procedures into on-demand skills or path-scoped .claude/rules/*.md."
+        } else {
+            ""
+        };
         instruction_files.push(json!({
             "name": f,
             "exists": p.is_file(),
-            "tokens": est_tokens(text.len()),
+            "lines": lines,
+            "tokens": toks,
             "managed": text.contains(BLOCK_START),
-            "heavy": est_tokens(text.len()) > 2500,
+            "over_200_lines": over_200,
+            "heavy": heavy,
+            "advice": advice,
         }));
     }
 
@@ -543,6 +557,27 @@ mod tests {
         apply(&dir.to_string_lossy(), &ids).unwrap();
         let s2 = scan(&dir.to_string_lossy());
         assert!(s2["actions"].as_array().unwrap().iter().all(|a| a["done"] == true), "{}", s2["actions"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_instruction_file_over_200_lines() {
+        let dir = std::env::temp_dir().join(format!("keystone-opt-lines-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 220 short lines (< 2500 tokens) — must still be flagged as over_200_lines + heavy with path-scoped advice.
+        let body = (1..=220).map(|i| format!("- Rule {}", i)).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.join("CLAUDE.md"), body).unwrap();
+        let s = scan(&dir.to_string_lossy());
+        let claude = s["instruction_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "CLAUDE.md")
+            .unwrap();
+        assert_eq!(claude["lines"].as_u64(), Some(220));
+        assert_eq!(claude["over_200_lines"].as_bool(), Some(true));
+        assert_eq!(claude["heavy"].as_bool(), Some(true));
+        assert!(claude["advice"].as_str().unwrap().contains(".claude/rules/*.md"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

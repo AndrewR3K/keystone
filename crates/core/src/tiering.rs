@@ -197,19 +197,72 @@ pub struct Route {
     pub note: String,
 }
 
-/// Context size (tokens) under which a mid-thread model change costs little.
+/// Context size (tokens) under which a mid-thread model or effort change costs little.
 pub const SWITCH_FREE_CTX: i64 = 20_000;
+
+/// True when changing top-level reasoning effort mid-thread invalidates the provider's prompt cache.
+///
+/// Only direct Claude Code on Claude 5.5 / Fable 5+ supports cache-preserving effort changes;
+/// Gemini (`thinking_level`), OpenAI/Codex (`reasoning.effort`), Antigravity, Copilot, OpenRouter,
+/// and older Claude models all re-bill the entire cached prefix when effort changes.
+pub fn effort_change_breaks_cache(seat_id: &str, model: &str) -> bool {
+    if seat_id != "claude" {
+        return true;
+    }
+    let m = model.to_ascii_lowercase();
+    let cache_safe_claude = m.contains("5-5")
+        || m.contains("5.5")
+        || m.contains("fable-5")
+        || m.contains("fable 5")
+        || m.contains("mythos-5")
+        || m.contains("mythos 5");
+    !cache_safe_claude
+}
 
 /// Decide the model and reasoning effort for the next turn of a thread on Smart Tier.
 pub fn route(store: &Store, seat: &Seat, prompt: &str, current_model: &str, ctx_tokens: i64) -> Route {
+    route_with_effort(store, seat, prompt, current_model, "", ctx_tokens)
+}
+
+/// Decide model + reasoning effort while protecting warm prompt caches from mid-thread model
+/// OR effort flips once context exceeds `SWITCH_FREE_CTX`.
+pub fn route_with_effort(
+    store: &Store,
+    seat: &Seat,
+    prompt: &str,
+    current_model: &str,
+    current_effort: &str,
+    ctx_tokens: i64,
+) -> Route {
     let d = classify(prompt);
     let wanted = model_for(store, seat, &d.tier).unwrap_or_default();
     let eff = effort_for(store, seat, &d.tier);
+    let prev_eff = normalize_effort(current_effort);
     if current_model.is_empty() || ctx_tokens <= 0 {
         return Route { tier: d.tier, model: wanted, effort: eff, reasons: d.reasons, held: false, note: String::new() };
     }
     let cur_tier = tier_of_model(seat, current_model);
-    if rank(&d.tier) == rank(&cur_tier) || wanted == current_model {
+    let keep_sticky_effort = ctx_tokens > SWITCH_FREE_CTX
+        && !prev_eff.is_empty()
+        && prev_eff != eff
+        && effort_change_breaks_cache(&seat.id, current_model);
+
+    if rank(&d.tier) == rank(&cur_tier) || (wanted == current_model && rank(&d.tier) <= rank(&cur_tier)) {
+        if keep_sticky_effort {
+            return Route {
+                tier: cur_tier,
+                model: current_model.to_string(),
+                effort: prev_eff.clone(),
+                reasons: d.reasons,
+                held: true,
+                note: format!(
+                    "Keeping effort at {} on {} to protect {} cached tokens.",
+                    prev_eff,
+                    current_model,
+                    crate::util::fmt_tokens(ctx_tokens)
+                ),
+            };
+        }
         return Route { tier: cur_tier, model: current_model.to_string(), effort: eff, reasons: d.reasons, held: false, note: String::new() };
     }
     if rank(&d.tier) > rank(&cur_tier) {
@@ -234,17 +287,28 @@ pub fn route(store: &Store, seat: &Seat, prompt: &str, current_model: &str, ctx_
             note: format!("Stepped down from {}. Context is still small, so the switch is nearly free.", current_model),
         };
     }
-    Route {
-        tier: cur_tier,
-        model: current_model.to_string(),
-        effort: eff,
-        reasons: d.reasons,
-        held: true,
-        note: format!(
+    let final_eff = if keep_sticky_effort { prev_eff } else { eff };
+    let note = if keep_sticky_effort {
+        format!(
+            "This looks routine, but switching model or effort now would discard {} cached tokens. Staying on {} ({} effort); start a fresh thread to run it lighter.",
+            crate::util::fmt_tokens(ctx_tokens),
+            current_model,
+            final_eff
+        )
+    } else {
+        format!(
             "This looks routine, but switching models now would discard {} cached tokens. Staying on {}; start a fresh thread to run it on a lighter model.",
             crate::util::fmt_tokens(ctx_tokens),
             current_model
-        ),
+        )
+    };
+    Route {
+        tier: cur_tier,
+        model: current_model.to_string(),
+        effort: final_eff,
+        reasons: d.reasons,
+        held: true,
+        note,
     }
 }
 
@@ -280,5 +344,31 @@ mod tests {
         let r = route(&store, &seat, "Investigate deadlock race condition in architecture", "", 0);
         assert_eq!(r.tier, "deep");
         assert_eq!(r.effort, "max");
+    }
+
+    #[test]
+    fn smart_tier_holds_effort_sticky_when_effort_flip_breaks_cache() {
+        let store = Store::open_memory().unwrap();
+        let mut codex = Seat::default();
+        codex.id = "codex".into();
+
+        // Above 20k ctx on Codex, routine prompt must keep BOTH model AND effort sticky to avoid cache invalidation.
+        let r_codex = route_with_effort(&store, &codex, "fix the typo in README", "gpt-6.3-astra", "high", 45_000);
+        assert!(r_codex.held);
+        assert_eq!(r_codex.model, "gpt-6.3-astra");
+        assert_eq!(r_codex.effort, "high");
+
+        // On direct Claude 5.5, effort changes are cache-safe so effort can still step down while model stays held.
+        let mut claude = Seat::default();
+        claude.id = "claude".into();
+        let r_claude55 = route_with_effort(&store, &claude, "fix the typo in README", "claude-opus-5-5", "high", 45_000);
+        assert!(r_claude55.held);
+        assert_eq!(r_claude55.model, "claude-opus-5-5");
+        assert_eq!(r_claude55.effort, "low");
+
+        // On older Claude (4.6), effort change still breaks cache -> stays sticky.
+        let r_claude46 = route_with_effort(&store, &claude, "fix the typo in README", "claude-opus-4-6", "high", 45_000);
+        assert!(r_claude46.held);
+        assert_eq!(r_claude46.effort, "high");
     }
 }

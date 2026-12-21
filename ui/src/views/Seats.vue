@@ -362,6 +362,13 @@ async function saveBudget() {
 const lean = computed(() => settingBool('claude.lean', false))
 const autoCompact = computed(() => settingBool('budget.auto_compact', true))
 const toolsDefer = computed(() => settingBool('tools.defer', true))
+const claudeDisableFastMode = computed(() => settingBool('claude.disable_fast_mode', true))
+const claudeCacheTtl = computed(() => setting('claude.cache_ttl', 'auto') || 'auto')
+const claudeCacheTtlOptions = [
+  { value: 'auto', label: 'Auto (CLI default)', hint: '1h on Claude subscriptions, 5m on API keys' },
+  { value: '1h', label: '1 hour (recommended for API keys)', hint: 'Avoids cache re-writes after 5–60 min pauses' },
+  { value: '5m', label: '5 minutes (rapid back-to-back)', hint: 'Lower write rate (1.25× vs 2×) when turns never pause' },
+]
 async function setLean(on: boolean) {
   await saveSettings({ 'claude.lean': on })
   toast(on ? 'Lean mode is on for new Claude Code turns' : 'Lean mode is off', 'success', { duration: 2200 })
@@ -373,6 +380,14 @@ async function setAutoCompact(on: boolean) {
 async function setToolsDefer(on: boolean) {
   await saveSettings({ 'tools.defer': on })
   toast(on ? 'Tool deferral enabled (lazy-loads specialized schemas on demand)' : 'Tool deferral off (all tool schemas loaded upfront)', 'success', { duration: 2200 })
+}
+async function setClaudeDisableFastMode(on: boolean) {
+  await saveSettings({ 'claude.disable_fast_mode': on })
+  toast(on ? 'Claude Fast Mode blocked (protects against 2× surcharge)' : 'Claude Fast Mode allowed (uses 2× pricing when enabled)', 'success', { duration: 2200 })
+}
+async function setClaudeCacheTtl(val: string) {
+  await saveSettings({ 'claude.cache_ttl': val })
+  toast(`Claude prompt cache TTL set to ${val === 'auto' ? 'Auto' : val}`, 'success', { duration: 2000 })
 }
 
 // ---- image generation (shared across UI, MCP & all agent CLIs) ---------------------------
@@ -504,6 +519,11 @@ const predictStatus = ref<PredictStatus | null>(null)
 const predictModelDraft = ref('')
 const predictResetting = ref(false)
 const predictEnabled = computed(() => setting('predict.enabled', 'true') !== 'false')
+const autoResumeEnabled = computed(() => setting('runner.auto_resume', 'true') !== 'false')
+async function setAutoResume(on: boolean) {
+  await saveSettings({ 'runner.auto_resume': on })
+  toast(on ? 'Interrupted runs will auto-resume after a restart or crash' : 'Auto-resume after restart disabled', 'success', { duration: 2200 })
+}
 const predictProvider = computed(() => setting('predict.provider', 'auto') || 'auto')
 
 const predictProviderOptions = computed(() => {
@@ -2031,7 +2051,7 @@ function openDockedBrowser() {
                   <div class="s-row">
                     <div class="s-row-info">
                       <label class="s-row-title" for="b-ctx">Auto-compact threshold</label>
-                      <p class="small muted">Context token level that triggers automatic in-place compaction (and marks the orange wedge on the thread meter).</p>
+                      <p class="small muted">Context token level that triggers automatic in-place compaction (and automatically caps lower before 2×–5× model surcharge cliffs like Haiku 5.5 at 90k or OpenAI at 250k).</p>
                     </div>
                     <div class="s-row-ctrl">
                       <input
@@ -2065,6 +2085,32 @@ function openDockedBrowser() {
                         @keydown.enter="($event.target as HTMLInputElement).blur()"
                       />
                       <span class="small faint">turns</span>
+                    </div>
+                  </div>
+
+                  <label class="s-row s-row-switch s-row-click">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Block Claude Fast Mode (avoid 2× surcharge)</span>
+                      <p class="small muted">Sets <code>CLAUDE_CODE_DISABLE_FAST_MODE=1</code> so Claude Code cannot toggle 2× Fast Mode pricing or force a full cache rewrite at fast-tier rates.</p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input class="switch" type="checkbox" role="switch" :checked="claudeDisableFastMode" @change="setClaudeDisableFastMode(($event.target as HTMLInputElement).checked)" />
+                    </div>
+                  </label>
+
+                  <div class="s-row">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Claude prompt cache TTL</span>
+                      <p class="small muted">Controls <code>CLAUDE_CODE_PROMPT_CACHE_TTL</code>. Use <strong>1 hour</strong> on API keys when you pause more than 5 minutes between turns to avoid paying full cache re-writes.</p>
+                    </div>
+                    <div class="s-row-ctrl s-picker-ctrl">
+                      <Picker
+                        :model-value="claudeCacheTtl"
+                        label="Claude prompt cache TTL"
+                        heading="Prompt cache TTL"
+                        :options="claudeCacheTtlOptions"
+                        @update:model-value="setClaudeCacheTtl"
+                      />
                     </div>
                   </div>
 
@@ -3810,6 +3856,22 @@ function openDockedBrowser() {
                         role="switch"
                         :checked="state.power.keep_display"
                         @change="setPowerFlag('keep_display', ($event.target as HTMLInputElement).checked)"
+                      />
+                    </div>
+                  </label>
+
+                  <label class="s-row s-row-switch s-row-click">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Auto-resume interrupted runs</span>
+                      <p class="small muted">If Keystone restarts or crashes mid-turn, automatically pick up where the agent left off without repeating completed work (and preserve queued follow-ups).</p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input
+                        class="switch"
+                        type="checkbox"
+                        role="switch"
+                        :checked="autoResumeEnabled"
+                        @change="setAutoResume(($event.target as HTMLInputElement).checked)"
                       />
                     </div>
                   </label>

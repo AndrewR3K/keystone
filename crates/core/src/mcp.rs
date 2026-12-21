@@ -702,7 +702,7 @@ fn core_tools() -> Value {
                     "files": { "type": "string", "description": "Comma-separated repo-relative file paths this note describes (enables automatic git staleness detection)" },
                     "pinned": { "type": "boolean", "description": "Pin so this note is always recalled on turn 0 within budget" },
                     "ttl_days": { "type": "integer", "description": "Optional expiration in days (default 7 for working notes, 0 = never)" },
-                    "global": { "type": "boolean", "description": "Save to personal global memory instead of current project" }
+                    "global": { "type": "boolean", "description": "ONLY set true for universal cross-project developer preferences, OS quirks, or general workflow rules (never file-anchored or project-specific decisions)" }
                 },
                 "required": ["title", "body"]
             }
@@ -845,8 +845,14 @@ fn core_tools() -> Value {
     ])
 }
 
-/// The Keystone project whose folder contains the current directory, if any.
+/// The Keystone project whose folder contains the current directory (or KEYSTONE_PROJECT_ID), if any.
 fn project_scope(eng: &Engine) -> Option<String> {
+    if let Ok(pid) = std::env::var("KEYSTONE_PROJECT_ID") {
+        let clean = pid.trim();
+        if !clean.is_empty() && eng.store.get_project(clean).is_some() {
+            return Some(clean.to_string());
+        }
+    }
     let cwd = std::env::current_dir().ok()?.to_string_lossy().to_lowercase();
     eng.store
         .list_projects()
@@ -854,6 +860,21 @@ fn project_scope(eng: &Engine) -> Option<String> {
         .filter(|p| cwd.starts_with(&p.path.to_lowercase()))
         .max_by_key(|p| p.path.len())
         .map(|p| p.id)
+}
+
+/// Best default memory scope for MCP tool calls: current registered project, else active `thread:<id>`
+/// from `KEYSTONE_THREAD_ID`, else `None`.
+fn default_memory_scope(eng: &Engine) -> Option<String> {
+    if let Some(pid) = project_scope(eng) {
+        return Some(pid);
+    }
+    if let Ok(tid) = std::env::var("KEYSTONE_THREAD_ID") {
+        let clean = tid.trim();
+        if !clean.is_empty() {
+            return Some(memory::thread_scope(clean));
+        }
+    }
+    None
 }
 
 fn text_block(t: String) -> Vec<Value> {
@@ -1052,7 +1073,7 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
         "read_symbol" => Ok(text_block(outline::read_symbol(&s("path"), &s("symbol"))?)),
         "read_lines" => Ok(text_block(outline::read_lines(&s("path"), n("start"), n("end"))?)),
         "memory_search" => {
-            let scope = project_scope(eng);
+            let scope = default_memory_scope(eng);
             let proj_path = scope.as_deref().and_then(|id| eng.store.get_project(id)).map(|p| p.path);
             let kind_filter = s("kind").trim().to_lowercase();
             let file_filter = s("file").trim().replace('\\', "/").to_lowercase();
@@ -1091,7 +1112,7 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
             Ok(text_block(out))
         }
         "memory_list" => {
-            let scope = project_scope(eng);
+            let scope = default_memory_scope(eng);
             let proj_path = scope.as_deref().and_then(|id| eng.store.get_project(id)).map(|p| p.path);
             let kind_filter = s("kind").trim().to_lowercase();
             let stale_only = args.get("stale_only").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1133,37 +1154,62 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
             if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
                 return Err("Refused to save note containing secret/token material.".into());
             }
-            let force_global = args.get("global").and_then(|v| v.as_bool()).unwrap_or(false);
-            let proj_id = if force_global { None } else { project_scope(eng) };
-            let scope = proj_id.clone().unwrap_or_else(|| "global".into());
+            let files = s("files");
+            let want_global = args.get("global").and_then(|v| v.as_bool()).unwrap_or(false);
+            let def_scope = default_memory_scope(eng);
+            let mut demoted_global = false;
+            let scope = if want_global && memory::is_valid_global_memory(&title, &body, &files) {
+                "global".to_string()
+            } else if let Some(sc) = def_scope {
+                if want_global {
+                    demoted_global = true;
+                }
+                sc
+            } else if memory::is_valid_global_memory(&title, &body, &files) {
+                "global".to_string()
+            } else {
+                return Err(
+                    "Global memory is reserved for universal cross-project developer preferences and machine/workflow rules (no file paths or project-specific specs). Run inside a registered Keystone project or thread.".into()
+                );
+            };
+            let proj_id = if scope != "global" && !memory::is_thread_scope(&scope) {
+                Some(scope.as_str())
+            } else {
+                None
+            };
             let git_sha = proj_id
-                .as_deref()
                 .and_then(|id| eng.store.get_project(id))
                 .and_then(|p| git::head_info(&p.path))
                 .map(|(sha, _)| sha)
                 .unwrap_or_default();
             let ttl_days = args.get("ttl_days").and_then(|v| v.as_i64()).unwrap_or(0);
             let expires_at = if ttl_days > 0 { now_ms() + ttl_days.min(365) * 86_400_000 } else { 0 };
+            let source_thread = memory::thread_id_from_scope(&scope).unwrap_or("").to_string();
             let (m, merged) = memory::upsert_dedup(
                 &eng.store,
                 &MemoryInput {
-                    scope,
+                    scope: scope.clone(),
                     kind: s("kind"),
                     title,
                     body,
                     tags: s("tags"),
                     pinned: args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false),
-                    files: s("files"),
+                    files: if scope == "global" { String::new() } else { files },
                     git_sha,
                     confidence: Some(1.0),
                     expires_at,
-                    source_thread: String::new(),
+                    source_thread,
                 },
             )?;
-            Ok(text_block(if merged {
-                format!("Updated existing similar note #{} ({}).", m.id, m.title)
+            let suffix = if demoted_global {
+                format!(" (saved in {} scope — global is reserved for universal cross-project rules)", m.scope)
             } else {
-                format!("Saved {} note #{} ({}).", m.kind, m.id, m.title)
+                String::new()
+            };
+            Ok(text_block(if merged {
+                format!("Updated existing similar note #{} ({}).{}", m.id, m.title, suffix)
+            } else {
+                format!("Saved {} note #{} ({}).{}", m.kind, m.id, m.title, suffix)
             }))
         }
         "memory_update" => {

@@ -101,6 +101,7 @@ impl Engine {
     pub fn open_at(data_dir: PathBuf) -> Result<Arc<Engine>, String> {
         let _ = std::fs::create_dir_all(&data_dir);
         let store = store::Store::open(&data_dir.join("keystone.db"))?;
+        let _ = store.audit_and_rescope_global_memories();
         Ok(Arc::new(Engine {
             store,
             hub: runner::Hub::default(),

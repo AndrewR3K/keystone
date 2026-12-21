@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::git;
 use crate::memory::{
-    evaluate_freshness, jaccard, looks_like_secret, merge_csv, merge_tags, parse_files, token_set, upsert_dedup,
+    evaluate_freshness, is_valid_global_memory, jaccard, looks_like_secret, merge_csv, merge_tags, parse_files,
+    thread_scope, token_set, upsert_dedup,
 };
 use crate::store::{normalize_csv_paths, normalize_memory_kind, Memory, MemoryInput, ReflectionRun, Store};
 use crate::util::{now_ms, truncate};
@@ -81,13 +82,21 @@ pub struct HygieneStats {
     pub memories_scanned: i64,
     pub expired_count: i64,
     pub merged_count: i64,
+    pub rescoped_count: i64,
     pub stale_count: i64,
     pub actions: Vec<Value>,
 }
 
-/// Phase 1: Deterministic zero-token hygiene (TTL expiry + high-similarity dedup + staleness scan).
+/// Phase 1: Deterministic zero-token hygiene (TTL expiry + global scope audit + high-similarity dedup + staleness scan).
 pub fn run_hygiene(store: &Store, scope: &str, project_path: Option<&str>) -> HygieneStats {
     let mut stats = HygieneStats::default();
+
+    // 0) Audit global memories so project-specific / file-anchored notes never linger in `global`.
+    if scope == "all" || scope.is_empty() || scope == "global" {
+        let (moved, rescope_actions) = store.audit_and_rescope_global_memories();
+        stats.rescoped_count += moved;
+        stats.actions.extend(rescope_actions);
+    }
 
     // 1) Expire working memories past TTL
     for m in store.expire_working_memories() {
@@ -206,15 +215,15 @@ pub fn run_hygiene_now(eng: &Engine, scope: &str, trigger: &str) -> Result<Refle
     };
     let run_id = eng.store.start_reflection(clean_scope, trigger, "local", "deterministic")?;
     let h = run_hygiene(&eng.store, clean_scope, project_path.as_deref());
-    let summary = if h.expired_count == 0 && h.merged_count == 0 {
+    let summary = if h.expired_count == 0 && h.merged_count == 0 && h.rescoped_count == 0 {
         format!(
-            "Checked {} active notes ({} flagged stale); no duplicates or expired working notes found.",
+            "Checked {} active notes ({} flagged stale); no duplicates, misplaced global notes, or expired working notes found.",
             h.memories_scanned, h.stale_count
         )
     } else {
         format!(
-            "Hygiene complete: expired {} working notes, merged {} duplicates ({} notes flagged stale).",
-            h.expired_count, h.merged_count, h.stale_count
+            "Hygiene complete: re-scoped {} misplaced global notes, expired {} working notes, merged {} duplicates ({} flagged stale).",
+            h.rescoped_count, h.expired_count, h.merged_count, h.stale_count
         )
     };
     eng.store.finish_reflection(
@@ -314,6 +323,7 @@ pub fn thread_digest(store: &Store, thread_id: &str) -> String {
 
 fn build_dream_prompt(
     scope_name: &str,
+    is_global_pass: bool,
     head_sha: &str,
     branch: &str,
     recent_commits: &[String],
@@ -324,10 +334,10 @@ fn build_dream_prompt(
     let mut p = String::new();
     p.push_str(
         "You are Keystone's Memory Reflection & Consolidation engine (\"Dreaming\").\n\
-         Your job is to keep project memory crisp, accurate, deduplicated, and free of stale context.\n\
+         Your job is to keep memory crisp, strictly scoped, deduplicated, and free of stale context.\n\
          Do NOT use any tools. Return ONLY a single valid JSON object (no markdown prose outside JSON).\n\n",
     );
-    p.push_str(&format!("Workspace: {} (branch: {}, HEAD: {})\n", scope_name, branch, head_sha));
+    p.push_str(&format!("Scope: {} (branch: {}, HEAD: {})\n", scope_name, branch, head_sha));
     if !recent_commits.is_empty() {
         p.push_str("Recent commits:\n");
         for c in recent_commits.iter().take(10) {
@@ -346,7 +356,7 @@ fn build_dream_prompt(
             if m.pinned {
                 meta.push_str("·pinned");
             }
-            meta.push_str(&format!(", uses:{}, freshness:{}", m.uses, f.state));
+            meta.push_str(&format!(", scope:{}, uses:{}, freshness:{}", m.scope, m.uses, f.state));
             if !m.files.is_empty() {
                 meta.push_str(&format!(", files:{}", m.files));
             }
@@ -380,22 +390,33 @@ fn build_dream_prompt(
         }
     }
 
-    p.push_str(
+    let scope_rule = if is_global_pass {
+        "2. STRICT SCOPING (CRITICAL): These are standalone chats without a registered project folder.\n\
+         - For ANY topic-specific, product-specific, hardware, game, app, or file-anchored decision/spec/architecture, you MUST set `\"scope\": \"thread\"` and `\"source_thread\": \"<exact thread id from ### Thread ...>\"`.\n\
+         - ONLY set `\"scope\": \"global\"` (and `\"files\": \"\"`) for genuinely universal developer preferences, machine/OS quirks, or general workflow rules that help agents on EVERY unrelated project (e.g. 'Use npm.cmd on Windows PowerShell', 'Follow the agreed plan without re-planning', 'Prefer concise replies'). NEVER put project names, hardware specs, or source file paths in `global`.\n"
+    } else {
+        "2. STRICT SCOPING (CRITICAL):\n\
+         - Default `\"scope\": \"project\"` for all repo architecture, stack, files, specs, and project gotchas.\n\
+         - ONLY set `\"scope\": \"global\"` (with `\"files\": \"\"`) if the user explicitly expressed a universal cross-project developer preference, machine/OS quirk, or workflow rule helpful on EVERY unrelated project. NEVER put project-specific decisions or file paths in `global`.\n"
+    };
+
+    p.push_str(&format!(
         "## Rules\n\
-         1. CREATE a memory for every genuinely durable fact worth preserving across future turns, model switches, or sessions: locked-in tech stacks/frameworks (e.g. Three.js vs OpenSCAD), concrete user-answered specs/constraints (dimensions, hardware, budget/free-vs-paid, preferences), already-built artifacts/paths, architecture invariants, non-obvious gotchas, build/test quirks, or rejected approaches (NEVER ephemeral progress, NEVER secrets/tokens).\n\
-         2. MERGE overlapping or redundant active memories into one crisp canonical note.\n\
-         3. For STALE memories: if recent commits clearly invalidate them or anchored files were deleted, ARCHIVE or UPDATE them; if still valid, VERIFY them.\n\
-         4. Keep each memory concise (1–3 concrete sentences, 1 topic per note). Max 6 creates. Use `kind: \"invariant\"` + `pinned: true` for locked-in workspace stack choices and fixed project specs.\n\
-         5. Output strict JSON with this exact schema:\n\
-         {\n\
+         1. CREATE a memory for every genuinely durable fact worth preserving across future turns, model switches, or sessions: locked-in tech stacks/frameworks, concrete user-answered specs/constraints (dimensions, hardware, budget/free-vs-paid, preferences), already-built artifacts/paths, architecture invariants, non-obvious gotchas, build/test quirks, or rejected approaches (NEVER ephemeral progress, NEVER secrets/tokens).\n\
+         {scope_rule}\
+         3. MERGE overlapping or redundant active memories (within the same scope) into one crisp canonical note.\n\
+         4. For STALE memories: if recent commits clearly invalidate them or anchored files were deleted, ARCHIVE or UPDATE them; if still valid, VERIFY them.\n\
+         5. Keep each memory concise (1–3 concrete sentences, 1 topic per note). Max 6 creates. Use `kind: \"invariant\"` + `pinned: true` for locked-in stack choices and fixed specs (when project/thread scoped) or universal hard user rules.\n\
+         6. Output strict JSON with this exact schema:\n\
+         {{\n\
            \"summary\": \"1-2 sentence overview of what was consolidated\",\n\
-           \"create\": [{ \"kind\": \"invariant|decision|gotcha|working|note\", \"title\": \"...\", \"body\": \"...\", \"files\": \"a/b.ts\", \"tags\": \"tag1 tag2\", \"pinned\": false, \"reason\": \"...\" }],\n\
-           \"update\": [{ \"id\": 12, \"title\": \"...\", \"body\": \"...\", \"kind\": \"decision\", \"files\": \"...\", \"tags\": \"...\", \"pinned\": false, \"reason\": \"...\" }],\n\
-           \"merge\": [{ \"keep_id\": 5, \"drop_ids\": [8, 9], \"title\": \"...\", \"body\": \"...\", \"files\": \"...\", \"tags\": \"...\", \"reason\": \"...\" }],\n\
-           \"archive\": [{ \"id\": 14, \"reason\": \"...\" }],\n\
-           \"verify\": [{ \"id\": 3, \"reason\": \"...\" }]\n\
-         }\n",
-    );
+           \"create\": [{{ \"scope\": \"project|thread|global\", \"source_thread\": \"t_...\", \"kind\": \"invariant|decision|gotcha|working|note\", \"title\": \"...\", \"body\": \"...\", \"files\": \"a/b.ts\", \"tags\": \"tag1 tag2\", \"pinned\": false, \"reason\": \"...\" }}],\n\
+           \"update\": [{{ \"id\": 12, \"title\": \"...\", \"body\": \"...\", \"kind\": \"decision\", \"files\": \"...\", \"tags\": \"...\", \"pinned\": false, \"reason\": \"...\" }}],\n\
+           \"merge\": [{{ \"keep_id\": 5, \"drop_ids\": [8, 9], \"title\": \"...\", \"body\": \"...\", \"files\": \"...\", \"tags\": \"...\", \"reason\": \"...\" }}],\n\
+           \"archive\": [{{ \"id\": 14, \"reason\": \"...\" }}],\n\
+           \"verify\": [{{ \"id\": 3, \"reason\": \"...\" }}]\n\
+         }}\n"
+    ));
     truncate(&p, 24_000)
 }
 
@@ -433,7 +454,7 @@ fn extract_json_object(raw: &str) -> Option<Value> {
 fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_only: bool) -> Result<ReflectionRun, String> {
     let project = if scope != "global" { eng.store.get_project(scope) } else { None };
     let project_path = project.as_ref().map(|p| p.path.clone());
-    let scope_name = project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Personal (global)".into());
+    let scope_name = project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Global & standalone threads".into());
     let (head_sha, branch) = project_path
         .as_deref()
         .and_then(git::head_info)
@@ -446,15 +467,15 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
     let h = run_hygiene(&eng.store, scope, project_path.as_deref());
     let mut actions = h.actions;
     let mut created_count = 0i64;
-    let mut updated_count = 0i64;
+    let mut updated_count = h.rescoped_count;
     let mut merged_count = h.merged_count;
     let mut archived_count = h.expired_count;
     let mut verified_count = 0i64;
 
     if hygiene_only {
         let summary = format!(
-            "Hygiene complete: scanned {} notes, expired {}, merged {} duplicates ({} flagged stale).",
-            h.memories_scanned, h.expired_count, h.merged_count, h.stale_count
+            "Hygiene complete: scanned {} notes, re-scoped {} misplaced global notes, expired {}, merged {} duplicates ({} flagged stale).",
+            h.memories_scanned, h.rescoped_count, h.expired_count, h.merged_count, h.stale_count
         );
         return eng.store.finish_reflection(
             run_id,
@@ -464,7 +485,7 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
             0,
             h.memories_scanned,
             0,
-            0,
+            updated_count,
             merged_count,
             archived_count,
             0,
@@ -473,17 +494,35 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
         );
     }
 
-    // Gather fresh active notes + unreflected threads
-    let active_memories: Vec<Memory> = eng
+    // Gather unreflected threads + active memories in this scope (for global passes, include existing
+    // `thread:<tid>` memories of the unreflected threads so Dream merges/updates instead of duplicating!)
+    let unreflected = eng.store.list_unreflected_threads(Some(scope), 2, 6);
+    let threads_scanned = unreflected.len() as i64;
+    let mut active_memories: Vec<Memory> = eng
         .store
         .list_memories_filtered(Some(scope), false)
         .into_iter()
         .filter(|m| m.scope == scope)
         .collect();
-    let unreflected = eng.store.list_unreflected_threads(Some(scope), 2, 6);
-    let threads_scanned = unreflected.len() as i64;
+    if scope == "global" {
+        let mut seen_ids: HashSet<i64> = active_memories.iter().map(|m| m.id).collect();
+        for t in &unreflected {
+            let ts = thread_scope(&t.id);
+            for m in eng.store.list_memories_filtered(Some(&ts), false) {
+                if m.scope == ts && seen_ids.insert(m.id) {
+                    active_memories.push(m);
+                }
+            }
+        }
+    }
 
-    if unreflected.is_empty() && h.stale_count == 0 && active_memories.len() <= 3 && h.merged_count == 0 && h.expired_count == 0 {
+    if unreflected.is_empty()
+        && h.stale_count == 0
+        && active_memories.len() <= 3
+        && h.merged_count == 0
+        && h.expired_count == 0
+        && h.rescoped_count == 0
+    {
         return eng.store.finish_reflection(
             run_id,
             "noop",
@@ -535,6 +574,7 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
     let recent_commits = project_path.as_deref().map(|p| git::recent_commits(p, 10)).unwrap_or_default();
     let prompt = build_dream_prompt(
         &scope_name,
+        scope == "global",
         if head_sha.is_empty() { "n/a" } else { &head_sha },
         if branch.is_empty() { "n/a" } else { &branch },
         &recent_commits,
@@ -589,7 +629,7 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
 
     let valid_ids: HashSet<i64> = active_memories.iter().map(|m| m.id).collect();
 
-    // Apply CREATE
+    // Apply CREATE with strict Global vs. Project vs. Thread scoping enforcement
     if let Some(arr) = plan.get("create").and_then(|v| v.as_array()) {
         for item in arr.iter().take(6) {
             let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -597,33 +637,79 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
             if title.len() < 3 || body.len() < 10 || looks_like_secret(title) || looks_like_secret(body) {
                 continue;
             }
-            let mut kind = normalize_memory_kind(item.get("kind").and_then(|v| v.as_str()).unwrap_or("decision")).to_string();
+            let kind = normalize_memory_kind(item.get("kind").and_then(|v| v.as_str()).unwrap_or("decision")).to_string();
             let files = normalize_csv_paths(item.get("files").and_then(|v| v.as_str()).unwrap_or(""));
             let tags = item.get("tags").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            let mut pinned = item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) || kind == "invariant";
-            if scope == "global" {
-                // Keep unscoped `No workspace` memories searchable via FTS + file anchors without
-                // auto-pinning them into unrelated registered projects.
-                pinned = false;
-                if kind == "invariant" {
-                    kind = "decision".into();
+            let pinned = item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) || kind == "invariant";
+            let req_scope = item.get("scope").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+            let req_thread = item.get("source_thread").and_then(|v| v.as_str()).unwrap_or("").trim();
+
+            let allow_global = req_scope == "global" && is_valid_global_memory(title, body, &files);
+            let (target_scope, source_thread) = if allow_global {
+                ("global".to_string(), String::new())
+            } else if scope != "global" {
+                let st = if !req_thread.is_empty() && unreflected.iter().any(|t| t.id == req_thread) {
+                    req_thread.to_string()
+                } else {
+                    String::new()
+                };
+                (scope.to_string(), st)
+            } else {
+                // Standalone ("No workspace") dream pass: route topic/project/file notes into `thread:<id>`
+                // so they stay isolated to that conversation and NEVER pollute global memory!
+                let matched_tid: Option<String> = if !req_thread.is_empty() && unreflected.iter().any(|t| t.id == req_thread) {
+                    Some(req_thread.to_string())
+                } else if unreflected.len() == 1 {
+                    Some(unreflected[0].id.clone())
+                } else if !digests.is_empty() {
+                    let item_toks = token_set(&format!("{} {} {} {}", title, body, tags, files));
+                    let item_files = parse_files(&files);
+                    digests
+                        .iter()
+                        .map(|(tid, ttitle, ttouched, tdig)| {
+                            let dtoks = token_set(&format!("{} {} {}", ttitle, ttouched, tdig));
+                            let mut sc = item_toks.intersection(&dtoks).count();
+                            let tfiles = parse_files(ttouched);
+                            for f in &item_files {
+                                if tfiles.iter().any(|tf| tf.eq_ignore_ascii_case(f)) {
+                                    sc += 6;
+                                }
+                            }
+                            (tid, sc)
+                        })
+                        .max_by_key(|(_, sc)| *sc)
+                        .filter(|(_, sc)| *sc > 0)
+                        .map(|(tid, _)| tid.clone())
+                } else {
+                    None
+                };
+                match matched_tid {
+                    Some(tid) => (thread_scope(&tid), tid),
+                    None => {
+                        // No matching thread AND not a valid cross-project global rule — skip rather than polluting global.
+                        if !is_valid_global_memory(title, body, &files) {
+                            continue;
+                        }
+                        ("global".to_string(), String::new())
+                    }
                 }
-            }
+            };
+
             let reason = item.get("reason").and_then(|v| v.as_str()).unwrap_or("Distilled during reflection");
             if let Ok((mem, was_merged)) = upsert_dedup(
                 &eng.store,
                 &MemoryInput {
-                    scope: scope.to_string(),
+                    scope: target_scope.clone(),
                     kind,
                     title: title.to_string(),
                     body: body.to_string(),
                     tags,
                     pinned,
-                    files,
-                    git_sha: head_sha.clone(),
+                    files: if target_scope == "global" { String::new() } else { files },
+                    git_sha: if target_scope == "global" { String::new() } else { head_sha.clone() },
                     confidence: Some(0.95),
                     expires_at: 0,
-                    source_thread: String::new(),
+                    source_thread,
                 },
             ) {
                 if was_merged {
@@ -634,6 +720,7 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
                 actions.push(json!({
                     "op": if was_merged { "update" } else { "create" },
                     "id": mem.id,
+                    "scope": mem.scope,
                     "title": mem.title,
                     "reason": reason
                 }));
