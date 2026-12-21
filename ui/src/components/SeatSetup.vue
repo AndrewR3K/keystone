@@ -42,13 +42,17 @@ const STARTERS = [
 ]
 
 const HINTS: Record<string, string> = {
+  'claude:install': 'Installs Claude Code automatically. When it finishes, click Sign in.',
   'claude:login': 'Your browser opens to sign in to Claude. If it gives you a code, paste it into the terminal below.',
+  'codex:install': 'Installs Node.js (if needed) and Codex CLI automatically. When it finishes, click Sign in.',
   'codex:login': 'Your browser opens to sign in with ChatGPT. This step finishes by itself when you are done there.',
   'codex:login-device': 'Open the link shown below on any device and enter the one-time code.',
   'antigravity:install': 'Runs Google Antigravity CLI\'s official installer from antigravity.google. When it finishes, click Sign in.',
   'antigravity:login': 'Your browser opens to sign in with Google (or Workspace / enterprise SSO) for the Antigravity CLI.',
   'antigravity:login-device': 'Open the link shown below in any browser and paste the authorization code back into the terminal.',
+  'gemini:install': 'Installs Node.js (if needed) and Gemini CLI automatically. When it finishes, click Sign in.',
   'gemini:login': 'This is Gemini\'s own first screen. Choose how to sign in with the arrow keys and Enter. With "Sign in with Google" you finish in your browser, and Keystone closes this terminal once you are signed in.',
+  'copilot:install': 'Installs Node.js (if needed) and GitHub Copilot CLI automatically. When it finishes, click Sign in.',
   'copilot:login': 'Your browser opens to sign in with GitHub. Answer any prompt in the terminal below to finish.',
   'copilot:open': 'This is the Copilot CLI itself. Type /user to see the account, /logout to sign out, /exit to leave.',
   'ollama:install': "Runs Ollama's own installer. Your system may ask for permission.",
@@ -169,11 +173,24 @@ async function run(action: string, model = '', opts: { skipConfirm?: boolean } =
     if (!ok) return
   }
   if (action === 'install' && !opts.skipConfirm) {
-    const srcHost = props.seatId === 'antigravity' ? 'antigravity.google' : 'ollama.com'
+    const cmd = seat.value.install.command || ''
+    const srcHost = cmd.includes('claude.ai')
+      ? 'claude.ai'
+      : cmd.includes('antigravity.google')
+        ? 'antigravity.google'
+        : cmd.includes('ollama.com')
+          ? 'ollama.com'
+          : cmd.includes('brew install')
+            ? 'Homebrew and npmjs.com'
+            : cmd.includes('fnm.vercel.app')
+              ? 'fnm.vercel.app, nodejs.org, and npmjs.com'
+              : cmd.includes('winget install')
+                ? 'winget (OpenJS.NodeJS.LTS) and npmjs.com'
+                : 'npmjs.com'
     const ok = await confirm({
       title: `Install ${seat.value.name}?`,
-      body: `Keystone will run ${seat.value.name}'s official installer on your computer. It downloads from ${srcHost} and installs ${seat.value.name} for every app that uses it, not only Keystone.`,
-      code: seat.value.install.command,
+      body: `Keystone will run the official installer on your computer. It downloads from ${srcHost} and installs ${seat.value.name} for every app that uses it, not only Keystone.`,
+      code: cmd,
       confirmLabel: 'Install',
     })
     if (!ok) return

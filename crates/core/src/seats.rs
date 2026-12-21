@@ -318,11 +318,21 @@ fn decorate(mut seat: Seat, store: &Store, npm: Option<&Path>) -> Seat {
     seat.install.command = format!("npm install -g {}", pkg);
     seat.uninstall.command = format!("npm uninstall -g {}", pkg);
     if npm.is_none() {
-        let why = "Needs Node.js, which provides npm. Install Node.js from nodejs.org, then check again.";
-        seat.install.reason = why.into();
-        seat.uninstall.reason = why.into();
+        // Still offer automated guided-terminal setup even when Node.js/npm isn't installed yet
+        // (native installer for Claude Code; Homebrew/fnm/winget Node LTS + npm for the rest).
+        seat.install.available = !seat.installed;
+        seat.install.command = crate::setup::bootstrap_install_command(&seat.id, pkg);
+        if !seat.installed {
+            seat.actions = vec!["install".into()];
+        }
+        if seat.installed && !npm_managed(Path::new(&seat.path), pkg) {
+            seat.uninstall.reason = format!("This copy of {} wasn't installed with npm, so Keystone leaves it alone. Remove it with whatever installed it.", seat.name);
+        } else {
+            seat.uninstall.reason = "Needs Node.js (npm) to remove this copy.".into();
+        }
         return seat;
     }
+    seat.actions.retain(|a| a != "install");
     seat.install.available = !seat.installed;
     if seat.installed {
         if npm_managed(Path::new(&seat.path), pkg) {
@@ -866,7 +876,7 @@ pub fn ollama_base(store: &Store) -> String {
 }
 
 fn detect_ollama(store: &Store) -> Seat {
-    let path = which("ollama");
+    let path = find_tool("ollama");
     let base = ollama_base(store);
     let mut models = vec![];
     let mut note = String::new();
@@ -1118,7 +1128,7 @@ fn detect_antigravity(store: &Store) -> Seat {
 }
 
 fn detect_tool(id: &str, name: &str, bin: &str, vendor: &str, hint: &str) -> Seat {
-    let path = which(bin);
+    let path = find_tool(bin);
     let version = path.as_deref().map(version_of).unwrap_or_default();
     Seat {
         id: id.into(),
@@ -1185,7 +1195,7 @@ pub fn detect_all(store: &Store) -> Vec<Seat> {
         let e = s.spawn(|| detect_ollama(store));
         let g = s.spawn(|| detect_tool("git", "Git", "git", "Git", "git-scm.com"));
         let h = s.spawn(|| detect_tool("gh", "GitHub CLI", "gh", "GitHub", "cli.github.com"));
-        let npm = which("npm");
+        let npm = find_tool("npm");
         vec![a, b, agy, c, i, or, e, g, h]
             .into_iter()
             .filter_map(|j| j.join().ok())

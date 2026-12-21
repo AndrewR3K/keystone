@@ -191,6 +191,12 @@ fn tool_dirs() -> Vec<PathBuf> {
             dirs.push(home.join("Library").join("pnpm"));
             dirs.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"));
             dirs.push(PathBuf::from("/Applications/Ollama.app/Contents/Resources"));
+            dirs.push(home.join("Library/Application Support/fnm"));
+            if let Ok(rd) = std::fs::read_dir(home.join("Library/Application Support/fnm/node-versions")) {
+                let mut versions: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("installation/bin")).filter(|p| p.is_dir()).collect();
+                versions.sort();
+                dirs.extend(versions.into_iter().rev());
+            }
         }
         // nvm keeps one folder per Node version; take the newest that has a bin folder.
         if let Ok(rd) = std::fs::read_dir(home.join(".nvm").join("versions").join("node")) {
@@ -198,7 +204,8 @@ fn tool_dirs() -> Vec<PathBuf> {
             versions.sort();
             dirs.extend(versions.into_iter().rev());
         }
-        // fnm on macOS/Linux
+        // fnm on macOS/Linux (and custom ~/.local/share/fnm installs)
+        dirs.push(home.join(".local/share/fnm"));
         if let Ok(rd) = std::fs::read_dir(home.join(".local/share/fnm/node-versions")) {
             let mut versions: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("installation/bin")).filter(|p| p.is_dir()).collect();
             versions.sort();
@@ -255,9 +262,13 @@ pub fn uuid_v4() -> String {
 /// Build a cached enriched PATH once and apply it to child commands.
 #[cfg(not(windows))]
 pub fn enriched_path_os() -> Option<std::ffi::OsString> {
-    use std::sync::OnceLock;
-    static PATH_CACHE: OnceLock<std::ffi::OsString> = OnceLock::new();
-    let val = PATH_CACHE.get_or_init(|| {
+    use std::sync::{Mutex, OnceLock};
+    // Short TTL cache so tools installed while Keystone is running (Homebrew, fnm, Claude, etc.)
+    // become usable immediately without restarting the app.
+    static PATH_CACHE: OnceLock<Mutex<(std::time::Instant, std::ffi::OsString)>> = OnceLock::new();
+    let cell = PATH_CACHE.get_or_init(|| Mutex::new((std::time::Instant::now() - Duration::from_secs(60), std::ffi::OsString::new())));
+    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.1.is_empty() || guard.0.elapsed() > Duration::from_secs(2) {
         let mut seen = std::collections::HashSet::<PathBuf>::new();
         let mut parts = Vec::<PathBuf>::new();
         let mut push_dir = |p: PathBuf| {
@@ -275,9 +286,10 @@ pub fn enriched_path_os() -> Option<std::ffi::OsString> {
                 push_dir(d);
             }
         }
-        std::env::join_paths(parts).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
-    });
-    Some(val.clone())
+        guard.1 = std::env::join_paths(parts).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default());
+        guard.0 = std::time::Instant::now();
+    }
+    Some(guard.1.clone())
 }
 
 #[cfg(windows)]

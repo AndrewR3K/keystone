@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::seats::{npm_package, Seat};
-use crate::util::{command, find_tool, kill_tree, now_ms, which};
+use crate::util::{command, find_tool, kill_tree, now_ms};
 use crate::Engine;
 
 const LOG_MAX: usize = 16_000;
@@ -103,6 +103,20 @@ fn clean(line: &str) -> String {
 /// Returns whether it exited successfully. Killed, with its children, after `timeout`.
 pub fn run_logged(program: &Path, args: &[&str], timeout: Duration, on_line: impl Fn(&str) + Send + Sync + 'static) -> Result<bool, String> {
     let mut cmd = command(program);
+    // Ensure sibling binaries (e.g. `node` beside `npm` under nvm/fnm/Homebrew) are always on PATH.
+    if let Some(dir) = program.parent() {
+        let cur = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, v)| v.map(|x| x.to_os_string()))
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let mut parts = vec![dir.to_path_buf()];
+        parts.extend(std::env::split_paths(&cur));
+        if let Ok(joined) = std::env::join_paths(parts) {
+            cmd.env("PATH", joined);
+        }
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -167,7 +181,7 @@ pub fn start(eng: &Arc<Engine>, seat_id: &str, action: &str) -> Result<Job, Stri
         let fallback = if action == "install" { format!("{} is already installed.", seat.name) } else { format!("{} isn't installed.", seat.name) };
         return Err(if setup.reason.is_empty() { fallback } else { setup.reason.clone() });
     }
-    let npm = which("npm").ok_or("npm isn't on PATH. Install Node.js from nodejs.org, then check again.")?;
+    let npm = find_tool("npm").ok_or("npm isn't installed yet. Use the Set up wizard to install Node.js automatically.")?;
     if action == "uninstall" && !eng.hub.running_ids().is_empty() {
         return Err("A thread is still running. Stop it first, then remove the CLI.".into());
     }
@@ -228,6 +242,8 @@ pub const OLLAMA_INSTALL_WINDOWS: &str = "irm https://ollama.com/install.ps1 | i
 pub const OLLAMA_INSTALL_UNIX: &str = "curl -fsSL https://ollama.com/install.sh | sh";
 pub const ANTIGRAVITY_INSTALL_WINDOWS: &str = "irm https://antigravity.google/cli/install.ps1 | iex";
 pub const ANTIGRAVITY_INSTALL_UNIX: &str = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
+pub const CLAUDE_INSTALL_WINDOWS: &str = "irm https://claude.ai/install.ps1 | iex";
+pub const CLAUDE_INSTALL_UNIX: &str = "curl -fsSL https://claude.ai/install.sh | bash";
 
 pub fn ollama_install_command() -> &'static str {
     if cfg!(windows) {
@@ -245,6 +261,26 @@ pub fn antigravity_install_command() -> &'static str {
     }
 }
 
+/// Automated install command when `npm` isn't available yet (used inside the guided setup terminal).
+pub fn bootstrap_install_command(seat_id: &str, pkg: &str) -> String {
+    if seat_id == "claude" {
+        return if cfg!(windows) { CLAUDE_INSTALL_WINDOWS } else { CLAUDE_INSTALL_UNIX }.to_string();
+    }
+    if cfg!(windows) {
+        format!(
+            "winget install --id OpenJS.NodeJS.LTS -e --accept-package-agreements --accept-source-agreements; $env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH','User') + ';C:\\Program Files\\nodejs'; npm install -g {}",
+            pkg
+        )
+    } else if find_tool("brew").is_some() {
+        format!("brew install node && npm install -g {}", pkg)
+    } else {
+        format!(
+            "export FNM_DIR=\"$HOME/.local/share/fnm\" && curl -fsSL https://fnm.vercel.app/install | bash -s -- --install-dir \"$FNM_DIR\" --skip-shell --force-install && export PATH=\"$FNM_DIR:$PATH\" && eval \"$(\"$FNM_DIR/fnm\" env --shell bash)\" && fnm install --lts && npm install -g {}",
+            pkg
+        )
+    }
+}
+
 /// Which terminal actions a seat offers right now.
 pub fn actions_for(seat: &Seat) -> Vec<String> {
     let list: &[&str] = match (seat.id.as_str(), seat.installed) {
@@ -252,6 +288,7 @@ pub fn actions_for(seat: &Seat) -> Vec<String> {
         ("ollama", true) => &["start", "pull", "test"],
         ("antigravity", false) => &["install"],
         ("antigravity", true) => &["login", "login-device", "logout", "test"],
+        ("claude" | "codex" | "gemini" | "copilot", false) => &["install"],
         (_, false) => &[],
         ("claude", true) => &["login", "logout", "test"],
         ("codex", true) => &["login", "login-device", "logout", "test"],
@@ -282,21 +319,30 @@ pub fn terminal_command(seat: &Seat, action: &str, model: &str) -> Result<TermCm
     if !actions_for(seat).iter().any(|a| a == action) || action == "start" {
         return Err(format!("{} doesn't have that setup step.", seat.name));
     }
-    if (seat.id == "ollama" || seat.id == "antigravity") && action == "install" {
+    if (seat.id == "ollama" || seat.id == "antigravity" || npm_package(&seat.id).is_some()) && action == "install" {
         let (win_cmd, unix_cmd) = if seat.id == "antigravity" {
-            (ANTIGRAVITY_INSTALL_WINDOWS, ANTIGRAVITY_INSTALL_UNIX)
+            (ANTIGRAVITY_INSTALL_WINDOWS.to_string(), ANTIGRAVITY_INSTALL_UNIX.to_string())
+        } else if seat.id == "ollama" {
+            (OLLAMA_INSTALL_WINDOWS.to_string(), OLLAMA_INSTALL_UNIX.to_string())
+        } else if let Some(pkg) = npm_package(&seat.id) {
+            let cmd = if find_tool("npm").is_some() {
+                format!("npm install -g {}", pkg)
+            } else {
+                bootstrap_install_command(&seat.id, pkg)
+            };
+            (cmd.clone(), cmd)
         } else {
-            (OLLAMA_INSTALL_WINDOWS, OLLAMA_INSTALL_UNIX)
+            return Err("No automated installer for this seat.".into());
         };
         return Ok(if cfg!(windows) {
             let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
             TermCmd {
                 program: Path::new(&sys).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"),
-                args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", win_cmd].iter().map(|s| s.to_string()).collect(),
-                display: win_cmd.into(),
+                args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &win_cmd].iter().map(|s| s.to_string()).collect(),
+                display: win_cmd,
             }
         } else {
-            TermCmd { program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), unix_cmd.into()], display: unix_cmd.into() }
+            TermCmd { program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), unix_cmd.clone()], display: unix_cmd }
         });
     }
     let bin = match seat.id.as_str() {
@@ -513,7 +559,12 @@ mod term_tests {
         assert_eq!(terminal_command(&seat("antigravity", true), "login-device", "").unwrap().display, "agy login --no-browser");
         assert_eq!(terminal_command(&seat("antigravity", true), "logout", "").unwrap().display, "agy logout");
         assert_eq!(terminal_command(&seat("antigravity", true), "test", "").unwrap().args, ["-p", TEST_PROMPT, "--output-format", "text"]);
-        // Nothing to run for a missing CLI, an unknown step, or another seat's step.
+        // Every CLI seat supports automated install even when npm is missing.
+        for id in ["claude", "codex", "gemini", "copilot", "antigravity", "ollama"] {
+            let cmd = terminal_command(&seat(id, false), "install", "").unwrap();
+            assert!(!cmd.display.trim().is_empty(), "empty install command for {}", id);
+        }
+        // Nothing to run for a missing CLI login, an unknown step, or another seat's step.
         assert!(terminal_command(&seat("claude", false), "login", "").is_err());
         assert!(terminal_command(&seat("claude", true), "rm -rf", "").is_err());
         assert!(terminal_command(&seat("gemini", true), "logout", "").is_err());
