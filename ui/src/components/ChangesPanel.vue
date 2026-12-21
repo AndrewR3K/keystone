@@ -13,6 +13,16 @@ const gitLoading = ref(false)
 const diffFile = ref('')
 const diffText = ref('')
 const diffLoading = ref(false)
+interface DiffComment {
+  id: string
+  file: string
+  line: number
+  snippet: string
+  body: string
+}
+const diffComments = ref<DiffComment[]>([])
+const commentLineKey = ref('')
+const commentDraft = ref('')
 
 async function loadGit() {
   if (!project.value) {
@@ -104,17 +114,6 @@ const diffLines = computed<DiffLine[]>(() => {
     return { key: `${diffFile.value}:${idx}`, text: l, cls: '', lineNo: n, commentable: n !== null }
   })
 })
-
-interface DiffComment {
-  id: string
-  file: string
-  line: number
-  snippet: string
-  body: string
-}
-const diffComments = ref<DiffComment[]>([])
-const commentLineKey = ref('')
-const commentDraft = ref('')
 
 function startLineComment(l: DiffLine) {
   if (!l.commentable || !l.lineNo) return

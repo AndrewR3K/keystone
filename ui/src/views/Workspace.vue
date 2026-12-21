@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, qs } from '../api'
 import { state, project, projectById, usableSeats, seatById, selectProject, selectThread, startNewChat, pinProject, loadThreads, patchThread, hiddenThreads, reveal, go, openSettings, setting, saveSettings, EFFORT_LABEL, EFFORT_HINT, seatSupportsEffort, effortLevelsForSeat, PERMISSION_MODES, normalizePermissionMode, resolveApproval, type ApprovalRequest, type PermissionMode, type Project, type Thread } from '../store'
-import { toast, undoable, confirm, openMenu, copyText, act, onAct, overlays, openProjectPicker, kbd, panels, setCodeChat, toggleWsChanges, toggleWsSide, formatCodeRef, type CodeContextClip, type MenuItem } from '../ui'
+import { toast, undoable, confirm, openMenu, copyText, act, onAct, overlays, openProjectPicker, kbd, layoutPrefs, panels, setCodeChat, toggleWsChanges, toggleWsSide, updateLayoutPrefs, formatCodeRef, type CodeContextClip, type MenuItem } from '../ui'
 import { activeTab } from '../editor'
 import { tokens, money, duration, ago, shortModel, TIER_LABEL, MODE_LABEL } from '../format'
 import {
@@ -57,6 +57,29 @@ const atBottom = ref(true)
 const stopping = ref(false)
 const liveThoughts = ref(localStorage.getItem('ks.live_thoughts') !== '0')
 const livePhase = ref<{ label: string; detail: string; ts: number } | null>(null)
+// Interactive pending approval requests & follow-up queue for the active thread (declared before openThread's immediate watcher).
+const pendingApprovals = ref<ApprovalRequest[]>([])
+const activeApproval = computed<ApprovalRequest | null>(() => pendingApprovals.value[0] || null)
+const apprBusy = ref(false)
+const apprShowDenyNote = ref(false)
+const apprDenyNote = ref('')
+const apprAnswers = reactive<Record<string, string>>({})
+interface Attachment {
+  id: string
+  name: string
+  kind: string
+  mime: string
+  size: number
+  path: string
+  url: string
+}
+interface QueuedItem {
+  id: string
+  text: string
+  attachments?: Attachment[]
+}
+const queued = ref<QueuedItem[]>([])
+const queueing = ref(false)
 type ActivityView = 'compact' | 'expanded' | 'clean'
 const savedActivityView = localStorage.getItem('ks.activity_view')
 const activityView = ref<ActivityView>(
@@ -90,6 +113,7 @@ const ACTIVITY_VIEW_META: Record<ActivityView, { label: string; short: string; d
 function setActivityView(mode: ActivityView) {
   activityView.value = mode
   localStorage.setItem('ks.activity_view', mode)
+  updateLayoutPrefs({ activityView: mode })
   for (const k of Object.keys(groupOpenOverrides)) delete groupOpenOverrides[k]
   if (mode === 'clean') {
     for (const it of items.value) {
@@ -130,6 +154,7 @@ function activityViewMenu(e: MouseEvent) {
 function toggleLiveThoughts() {
   liveThoughts.value = !liveThoughts.value
   localStorage.setItem('ks.live_thoughts', liveThoughts.value ? '1' : '0')
+  updateLayoutPrefs({ liveThoughts: liveThoughts.value })
   // Immediately apply to any actively streaming thought in the current turn.
   for (const it of items.value) {
     if (it.kind === 'thinking' && it.streaming && !it.userToggled) {
@@ -870,13 +895,6 @@ const draft = reactive({
   effort: localStorage.getItem('ks.effort') || '',
   mode: localStorage.getItem('ks.mode') ? normalizePermissionMode(localStorage.getItem('ks.mode')) : ('' as string),
 })
-// Interactive pending approval requests for the active thread.
-const pendingApprovals = ref<ApprovalRequest[]>([])
-const activeApproval = computed<ApprovalRequest | null>(() => pendingApprovals.value[0] || null)
-const apprBusy = ref(false)
-const apprShowDenyNote = ref(false)
-const apprDenyNote = ref('')
-const apprAnswers = reactive<Record<string, string>>({})
 const permPopoverOpen = ref(false)
 
 function closePermPopoverOnOutside(e: MouseEvent) {
@@ -935,24 +953,8 @@ const sending = ref(false)
 const input = ref<HTMLTextAreaElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const dragOver = ref(false)
-interface Attachment {
-  id: string
-  name: string
-  kind: string
-  mime: string
-  size: number
-  path: string
-  url: string
-}
 const attachments = ref<Attachment[]>([])
 const uploading = ref(false)
-interface QueuedItem {
-  id: string
-  text: string
-  attachments?: Attachment[]
-}
-const queued = ref<QueuedItem[]>([])
-const queueing = ref(false)
 
 async function removeQueued(qid: string) {
   if (!state.threadId) return
@@ -1132,6 +1134,7 @@ async function setSeat(id: string) {
   draft.seat = id
   draft.model = 'auto'
   localStorage.setItem('ks.seat', id)
+  updateLayoutPrefs({ defaultSeat: id, defaultModel: 'auto' })
   if (thread.value && thread.value.seat !== id) {
     await patch({ seat: id, model: 'auto' })
   }
@@ -1139,18 +1142,35 @@ async function setSeat(id: string) {
 async function setModel(id: string) {
   draft.model = id
   localStorage.setItem('ks.model', id)
+  updateLayoutPrefs({ defaultModel: id })
   if (thread.value) await patch({ model: id })
 }
 async function setEffort(id: string) {
   draft.effort = id
   localStorage.setItem('ks.effort', id)
+  updateLayoutPrefs({ defaultEffort: id })
   if (thread.value) await patch({ effort: id })
 }
 async function setMode(id: string) {
   draft.mode = id
   localStorage.setItem('ks.mode', id)
+  updateLayoutPrefs({ defaultMode: id })
   if (thread.value) await patch({ mode: id })
 }
+
+// Keep composer defaults & reading view synced when SQLite `ui.layout` hydrates on boot.
+watch(
+  () => [layoutPrefs.activityView, layoutPrefs.liveThoughts, layoutPrefs.defaultSeat, layoutPrefs.defaultModel, layoutPrefs.defaultEffort, layoutPrefs.defaultMode] as const,
+  ([av, lt, ds, dm, de, dmode]) => {
+    if (av && av !== activityView.value) activityView.value = av
+    if (typeof lt === 'boolean' && lt !== liveThoughts.value) liveThoughts.value = lt
+    if (ds && !draft.seat) draft.seat = ds
+    if (dm && draft.model === 'auto' && dm !== 'auto') draft.model = dm
+    if (de && !draft.effort) draft.effort = de
+    if (dmode && !draft.mode) draft.mode = normalizePermissionMode(dmode)
+  },
+  { immediate: true },
+)
 async function patch(body: Record<string, unknown>) {
   if (!thread.value) return
   try {
@@ -1489,6 +1509,10 @@ watch([text, seatId, model, () => state.threadId], () => {
 function autosize() {
   const el = input.value
   if (!el) return
+  if (!el.value) {
+    el.style.height = ''
+    return
+  }
   el.style.height = 'auto'
   el.style.height = Math.min(el.scrollHeight, 260) + 'px'
 }
@@ -3892,8 +3916,8 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
               <textarea
                 ref="input"
                 v-model="text"
-                rows="1"
-                :placeholder="ghostSuffix ? '' : live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note / code snippet into this live voice session…' : running ? 'Queue a follow-up, or type /btw <question> for an instant side-answer…' : thread?.turns ? 'Reply or type / for commands (/btw, /goal, /grill-me, /craft, /schedule…)' : project ? 'Describe a task, or type / for skills (/craft, /goal, /grill-me, /babysit, /schedule)…' : 'Ask anything, type / for commands, or choose a workspace above…'"
+                :rows="isBlankCanvas ? 2 : 1"
+                :placeholder="ghostSuffix ? '' : live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note into this live voice session…' : running ? 'Queue a follow-up, or type /btw <question>…' : thread?.turns ? 'Reply or type / for commands…' : project ? 'Describe a task, or type / for skills…' : 'Ask anything, type / for commands, or choose a workspace…'"
                 aria-label="Message"
                 @keydown="onKey"
                 @paste="onPaste"
@@ -5512,6 +5536,7 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   z-index: 1;
   display: block;
   width: 100%;
+  min-height: 36px;
   border: 0;
   outline: 0;
   resize: none;
@@ -5520,6 +5545,9 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   line-height: 1.5;
   max-height: 260px;
   caret-color: var(--ink);
+}
+.center-blank .composer textarea {
+  min-height: 54px;
 }
 .ghost-layer {
   position: relative;
