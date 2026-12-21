@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "keystone"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "keystone-core",
  "serde_json",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "keystone-core"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ignore",
  "png",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "keystone-desktop"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "block2",

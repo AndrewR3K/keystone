@@ -1,5 +1,15 @@
 # Releasing & Signing Keystone (Windows & macOS)
 
+## 0. Automatic Releases on `main`
+
+Every push to `main` triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), builds Windows (`x86_64`), macOS (`aarch64` and `x86_64`), and Linux (`x86_64`), and publishes a GitHub Release tagged `v<version>` targeting that exact commit (without pushing bot commits back to `main`).
+
+Version resolution (`scripts/generate-update-manifest.mjs --next-version`):
+- **First release (no `v*` tags):** `0.1.0-rc.1`
+- **While on a prerelease series (e.g. `0.1.0-rc.1`):** increments the trailing prerelease counter (`0.1.0-rc.2`, `0.1.0-rc.3`, …)
+- **Once on a stable version (e.g. `0.1.0`):** bumps `major` on `BREAKING CHANGE:` / `!:`, `minor` on `feat:`, and `patch` on all other pushes
+- **Explicit promotion:** bump `Cargo.toml` to a higher SemVer (e.g. `0.1.0` or `1.0.0-rc.1`) before pushing, push a `v*` tag, or run **Release Keystone** via `workflow_dispatch`
+
 ## 1. Windows Code Signing (Microsoft Artifact Signing)
 
 Keystone reuses the same Microsoft Artifact Signing (Azure Trusted Signing) account and verified certificate profile configured for Scout IDE:

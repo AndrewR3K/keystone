@@ -2,6 +2,8 @@ name: Release Keystone
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -40,38 +42,68 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       channel: ${{ steps.meta.outputs.channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      prev_tag: ${{ steps.meta.outputs.prev_tag }}
       sign_windows: ${{ steps.meta.outputs.sign_windows }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Resolve release metadata
         id: meta
         shell: bash
         run: |
+          git fetch --tags --force
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             RAW="${{ inputs.version }}"
             CHANNEL="${{ inputs.channel }}"
             SIGN_WIN="${{ inputs.sign_windows }}"
-          else
+            VERSION="${RAW#v}"
+            VERSION="${VERSION#V}"
+            TAG="v${VERSION}"
+            if [ "$CHANNEL" = "beta" ] || [[ "$VERSION" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+            echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+            echo "prev_tag=" >> "$GITHUB_OUTPUT"
+            echo "sign_windows=${SIGN_WIN}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
             RAW="${GITHUB_REF_NAME}"
-            SIGN_WIN="true"
-            if [[ "$RAW" == *-* ]]; then
+            VERSION="${RAW#v}"
+            VERSION="${VERSION#V}"
+            TAG="v${VERSION}"
+            if [[ "$VERSION" == *-* ]]; then
               CHANNEL="beta"
+              PRERELEASE="true"
             else
               CHANNEL="stable"
+              PRERELEASE="false"
             fi
-          fi
-          VERSION="${RAW#v}"
-          VERSION="${VERSION#V}"
-          TAG="v${VERSION}"
-          if [ "$CHANNEL" = "beta" ] || [[ "$VERSION" == *-* ]]; then
-            PRERELEASE="true"
+            echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+            echo "prev_tag=" >> "$GITHUB_OUTPUT"
+            echo "sign_windows=true" >> "$GITHUB_OUTPUT"
           else
-            PRERELEASE="false"
+            node scripts/generate-update-manifest.mjs \
+              --next-version \
+              --initial "0.1.0-rc.1" \
+              --ref "${GITHUB_SHA}" \
+              --github-output "$GITHUB_OUTPUT"
+            echo "sign_windows=true" >> "$GITHUB_OUTPUT"
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "sign_windows=${SIGN_WIN}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -235,6 +267,11 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!v}" ]; then
+              unset "$v"
+            fi
+          done
           cd desktop/src-tauri
           npx --yes @tauri-apps/cli@2 bundle --bundles dmg,app --target "${{ matrix.target }}"
 
@@ -290,15 +327,18 @@ jobs:
         shell: bash
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
-          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)
+          PREV_TAG="${{ needs.prepare.outputs.prev_tag }}"
+          if [ -z "$PREV_TAG" ]; then
+            PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)
+          fi
           {
             echo "## Keystone ${TAG}"
             echo ""
             if [ -n "$PREV_TAG" ]; then
               echo "### Changes since ${PREV_TAG}"
-              git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges || true
+              git log "${PREV_TAG}..${GITHUB_SHA}" --pretty=format:"- %s (%h)" --no-merges || true
             else
-              git log -n 25 --pretty=format:"- %s (%h)" --no-merges || true
+              git log "${GITHUB_SHA}" -n 25 --pretty=format:"- %s (%h)" --no-merges || true
             fi
             echo ""
           } > RELEASE_NOTES.md
@@ -331,5 +371,5 @@ jobs:
             gh release upload "$TAG" release-artifacts/* --clobber
             gh release edit "$TAG" "${FLAGS[@]}"
           else
-            gh release create "$TAG" release-artifacts/* "${FLAGS[@]}"
+            gh release create "$TAG" release-artifacts/* --target "${GITHUB_SHA}" "${FLAGS[@]}"
           fi

@@ -19,6 +19,7 @@
  */
 
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -39,8 +40,14 @@ if (hasFlag('--help') || hasFlag('-h')) {
 
 Commands:
   --keygen                     Generate an Ed25519 keypair for GitHub Actions signing
-  --sync-version <semver>      Sync version into Cargo.toml and desktop/src-tauri/tauri.conf.json
+  --sync-version <semver>      Sync version into Cargo.toml, tauri.conf.json, and ui/package.json
+  --next-version               Compute next semver release version from git tags & commits
   --version <semver>           Build latest.json + SHA256SUMS.txt from --artifacts dir
+
+Next-version options:
+  --initial <semver>           Initial version when no v* tags exist (default: 0.1.0-rc.1)
+  --ref <git-ref>              Target git commit/ref (default: HEAD)
+  --github-output <path>       Write version, tag, channel, prerelease, prev_tag outputs to file
 
 Manifest options:
   --version <semver>           Release version (e.g. 0.2.0 or v0.2.0-beta.1)
@@ -80,12 +87,160 @@ if (hasFlag('--keygen')) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Sync version into Cargo.toml + tauri.conf.json
+// 2. Sync version into Cargo.toml + tauri.conf.json + ui/package.json
 // ---------------------------------------------------------------------------
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function parseSemver(raw) {
+  const clean = String(raw || '').trim().replace(/^[vV]/, '');
+  const m = clean.match(SEMVER_RE);
+  if (!m) return null;
+  const pre = m[4] ? m[4].split('.') : [];
+  return {
+    raw: clean,
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre,
+  };
+}
+
+function compareSemver(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (!a.pre.length && !b.pre.length) return 0;
+  if (!a.pre.length) return 1;
+  if (!b.pre.length) return -1;
+  const len = Math.max(a.pre.length, b.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ai = a.pre[i];
+    const bi = b.pre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const diff = Number(ai) - Number(bi);
+      if (diff !== 0) return diff;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (ai !== bi) {
+      return ai < bi ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+function bumpSemver(base, commits) {
+  // While on a prerelease series (e.g. 0.1.0-rc.1), stay on that series and increment the trailing counter.
+  if (base.pre.length > 0) {
+    const nextPre = [...base.pre];
+    const last = nextPre[nextPre.length - 1];
+    if (/^\d+$/.test(last)) {
+      nextPre[nextPre.length - 1] = String(Number(last) + 1);
+    } else {
+      nextPre.push('1');
+    }
+    return `${base.major}.${base.minor}.${base.patch}-${nextPre.join('.')}`;
+  }
+  // For stable versions, derive SemVer bump from Conventional Commits (default: patch on every main push).
+  let bump = 'patch';
+  for (const msg of commits) {
+    const lines = msg.split(/\r?\n/);
+    const subject = (lines[0] || '').trim();
+    if (/^[a-z]+(?:\([^)]+\))?!:/.test(subject) || /^BREAKING[ -]CHANGE:/m.test(msg)) {
+      bump = 'major';
+      break;
+    }
+    if (/^feat(?:\([^)]+\))?:/.test(subject)) {
+      bump = 'minor';
+    }
+  }
+  if (bump === 'major') return `${base.major + 1}.0.0`;
+  if (bump === 'minor') return `${base.major}.${base.minor + 1}.0`;
+  return `${base.major}.${base.minor}.${base.patch + 1}`;
+}
+
+function gitRun(gitArgs) {
+  return execFileSync('git', gitArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function readCargoWorkspaceVersion() {
+  const cargoPath = path.resolve('Cargo.toml');
+  if (!fs.existsSync(cargoPath)) return null;
+  const raw = fs.readFileSync(cargoPath, 'utf8');
+  const m = raw.match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m);
+  return m ? parseSemver(m[1]) : null;
+}
+
+if (hasFlag('--next-version')) {
+  const ref = getOpt('--ref', 'HEAD');
+  const initialRaw = getOpt('--initial', '0.1.0-rc.1').replace(/^[vV]/, '');
+  const initial = parseSemver(initialRaw);
+  if (!initial) {
+    console.error(`Invalid --initial semver version: ${initialRaw}`);
+    process.exit(1);
+  }
+
+  const allTagLines = gitRun(['tag', '-l', 'v*']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const parsedTags = allTagLines
+    .map((tag) => ({ tag, ver: parseSemver(tag) }))
+    .filter((x) => x.ver !== null)
+    .sort((a, b) => compareSemver(b.ver, a.ver));
+
+  const headTags = gitRun(['tag', '--points-at', ref, '-l', 'v*']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const existingHeadTag = headTags
+    .map((tag) => ({ tag, ver: parseSemver(tag) }))
+    .filter((x) => x.ver !== null)
+    .sort((a, b) => compareSemver(b.ver, a.ver))[0];
+
+  let version;
+  let prevTag = '';
+  if (existingHeadTag) {
+    version = existingHeadTag.ver.raw;
+    const prev = parsedTags.find((t) => t.tag !== existingHeadTag.tag);
+    prevTag = prev ? prev.tag : '';
+  } else if (parsedTags.length === 0) {
+    const cargoVer = readCargoWorkspaceVersion();
+    version = cargoVer && compareSemver(cargoVer, initial) >= 0 ? cargoVer.raw : initial.raw;
+  } else {
+    const latest = parsedTags[0];
+    prevTag = latest.tag;
+    const cargoVer = readCargoWorkspaceVersion();
+    if (cargoVer && compareSemver(cargoVer, latest.ver) > 0) {
+      version = cargoVer.raw;
+    } else {
+      const logOut = gitRun(['log', `${latest.tag}..${ref}`, '--format=%B%x1e', '--no-merges']);
+      const commits = logOut.split('\x1e').map((s) => s.trim()).filter(Boolean);
+      version = bumpSemver(latest.ver, commits);
+    }
+  }
+
+  const tag = `v${version}`;
+  const isPre = version.includes('-');
+  const channel = isPre ? 'beta' : 'stable';
+  const prerelease = isPre ? 'true' : 'false';
+
+  const ghOut = getOpt('--github-output');
+  if (ghOut) {
+    const lines = [
+      `version=${version}`,
+      `tag=${tag}`,
+      `channel=${channel}`,
+      `prerelease=${prerelease}`,
+      `prev_tag=${prevTag}`,
+    ].join('\n') + '\n';
+    fs.appendFileSync(ghOut, lines, 'utf8');
+  }
+  console.log(JSON.stringify({ version, tag, channel, prerelease: isPre, prev_tag: prevTag }));
+  process.exit(0);
+}
+
 const syncVer = getOpt('--sync-version');
 if (syncVer) {
   const clean = syncVer.trim().replace(/^[vV]/, '');
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(clean)) {
+  if (!SEMVER_RE.test(clean)) {
     console.error(`Invalid semver version: ${syncVer}`);
     process.exit(1);
   }
@@ -110,6 +265,13 @@ if (syncVer) {
     cfg.version = clean;
     fs.writeFileSync(tauriPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
     console.log(`Synced desktop/src-tauri/tauri.conf.json -> ${clean}`);
+  }
+  const uiPkgPath = path.resolve('ui/package.json');
+  if (fs.existsSync(uiPkgPath)) {
+    const pkg = JSON.parse(fs.readFileSync(uiPkgPath, 'utf8'));
+    pkg.version = clean;
+    fs.writeFileSync(uiPkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+    console.log(`Synced ui/package.json -> ${clean}`);
   }
   process.exit(0);
 }
@@ -219,7 +381,16 @@ for (const name of files) {
       platforms[platform].kind = kind;
       if (signature) platforms[platform].signature = signature;
     }
-  } else if (lc.startsWith('keystone')) {
+  } else if (
+    lc.startsWith('keystone') &&
+    !lc.endsWith('.dmg') &&
+    !lc.endsWith('.app') &&
+    !lc.endsWith('.zip') &&
+    !lc.endsWith('.tar.gz') &&
+    !lc.endsWith('.deb') &&
+    !lc.endsWith('.rpm') &&
+    !lc.endsWith('.appimage')
+  ) {
     platforms[platform].cli_url = url;
     platforms[platform].cli_sha256 = sha256;
     if (signature) platforms[platform].cli_signature = signature;
