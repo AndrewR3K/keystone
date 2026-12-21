@@ -1290,7 +1290,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  box-shadow: var(--shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.35));
+  box-shadow: var(--shadow-lg);
 }
 .sugg-row {
   display: grid;
@@ -1730,13 +1730,13 @@ onBeforeUnmount(() => {
   background: var(--surface);
   color: var(--ink);
   width: min(520px, 92vw);
-  box-shadow: var(--shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.45));
+  box-shadow: var(--shadow-lg);
 }
 .imp-dlg:modal {
   overscroll-behavior: contain;
 }
 .imp-dlg::backdrop {
-  background: rgba(8, 10, 14, 0.65);
+  background: var(--scrim);
   overflow: hidden;
   overscroll-behavior: contain;
 }

@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { api } from '../api'
 import { state, project, go, selectProject, reveal } from '../store'
-import { toast, confirm, openMenu, copyText, overlays } from '../ui'
+import { toast, confirm, openMenu, copyText, overlays, act } from '../ui'
 import { tokens } from '../format'
 import Icon from '../components/Icon.vue'
 import Picker from '../components/Picker.vue'
@@ -13,6 +13,19 @@ const applying = ref(false)
 const failed = ref('')
 const picked = ref<string[]>([])
 const openPreview = ref('')
+const showSecFindings = ref(false)
+
+const sec = computed(() => scan.value?.security || null)
+const secStatusLabel = computed(() => {
+  const st = sec.value?.status
+  if (st === 'critical') return 'Critical issues'
+  if (st === 'attention') return 'Needs attention'
+  return 'All clear'
+})
+function runDeepSecurityAudit() {
+  go('workspace')
+  setTimeout(() => act('composer:insert', '/security-audit '), 60)
+}
 
 async function run() {
   const p = project.value
@@ -34,7 +47,13 @@ async function run() {
 async function apply() {
   const p = project.value
   if (!p || !picked.value.length || applying.value) return
-  const files = [...new Set<string>(scan.value.actions.filter((a: any) => picked.value.includes(a.id)).map((a: any) => a.file))]
+  const files = [
+    ...new Set<string>(
+      scan.value.actions
+        .filter((a: any) => picked.value.includes(a.id))
+        .flatMap((a: any) => String(a.file || '').split(',').map((s: string) => s.trim().replace(/\s*\(.*\)$/, '')).filter(Boolean)),
+    ),
+  ]
   const ok = await confirm({
     title: `Write these files into ${p.name}?`,
     body: files.join('\n') + '\n\nExisting settings and anything outside Keystone\'s marked blocks are kept. Review the result in your git diff.',
@@ -84,9 +103,9 @@ const kindLabel: Record<string, string> = { lockfile: 'Lockfile', generated: 'Ge
     <div class="page-inner view-in">
       <div class="page-head">
         <div>
-          <h1>Repo diet</h1>
+          <h1>Repo diet &amp; security checkup</h1>
           <p>
-            Finds the files that waste agent context in this repository, then writes the guard rails each CLI actually honours. You review every change before it is written.
+            Finds files that waste agent context and checks for exposed <span class="mono">.env</span> files, private keys, leaked secrets, and risky repo hooks — then writes the guard rails each CLI honours.
           </p>
         </div>
         <div class="head-actions">
@@ -135,14 +154,90 @@ const kindLabel: Record<string, string> = { lockfile: 'Lockfile', generated: 'Ge
           </div>
         </div>
 
+        <section v-if="sec" class="panel sec-card" :class="sec.status">
+          <header class="sec-head">
+            <div class="sec-head-l">
+              <Icon :name="sec.status === 'clean' ? 'shield' : 'shield-alert'" :size="16" class="sec-ico" />
+              <div>
+                <div class="sec-title-row">
+                  <h2>Security checkup</h2>
+                  <span class="chip" :class="sec.status === 'clean' ? 'good' : sec.status === 'critical' ? 'bad' : 'warn'">
+                    {{ secStatusLabel }}
+                  </span>
+                </div>
+                <p class="small muted">
+                  Zero-token local scan for <span class="mono">.env</span> &amp; key read shields, <span class="mono">.gitignore</span> hygiene, hardcoded secrets, and suspicious repo hooks.
+                </p>
+              </div>
+            </div>
+            <button type="button" class="btn sm quiet" @click="runDeepSecurityAudit">
+              <Icon name="shield" :size="12" /> Deep /security-audit
+            </button>
+          </header>
+
+          <div class="sec-grid">
+            <div v-for="c in sec.checks" :key="c.id" class="sec-check" :class="c.status">
+              <div class="sec-check-top">
+                <span class="sec-dot" :class="c.status" aria-hidden="true"></span>
+                <strong>{{ c.label }}</strong>
+              </div>
+              <p class="small muted">{{ c.detail }}</p>
+            </div>
+          </div>
+
+          <div v-if="sec.sensitive_files?.length" class="sec-files small">
+            <Icon name="lock" :size="13" class="sec-lock-ic" />
+            <span class="muted">Sensitive files on disk:</span>
+            <div class="sec-file-chips">
+              <span
+                v-for="sf in sec.sensitive_files"
+                :key="sf"
+                class="chip mono"
+                :class="sec.tracked_sensitive_files?.includes(sf) ? 'bad' : sec.shields_done ? 'good' : 'warn'"
+                @contextmenu="pathMenu($event, sf)"
+              >
+                {{ sf }}
+              </span>
+            </div>
+          </div>
+
+          <div v-if="sec.findings?.length" class="sec-findings-wrap">
+            <button
+              type="button"
+              class="btn sm quiet sec-findings-toggle"
+              :aria-expanded="showSecFindings"
+              @click="showSecFindings = !showSecFindings"
+            >
+              <Icon name="warn" :size="12" />
+              <span>{{ sec.findings.length }} security {{ sec.findings.length === 1 ? 'finding' : 'findings' }} to review</span>
+              <Icon name="chevron" :size="13" class="twist" :class="{ open: showSecFindings }" />
+            </button>
+            <Transition name="fold">
+              <div v-if="showSecFindings" class="fold">
+                <div class="sec-findings">
+                  <div v-for="(f, fi) in sec.findings" :key="(f.id || 'f') + ':' + fi" class="sec-finding">
+                    <div class="sec-f-top">
+                      <span class="chip" :class="f.severity === 'critical' || f.severity === 'high' ? 'bad' : 'warn'">{{ f.severity }}</span>
+                      <strong>{{ f.title }}</strong>
+                      <span v-if="f.file" class="mono small faint truncate">{{ f.file }}{{ f.line ? ':' + f.line : '' }}</span>
+                    </div>
+                    <p v-if="f.remediation" class="small muted">{{ f.remediation }}</p>
+                  </div>
+                </div>
+              </div>
+            </Transition>
+          </div>
+        </section>
+
         <section class="block">
           <h2>Changes to apply</h2>
           <div class="actions-list">
-            <article v-for="a in scan.actions" :key="a.id" class="panel action" :class="{ done: a.done, on: picked.includes(a.id) }" @contextmenu="actionMenu($event, a)">
+            <article v-for="a in scan.actions" :key="a.id" class="panel action" :class="{ done: a.done, on: picked.includes(a.id), sec: a.category === 'security' }" @contextmenu="actionMenu($event, a)">
               <label class="check">
                 <input v-model="picked" type="checkbox" :value="a.id" :disabled="a.done" />
                 <span>
                   <strong>{{ a.title }}</strong>
+                  <span v-if="a.category === 'security'" class="chip accent"><Icon name="shield" :size="11" /> Security</span>
                   <span v-if="a.done" class="chip good"><Icon name="success" :size="12" /> In place</span>
                   <span v-else-if="a.optional" class="chip">Optional</span>
                 </span>
@@ -383,14 +478,150 @@ tbody tr:hover {
   align-items: center;
   font-size: 12.5px;
 }
+.sec-card {
+  margin-top: 16px;
+  padding: 15px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sec-card.critical {
+  border-color: color-mix(in srgb, var(--bad) 45%, var(--line));
+}
+.sec-card.attention {
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+}
+.sec-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.sec-head-l {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.sec-ico {
+  flex: none;
+  margin-top: 3px;
+  color: var(--good);
+}
+.sec-card.attention .sec-ico {
+  color: var(--warn);
+}
+.sec-card.critical .sec-ico {
+  color: var(--bad);
+}
+.sec-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sec-title-row h2 {
+  margin: 0;
+  font-size: 15px;
+}
+.sec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.sec-check {
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--sunken) 40%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sec-check.critical {
+  border-color: color-mix(in srgb, var(--bad) 38%, var(--line));
+}
+.sec-check.warn {
+  border-color: color-mix(in srgb, var(--warn) 34%, var(--line));
+}
+.sec-check-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+}
+.sec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--good);
+}
+.sec-dot.warn {
+  background: var(--warn);
+}
+.sec-dot.critical {
+  background: var(--bad);
+}
+.sec-files {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.sec-lock-ic {
+  color: var(--ink-2);
+  flex: none;
+}
+.sec-file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.sec-findings-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sec-findings-toggle {
+  align-self: flex-start;
+}
+.sec-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+.sec-finding {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sec-f-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
 @container page (inline-size < 840px) {
   .summary,
+  .sec-grid,
   .two {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 980px) {
   .summary,
+  .sec-grid,
   .two {
     grid-template-columns: minmax(0, 1fr);
   }

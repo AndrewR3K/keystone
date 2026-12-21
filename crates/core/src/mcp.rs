@@ -31,6 +31,8 @@ fn mcp_tool_category(name: &str) -> &'static str {
         "customize"
     } else if name.starts_with("automation_") {
         "automation"
+    } else if name.starts_with("security_") {
+        "security"
     } else {
         "other"
     }
@@ -795,6 +797,17 @@ fn core_tools() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "security_scan",
+            "description": "Run Keystone's deterministic local security scanner on the active workspace: leaked secrets, SAST patterns, untrusted repo hooks/prompt-injections/invisible Unicode, npm lifecycle scripts, GitHub Actions SHA pinning, and optional external CVE scanners (gitleaks, cargo-audit, npm audit, osv-scanner).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["full", "secrets", "trust", "deps"], "description": "Scan scope (default 'full')" },
+                    "run_external": { "type": "boolean", "description": "Also invoke installed local scanners like gitleaks/cargo-audit/npm-audit/osv-scanner (default false)" }
+                }
+            }
+        },
+        {
             "name": "design_system_scan",
             "description": "Scan the current project codebase to auto-learn its CSS variables, light/dark colors, Tailwind theme, fonts, radii, shadows, motion curves, stack, and reusable components. Set save=true to write/merge into editable DESIGN.md (preserving custom notes/principles/bans).",
             "inputSchema": {
@@ -929,9 +942,76 @@ fn json_block(v: &Value) -> Vec<Value> {
     text_block(serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
 }
 
+/// Ask Keystone's live ApprovalHub before executing high-impact MCP tools inside a managed thread.
+/// Fails closed if the server cannot be reached or denies permission.
+fn require_mcp_approval_if_in_thread(eng: &Engine, name: &str, args: &Value) -> Result<(), String> {
+    let api_url = std::env::var("KEYSTONE_API_URL").unwrap_or_default();
+    let thread_id = std::env::var("KEYSTONE_THREAD_ID").unwrap_or_default();
+    if api_url.trim().is_empty() || thread_id.trim().is_empty() {
+        return Ok(());
+    }
+    let mode = crate::approvals::normalize_mode(&std::env::var("KEYSTONE_MODE").unwrap_or_else(|_| "auto".into()));
+    if mode == "turbo" {
+        return Ok(());
+    }
+    let url = format!("{}/api/approvals/hook", api_url.trim_end_matches('/'));
+    let token = crate::security::read_agent_token(&eng.data_dir);
+    let payload = json!({
+        "thread_id": thread_id,
+        "project_id": project_scope(eng).unwrap_or_default(),
+        "seat": std::env::var("KEYSTONE_SEAT").unwrap_or_else(|_| "mcp".into()),
+        "mode": mode,
+        "tool_name": format!("mcp__keystone__{}", name),
+        "command": "",
+        "cwd": std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        "tool_input": args,
+    });
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(1860))
+        .build();
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if !token.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", token));
+    }
+    match req.send_json(payload) {
+        Ok(resp) => {
+            let val = resp.into_json::<Value>().map_err(|_| "Approval server returned invalid response (fail-closed).".to_string())?;
+            if val.get("allowed").and_then(|x| x.as_bool()).unwrap_or(false) {
+                Ok(())
+            } else {
+                let reason = val.get("reason").and_then(|x| x.as_str()).unwrap_or("Denied by user in Keystone.");
+                Err(reason.to_string())
+            }
+        }
+        Err(_) => Err("Blocked by Keystone security guard: could not verify MCP tool permission with Keystone server (fail-closed).".into()),
+    }
+}
+
 fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
     let s = |k: &str| args.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let n = |k: &str| args.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+
+    // Enforce thread permission mode inside Keystone MCP itself (blocks Plan-mode mutations and gates
+    // high-impact desktop, browser, and persistent hook/skill/automation tools via ApprovalHub).
+    let env_mode = crate::approvals::normalize_mode(&std::env::var("KEYSTONE_MODE").unwrap_or_else(|_| "auto".into()));
+    let is_mutating_desktop = matches!(
+        name,
+        "desktop_mouse" | "desktop_type" | "desktop_key" | "desktop_click_element" | "desktop_launch"
+    ) || (name == "desktop_windows" && s("action") != "list")
+        || (name == "desktop_clipboard" && s("action") == "write");
+    let is_mutating_browser = matches!(
+        name,
+        "browser_eval" | "browser_click" | "browser_type" | "browser_press" | "browser_upload" | "browser_select" | "browser_action"
+    );
+    let is_persistent_config = matches!(name, "hook_save" | "skill_save" | "rule_save" | "automation_create" | "design_system_save");
+    if env_mode == "plan" && (is_mutating_desktop || is_mutating_browser || is_persistent_config) {
+        return Err(format!("Blocked by Plan mode: `{}` is read-only protected. Switch Local Permissions to Request Review, Auto, or Turbo.", name));
+    }
+    if is_mutating_desktop || matches!(name, "browser_eval" | "browser_upload" | "hook_save" | "skill_save" | "rule_save" | "automation_create") {
+        require_mcp_approval_if_in_thread(eng, name, args)?;
+    }
+
     match name {
         "web_search" => {
             let mut params = args.clone();
@@ -956,7 +1036,8 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
             Ok(json_block(&res))
         }
         "browser_open" => {
-            let url = browser::normalize_http_url(&s("url"))?;
+            let api_url = browser::discover_api_url(&eng.data_dir);
+            let url = web::validate_browser_or_audit_url(Some(&eng.store), &api_url, &s("url"))?;
             let mut params = args.clone();
             if let Some(obj) = params.as_object_mut() {
                 obj.insert("url".into(), Value::String(url));
@@ -995,12 +1076,19 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
         "browser_wait" => Ok(json_block(&browser::call_remote(&eng.data_dir, "wait", args.clone())?)),
         "browser_emulate" => Ok(json_block(&browser::call_remote(&eng.data_dir, "emulate", args.clone())?)),
         "browser_tabs" => Ok(json_block(&browser::call_remote(&eng.data_dir, "tabs", json!({}))?)),
-        "browser_read" => Ok(json_block(&browser::call_remote(&eng.data_dir, "read", args.clone())?)),
+        "browser_read" => {
+            let res = browser::call_remote(&eng.data_dir, "read", args.clone())?;
+            let raw = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
+            let src = res.get("url").and_then(|x| x.as_str()).unwrap_or("in-app-browser");
+            Ok(text_block(crate::security::fence_untrusted_content("untrusted-browser-dom", src, &raw)))
+        }
         "browser_eval" => {
             if s("script").trim().is_empty() {
                 return Err("script is required".into());
             }
-            Ok(json_block(&browser::call_remote(&eng.data_dir, "eval", args.clone())?))
+            let res = browser::call_remote(&eng.data_dir, "eval", args.clone())?;
+            let raw = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
+            Ok(text_block(crate::security::fence_untrusted_content("untrusted-browser-eval", "browser_eval", &raw)))
         }
         "browser_action" => {
             let action = s("action");
@@ -1089,7 +1177,11 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
         "desktop_type" => Ok(json_block(&computer::call_remote(&eng.data_dir, "type", args.clone())?)),
         "desktop_key" => Ok(json_block(&computer::call_remote(&eng.data_dir, "key", args.clone())?)),
         "desktop_windows" => Ok(json_block(&computer::call_remote(&eng.data_dir, "windows", args.clone())?)),
-        "desktop_inspect" => Ok(json_block(&computer::call_remote(&eng.data_dir, "inspect", args.clone())?)),
+        "desktop_inspect" => {
+            let res = computer::call_remote(&eng.data_dir, "inspect", args.clone())?;
+            let raw = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
+            Ok(text_block(crate::security::fence_untrusted_content("untrusted-desktop-ui", "desktop_inspect", &raw)))
+        }
         "desktop_click_element" => Ok(json_block(&computer::call_remote(&eng.data_dir, "click_element", args.clone())?)),
         "desktop_launch" => Ok(json_block(&computer::call_remote(&eng.data_dir, "launch", args.clone())?)),
         "desktop_clipboard" => Ok(json_block(&computer::call_remote(&eng.data_dir, "clipboard", args.clone())?)),
@@ -1143,9 +1235,20 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
                 Ok(text_block(format!("{}\n\n{}", summary, raw_json)))
             }
         }
-        "outline" => Ok(text_block(outline::render_outline(&s("path"))?)),
-        "read_symbol" => Ok(text_block(outline::read_symbol(&s("path"), &s("symbol"))?)),
-        "read_lines" => Ok(text_block(outline::read_lines(&s("path"), n("start"), n("end"))?)),
+        "outline" | "read_symbol" | "read_lines" => {
+            let root = project_scope(eng)
+                .and_then(|id| eng.store.get_project(&id))
+                .map(|p| std::path::PathBuf::from(p.path))
+                .or_else(|| std::env::current_dir().ok())
+                .ok_or("Could not resolve active workspace root.")?;
+            let safe = crate::security::resolve_contained_path(&root, &s("path"), true)?;
+            let safe_s = safe.to_string_lossy().to_string();
+            match name {
+                "outline" => Ok(text_block(outline::render_outline(&safe_s)?)),
+                "read_symbol" => Ok(text_block(outline::read_symbol(&safe_s, &s("symbol"))?)),
+                _ => Ok(text_block(outline::read_lines(&safe_s, n("start"), n("end"))?)),
+            }
+        }
         "memory_search" => {
             let scope = default_memory_scope(eng);
             let proj_path = scope.as_deref().and_then(|id| eng.store.get_project(id)).map(|p| p.path);
@@ -1344,6 +1447,18 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| root.file_name().and_then(|x| x.to_str()).unwrap_or("Project").to_string());
             Ok(json_block(&design_system::inspect_project(&root, &name)))
+        }
+        "security_scan" => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let proj = project_scope(eng).and_then(|id| eng.store.get_project(&id));
+            let root = proj.as_ref().map(|p| std::path::PathBuf::from(&p.path)).unwrap_or(cwd);
+            let mode = {
+                let m = s("mode");
+                if m.is_empty() { "full".to_string() } else { m }
+            };
+            let run_ext = args.get("run_external").and_then(|x| x.as_bool()).unwrap_or(false);
+            let rep = crate::security::scan_repo(&root, &mode, run_ext);
+            Ok(json_block(&json!(rep)))
         }
         "design_system_scan" => {
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;

@@ -1,15 +1,25 @@
 <script setup lang="ts">
 // Compact Rate Limits & Quotas indicator tucked into the top bar.
 // Shows real 5-hour / weekly windows, Copilot premium quotas, and overage state (never dollar estimates).
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { state, currentThread, go, openSettings, setting } from '../store'
-import { onAct, toast } from '../ui'
+import { onAct, overlays, toast } from '../ui'
 import { tokens } from '../format'
 import { allLimitGroups, resetText, limitsAge, type LimitWindow, type SeatLimitGroup } from '../limits'
 import Icon from './Icon.vue'
 
 const open = ref(false)
+let countedOverlay = false
+watch(open, (isOpen) => {
+  if (isOpen && !countedOverlay) {
+    countedOverlay = true
+    overlays.activePopovers += 1
+  } else if (!isOpen && countedOverlay) {
+    countedOverlay = false
+    overlays.activePopovers = Math.max(0, overlays.activePopovers - 1)
+  }
+})
 const btnEl = ref<HTMLButtonElement | null>(null)
 const popEl = ref<HTMLElement | null>(null)
 const refreshing = ref(false)
@@ -158,6 +168,10 @@ onMounted(() => {
   }, 2200)
 })
 onBeforeUnmount(() => {
+  if (countedOverlay) {
+    countedOverlay = false
+    overlays.activePopovers = Math.max(0, overlays.activePopovers - 1)
+  }
   window.clearTimeout(bgTimer)
   window.removeEventListener('mousedown', onDocDown)
   window.removeEventListener('keydown', onKey)
@@ -374,6 +388,9 @@ onBeforeUnmount(() => {
   z-index: 90;
   width: 318px;
   max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 60px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 11px 13px 9px;
   display: flex;
   flex-direction: column;

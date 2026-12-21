@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { isDarkTheme } from '../ui'
 import Icon from './Icon.vue'
 
 const props = defineProps<{
@@ -22,7 +23,9 @@ function onImgLoad(e: Event) {
 }
 const htmlDoc = computed(() => {
   if (props.kind === 'svg' && props.code) {
-    return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111316;color:#e8eaed}svg{max-width:100%;max-height:100vh;height:auto}</style></head><body>${props.code}</body></html>`
+    const bg = isDarkTheme.value ? '#111316' : '#fcfbf8'
+    const fg = isDarkTheme.value ? '#e8eaed' : '#1c1f21'
+    return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;min-height:100vh;display:grid;place-items:center;background:${bg};color:${fg}}svg{max-width:100%;max-height:100vh;height:auto}</style></head><body>${props.code}</body></html>`
   }
   return props.code || ''
 })
@@ -162,6 +165,6 @@ const htmlDoc = computed(() => {
   background: var(--surface);
 }
 .mv-frame.white {
-  background: #ffffff;
+  background: var(--raised);
 }
 </style>

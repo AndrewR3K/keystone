@@ -433,7 +433,7 @@ onBeforeUnmount(() => {
   gap: 4px;
   padding: 8px 0 10px;
   background: var(--rail);
-  color: #a7adb1;
+  color: var(--rail-ink);
 }
 .rail-nav {
   position: relative;
@@ -469,14 +469,14 @@ onBeforeUnmount(() => {
     transform var(--t-fast) ease;
 }
 .rail-btn:hover {
-  color: #f3f1ea;
+  color: var(--rail-ink-on);
   background: var(--rail-hover);
 }
 .rail-btn:active {
   transform: scale(0.94);
 }
 .rail-btn[aria-current='page'] {
-  color: #f3f1ea;
+  color: var(--rail-ink-on);
   background: var(--rail-on);
 }
 .rail-live {
@@ -500,7 +500,7 @@ onBeforeUnmount(() => {
   width: 22px;
   height: 1px;
   margin: 4px 0;
-  background: #2e3336;
+  background: var(--rail-line);
 }
 .rail-cog-ind {
   position: absolute;
@@ -533,7 +533,7 @@ onBeforeUnmount(() => {
 .ver {
   margin-top: 4px;
   font-size: 10.5px;
-  color: #7e8489;
+  color: var(--rail-dim);
   font-variant-numeric: tabular-nums;
 }
 .main {

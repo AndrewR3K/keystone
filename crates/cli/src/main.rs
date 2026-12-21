@@ -11,7 +11,7 @@
 //!   keystone mcp                         MCP server on stdio (memory + sliced reads)
 
 use keystone_core::util::{fmt_tokens, which};
-use keystone_core::{approvals, audit, browser, computer, design_system, filter, git, guardrails, lighthouse, mcp, media, memory, optimizer, outline, server, store, updater, web, Engine};
+use keystone_core::{approvals, audit, browser, computer, design_system, filter, git, guardrails, lighthouse, mcp, media, memory, optimizer, outline, security, server, store, updater, web, Engine};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -38,6 +38,7 @@ fn usage() -> ! {
          keystone desktop <subcmd>            Native Computer Use (screenshot, inspect, click-element, mouse, type, key, windows, launch, clipboard, wait)\n  \
          keystone image <subcmd>              Generate or edit images via CLI/API models (generate, status)\n  \
          keystone update [check|download|apply|config]  Check, download, or apply live updates from GitHub Releases\n  \
+         keystone security scan [--path D] [--mode full|secrets|trust|deps] [--external] [--json]  Deterministic repo security & secret audit\n  \
          keystone seats                       List detected agent CLIs\n  \
          keystone mcp [--deferred]            MCP server on stdio (--deferred loads specialized tools lazily via tool_search)",
         keystone_core::VERSION,
@@ -82,7 +83,8 @@ fn cmd_serve(args: &[String]) {
         audit::start_scan(&warm);
     });
     if flag(args, "--open") {
-        if let Err(e) = keystone_core::util::open_url(&running.url) {
+        let open_target = format!("{}/#ks_token={}", running.url.trim_end_matches('/'), eng.auth.admin_token);
+        if let Err(e) = keystone_core::util::open_url(&open_target) {
             eprintln!("keystone: {}", e);
         }
     }
@@ -236,10 +238,10 @@ fn cmd_run(args: &[String]) {
         // and also refresh `last.log` for convenience.
         let dir = keystone_core::util::data_dir().join("runs");
         let _ = std::fs::create_dir_all(&dir);
-        let cleaned = filter::clean(&raw).join("\n");
+        let cleaned = keystone_core::security::redact_secrets(&filter::clean(&raw).join("\n"));
         let log = dir.join(format!("run-{}.log", keystone_core::util::new_id("r")));
-        let _ = std::fs::write(&log, &cleaned);
-        let _ = std::fs::write(dir.join("last.log"), &cleaned);
+        let _ = keystone_core::security::write_restricted_file(&log, &cleaned);
+        let _ = keystone_core::security::write_restricted_file(&dir.join("last.log"), &cleaned);
         println!(
             "[keystone: showed {} of {} lines, about {} tokens saved; exit code {}; full log: {}]",
             f.out_lines,
@@ -1238,6 +1240,74 @@ fn cmd_ask(args: &[String]) {
     }
 }
 
+fn cmd_security(args: &[String]) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("scan");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    if sub != "scan" {
+        eprintln!("Usage: keystone security scan [--path <dir>] [--mode full|secrets|trust|deps] [--external] [--json]");
+        std::process::exit(2);
+    }
+    let dir = opt(rest, "--path")
+        .or_else(|| rest.iter().find(|a| !a.starts_with("--")).cloned())
+        .unwrap_or_else(|| ".".into());
+    let mode = opt(rest, "--mode").unwrap_or_else(|| "full".into());
+    let external = flag(rest, "--external");
+    let root = std::fs::canonicalize(&dir).unwrap_or_else(|_| PathBuf::from(&dir));
+    let report = security::scan_repo(&root, &mode, external);
+    if flag(rest, "--json") {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        return;
+    }
+    let crit = report["summary"]["critical"].as_u64().unwrap_or(0);
+    let high = report["summary"]["high"].as_u64().unwrap_or(0);
+    let med = report["summary"]["medium"].as_u64().unwrap_or(0);
+    let low = report["summary"]["low"].as_u64().unwrap_or(0);
+    println!(
+        "\n=== Keystone security scan ({}) : {} ===\nFiles scanned: {}   Critical: {}   High: {}   Medium: {}   Low: {}\n",
+        report["mode"].as_str().unwrap_or(&mode),
+        report["root"].as_str().unwrap_or(""),
+        report["files_scanned"].as_u64().unwrap_or(0),
+        crit,
+        high,
+        med,
+        low
+    );
+    let ext_tools: Vec<&str> = report["external_tools_run"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    if !ext_tools.is_empty() {
+        println!("External scanners run: {}\n", ext_tools.join(", "));
+    }
+    let findings = report["findings"].as_array().cloned().unwrap_or_default();
+    if findings.is_empty() {
+        println!("No security issues detected.");
+    } else {
+        for f in &findings {
+            let file = f["file"].as_str().unwrap_or("");
+            let line = f["line"].as_u64().unwrap_or(0);
+            let loc = if line > 0 { format!("{}:{}", file, line) } else { file.to_string() };
+            println!(
+                "  [{:<8}] {:<12} {} — {}",
+                f["severity"].as_str().unwrap_or("info").to_uppercase(),
+                f["category"].as_str().unwrap_or(""),
+                loc,
+                f["title"].as_str().unwrap_or("")
+            );
+            if let Some(detail) = f["detail"].as_str().filter(|s| !s.is_empty()) {
+                println!("             {}", detail);
+            }
+            if let Some(fix) = f["remediation"].as_str().filter(|s| !s.is_empty()) {
+                println!("             Fix: {}", fix);
+            }
+        }
+    }
+    println!();
+    if crit > 0 {
+        std::process::exit(1);
+    }
+}
+
 fn cmd_seats() {
     let eng = engine();
     for s in eng.seats(true) {
@@ -1278,6 +1348,7 @@ fn main() {
         "desktop" => cmd_desktop(rest),
         "image" => cmd_image(rest),
         "update" => cmd_update(rest),
+        "security" => cmd_security(rest),
         "seats" => cmd_seats(),
         "mcp" => mcp::serve_stdio_with_options(&engine(), flag(rest, "--deferred")),
         "--version" | "-V" | "version" => println!("keystone {}", keystone_core::VERSION),

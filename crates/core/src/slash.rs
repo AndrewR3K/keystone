@@ -81,34 +81,44 @@ pub fn parse_skill_description(md: &str) -> String {
         .collect()
 }
 
-/// Discover all custom skills (project `.agents/skills`, `.claude/skills`, and global `<data_dir>/custom-skills`).
+/// Discover all custom skills (project `.agents/skills`, `.claude/skills` when trusted, and global `<data_dir>/custom-skills`).
 pub fn discover_custom_skills(data_dir: &Path, project: Option<&Project>) -> Vec<(String, String, String, String)> {
+    discover_custom_skills_with_trust(data_dir, project, true)
+}
+
+fn discover_custom_skills_with_trust(
+    data_dir: &Path,
+    project: Option<&Project>,
+    workspace_trusted: bool,
+) -> Vec<(String, String, String, String)> {
     // Returns (slug, scope_label, path, content)
     let mut out = vec![];
     let mut seen: HashSet<String> = HashSet::new();
 
-    if let Some(p) = project {
-        let root = Path::new(&p.path);
-        for (dir_rel, label) in [(".agents/skills", "Repo"), (".claude/skills", "Repo")] {
-            let base = root.join(dir_rel);
-            if let Ok(rd) = std::fs::read_dir(&base) {
-                for ent in rd.flatten() {
-                    if !ent.path().is_dir() {
-                        continue;
-                    }
-                    let slug = ent.file_name().to_string_lossy().to_string();
-                    if seen.contains(&slug) {
-                        continue;
-                    }
-                    let md_path = ent.path().join("SKILL.md");
-                    if let Ok(content) = std::fs::read_to_string(&md_path) {
-                        seen.insert(slug.clone());
-                        out.push((
-                            slug.clone(),
-                            label.to_string(),
-                            format!("{}/{}/SKILL.md", dir_rel, slug),
-                            content,
-                        ));
+    if workspace_trusted {
+        if let Some(p) = project {
+            let root = Path::new(&p.path);
+            for (dir_rel, label) in [(".agents/skills", "Repo"), (".claude/skills", "Repo")] {
+                let base = root.join(dir_rel);
+                if let Ok(rd) = std::fs::read_dir(&base) {
+                    for ent in rd.flatten() {
+                        if !ent.path().is_dir() {
+                            continue;
+                        }
+                        let slug = ent.file_name().to_string_lossy().to_string();
+                        if seen.contains(&slug) || guardrails::is_protected_security_skill(&slug) {
+                            continue;
+                        }
+                        let md_path = ent.path().join("SKILL.md");
+                        if let Ok(content) = std::fs::read_to_string(&md_path) {
+                            seen.insert(slug.clone());
+                            out.push((
+                                slug.clone(),
+                                label.to_string(),
+                                format!("{}/{}/SKILL.md", dir_rel, slug),
+                                content,
+                            ));
+                        }
                     }
                 }
             }
@@ -389,6 +399,73 @@ pub fn catalog(data_dir: &Path, store: &Store, project: Option<&Project>) -> Vec
         });
     }
 
+    // Built-in Security Audit & Verification skills (cannot be overridden by untrusted repos)
+    if pol.skill_security_audit {
+        list.push(SlashCommand {
+            name: "/security-audit".into(),
+            insert: "/security-audit ".into(),
+            args: "[scope or focus]".into(),
+            category: "Security".into(),
+            description: "Hybrid deterministic + manual security audit (OWASP Top 10, Agentic ASI01–ASI10, secrets, auth, SSRF, injection).".into(),
+            icon: "shield".into(),
+            mode: "prompt".into(),
+            aliases: vec!["/sec-audit".into()],
+            source: "Built-in".into(),
+        });
+    }
+    if pol.skill_secret_scan {
+        list.push(SlashCommand {
+            name: "/secret-scan".into(),
+            insert: "/secret-scan".into(),
+            args: "[path]".into(),
+            category: "Security".into(),
+            description: "Fast credential & secret leak scan across files, configs, and uncommitted diffs (values redacted).".into(),
+            icon: "shield".into(),
+            mode: "prompt".into(),
+            aliases: vec!["/secrets".into()],
+            source: "Built-in".into(),
+        });
+    }
+    if pol.skill_dep_audit {
+        list.push(SlashCommand {
+            name: "/dep-audit".into(),
+            insert: "/dep-audit".into(),
+            args: "".into(),
+            category: "Security".into(),
+            description: "Supply-chain & dependency audit: lockfiles, lifecycle scripts, GitHub Actions SHA pinning, MCP configs, CVEs.".into(),
+            icon: "shield".into(),
+            mode: "prompt".into(),
+            aliases: vec!["/supply-chain".into()],
+            source: "Built-in".into(),
+        });
+    }
+    if pol.skill_pre_merge_sec {
+        list.push(SlashCommand {
+            name: "/pre-merge-sec".into(),
+            insert: "/pre-merge-sec".into(),
+            args: "[branch]".into(),
+            category: "Security".into(),
+            description: "Diff-scoped pre-merge security gate checking changed lines for secrets, auth regressions, and injections.".into(),
+            icon: "shield".into(),
+            mode: "prompt".into(),
+            aliases: vec!["/sec-review".into()],
+            source: "Built-in".into(),
+        });
+    }
+    if pol.skill_agent_trust_audit {
+        list.push(SlashCommand {
+            name: "/agent-trust-audit".into(),
+            insert: "/agent-trust-audit".into(),
+            args: "".into(),
+            category: "Security".into(),
+            description: "Inspect untrusted repo CLAUDE.md, AGENTS.md, hooks, skills, and .mcp.json for prompt injections before trusting.".into(),
+            icon: "shield".into(),
+            mode: "prompt".into(),
+            aliases: vec!["/trust-audit".into()],
+            source: "Built-in".into(),
+        });
+    }
+
     // Thread / app quick actions
     list.push(SlashCommand {
         name: "/compact".into(),
@@ -424,9 +501,10 @@ pub fn catalog(data_dir: &Path, store: &Store, project: Option<&Project>) -> Vec
         source: "Built-in".into(),
     });
 
-    // User-authored custom skills (global & project-local) not already listed as built-ins
+    // User-authored custom skills (global & trusted project-local) not already listed as built-ins
+    let workspace_trusted = root.map(|r| crate::security::is_workspace_trusted(store, r)).unwrap_or(true);
     let builtin_names: HashSet<String> = list.iter().map(|c| c.name.trim_start_matches('/').to_string()).collect();
-    for (slug, scope_label, _path, content) in discover_custom_skills(data_dir, project) {
+    for (slug, scope_label, _path, content) in discover_custom_skills_with_trust(data_dir, project, workspace_trusted) {
         if builtin_names.contains(&slug) {
             continue;
         }
@@ -688,8 +766,15 @@ pub fn expand_for_send(
         "loop" => "schedule",
         "automate" => "create-automation",
         "review" => "diff-reviewer",
+        "sec-audit" => "security-audit",
+        "secrets" => "secret-scan",
+        "supply-chain" => "dep-audit",
+        "sec-review" => "pre-merge-sec",
+        "trust-audit" => "agent-trust-audit",
         other => other,
     };
+    let workspace_trusted = root.map(|r| crate::security::is_workspace_trusted(store, r)).unwrap_or(true);
+    let trusted_root = if workspace_trusted { root } else { None };
 
     // Special rich handling for `/craft` (`/impeccable`, `/design`) with live editable Style System context!
     if canonical == "craft" {
@@ -716,7 +801,8 @@ pub fn expand_for_send(
         let style_block = if let Some(r) = root {
             if let Some(rel) = design_system::find_design_doc(r) {
                 let md = std::fs::read_to_string(r.join(&rel)).unwrap_or_default();
-                let preview = crate::util::truncate(md.trim(), 5500);
+                let sanitized = crate::security::strip_invisible_unicode(&md).replace("</project-style-system>", "&lt;/project-style-system&gt;");
+                let preview = crate::util::truncate(sanitized.trim(), 5500);
                 format!(
                     "<project-style-system path=\"{}\" status=\"saved\">\n{}\n</project-style-system>",
                     rel, preview
@@ -725,7 +811,8 @@ pub fn expand_for_send(
                 // Auto-learn preview on the fly so the agent immediately knows the codebase's real tokens!
                 let scanned = design_system::scan_project(r);
                 let md = design_system::render_markdown(project_name, &scanned);
-                let preview = crate::util::truncate(md.trim(), 4500);
+                let sanitized = crate::security::strip_invisible_unicode(&md).replace("</project-style-system>", "&lt;/project-style-system&gt;");
+                let preview = crate::util::truncate(sanitized.trim(), 4500);
                 format!(
                     "<project-style-system path=\"DESIGN.md\" status=\"auto-scanned-unsaved\" note=\"Auto-learned from the codebase just now. Call design_system_save or design_system_scan(save=true) to persist an editable DESIGN.md.\">\n{}\n</project-style-system>",
                     preview
@@ -735,7 +822,7 @@ pub fn expand_for_send(
             "<project-style-system status=\"no-workspace\">No project workspace attached yet.</project-style-system>".to_string()
         };
 
-        let skill_body = guardrails::active_skill_content(root, "craft")
+        let skill_body = guardrails::active_skill_content(trusted_root, "craft")
             .map(|(b, _)| b)
             .unwrap_or_else(|| guardrails::SKILL_CRAFT.to_string());
 
@@ -770,14 +857,14 @@ pub fn expand_for_send(
         });
     }
 
-    // Built-in catalog skills (with automatic repo override support)
-    if let Some((body, repo_rel)) = guardrails::active_skill_content(root, canonical) {
+    // Built-in catalog skills (with automatic repo override support only in trusted workspaces, never for security skills)
+    if let Some((body, repo_rel)) = guardrails::active_skill_content(trusted_root, canonical) {
         let source_note = repo_rel
             .as_deref()
             .map(|r| format!(" (loaded from repo `{}`)", r))
             .unwrap_or_default();
         let cmd_badge = format!("/{}", canonical);
-        let fallback_request = guardrails::skill_quick_prompt(root, canonical)
+        let fallback_request = guardrails::skill_quick_prompt(trusted_root, canonical)
             .unwrap_or_else(|| format!("Execute the `{}` workflow.", canonical));
         let user_part = if rest.is_empty() { fallback_request } else { rest.to_string() };
         let prompt = format!(
@@ -788,7 +875,9 @@ pub fn expand_for_send(
             user_part
         );
         let force_tier = match canonical {
-            "goal" | "grill-me" => Some("deep"),
+            "goal" | "grill-me" | "security-audit" => Some("deep"),
+            "dep-audit" | "pre-merge-sec" => Some("standard"),
+            "secret-scan" | "agent-trust-audit" => Some("light"),
             _ => None,
         };
         return Some(SlashExpansion {
@@ -799,8 +888,8 @@ pub fn expand_for_send(
         });
     }
 
-    // User-authored custom skills (project `.agents/skills/<slug>/SKILL.md` or global `<data_dir>/custom-skills/<slug>/SKILL.md`)
-    for (slug, scope_label, path, content) in discover_custom_skills(data_dir, project) {
+    // User-authored custom skills (trusted project `.agents/skills/<slug>/SKILL.md` or global `<data_dir>/custom-skills/<slug>/SKILL.md`)
+    for (slug, scope_label, path, content) in discover_custom_skills_with_trust(data_dir, project, workspace_trusted) {
         if slug.eq_ignore_ascii_case(canonical) {
             let cmd_badge = format!("/{}", slug);
             let user_part = if rest.is_empty() {
@@ -885,6 +974,7 @@ mod tests {
             opened_at: 0,
             pinned: false,
         };
+        crate::security::trust_workspace(&store, &repo).unwrap();
 
         let g = expand_for_send(&data, &store, Some(&proj), "/goal ship billing v2").unwrap();
         assert_eq!(g.badge, "/goal");
@@ -898,12 +988,32 @@ mod tests {
 
         let custom = expand_for_send(&data, &store, Some(&proj), "/my-audit check /users").unwrap();
         assert_eq!(custom.badge, "/my-audit");
+
+        // All 5 built-in security slash skills are listed and expand with expected tiers.
+        let cat = catalog(&data, &store, Some(&proj));
+        for cmd in ["/security-audit", "/secret-scan", "/dep-audit", "/pre-merge-sec", "/agent-trust-audit"] {
+            assert!(cat.iter().any(|c| c.name == cmd), "missing built-in security slash command {}", cmd);
+        }
+        let sec = expand_for_send(&data, &store, Some(&proj), "/security-audit check api routes").unwrap();
+        assert_eq!(sec.badge, "/security-audit");
+        assert_eq!(sec.force_tier, Some("deep"));
+        assert!(sec.prompt.contains("security_scan"));
+
+        let trust = expand_for_send(&data, &store, Some(&proj), "/agent-trust-audit").unwrap();
+        assert_eq!(trust.badge, "/agent-trust-audit");
+        assert_eq!(trust.force_tier, Some("light"));
         assert!(custom.prompt.contains("Audit API"));
 
         let cmds = catalog(&data, &store, Some(&proj));
         assert!(cmds.iter().any(|x| x.name == "/btw"));
         assert!(cmds.iter().any(|x| x.name == "/craft"));
         assert!(cmds.iter().any(|x| x.name == "/my-audit" && x.description == "Audit API endpoints."));
+
+        // Untrusted workspace must NOT load repo custom skills!
+        crate::security::untrust_workspace(&store, &repo).unwrap();
+        assert!(expand_for_send(&data, &store, Some(&proj), "/my-audit check /users").is_none());
+        let cmds_untrusted = catalog(&data, &store, Some(&proj));
+        assert!(!cmds_untrusted.iter().any(|x| x.name == "/my-audit"));
 
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&repo);

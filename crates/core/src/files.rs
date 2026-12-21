@@ -209,11 +209,21 @@ fn touches_git(rel: &Path) -> bool {
     rel.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
 }
 
-/// Resolve `rel` inside the project. The nearest existing ancestor must still be inside the root
-/// once links are followed, which stops a symlink or junction from leading out of the project.
+/// Resolve `rel` inside the project. Every path component is checked with `symlink_metadata`
+/// (rejecting symlinks/junctions including dangling symlinks), and the nearest existing ancestor
+/// must canonicalize strictly inside `root`.
 fn resolve(root: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     let rel = clean_rel(rel)?;
-    let full = root.join(&rel);
+    let mut cur = root.to_path_buf();
+    for seg in rel.components() {
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err("Symlinks are not allowed across workspace boundaries".into());
+            }
+        }
+    }
+    let full = cur;
     let mut probe = full.clone();
     loop {
         if let Ok(real) = probe.canonicalize() {
@@ -437,7 +447,11 @@ pub fn rename(project_path: &str, from: &str, to: &str) -> Result<Value, String>
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    if from.is_dir() {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
         std::fs::create_dir_all(to)?;
         for ent in std::fs::read_dir(from)? {
             let ent = ent?;

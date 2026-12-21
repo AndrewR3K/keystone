@@ -1,10 +1,58 @@
 <script setup lang="ts">
 // A terminal inside the app, wired to one engine session. It shows what the program prints and
 // sends back what is typed, so a CLI's own sign-in screens work here: menus, codes, prompts.
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
-import { copyText } from '../ui'
+import { copyText, isDarkTheme } from '../ui'
 import '@xterm/xterm/css/xterm.css'
+
+const DARK_TERM_THEME = {
+  background: '#17191a',
+  foreground: '#e9e6dc',
+  cursor: '#ff671f',
+  cursorAccent: '#17191a',
+  selectionBackground: 'rgba(255, 103, 31, 0.32)',
+  black: '#1f2223',
+  brightBlack: '#6b7175',
+  red: '#ef6b62',
+  brightRed: '#ff8a80',
+  green: '#57c26d',
+  brightGreen: '#7edb90',
+  yellow: '#e0a93a',
+  brightYellow: '#f3c665',
+  blue: '#6aa7e8',
+  brightBlue: '#8fc0f5',
+  magenta: '#c58be0',
+  brightMagenta: '#dba9f0',
+  cyan: '#4fc1c4',
+  brightCyan: '#7bdcdf',
+  white: '#d6d3c8',
+  brightWhite: '#f3f1ea',
+}
+
+const LIGHT_TERM_THEME = {
+  background: '#f1eee6',
+  foreground: '#1c1f21',
+  cursor: '#d9480a',
+  cursorAccent: '#f1eee6',
+  selectionBackground: 'rgba(255, 103, 31, 0.24)',
+  black: '#1c1f21',
+  brightBlack: '#5f6468',
+  red: '#b92b27',
+  brightRed: '#d13a36',
+  green: '#136c2f',
+  brightGreen: '#1e8a3e',
+  yellow: '#8a5800',
+  brightYellow: '#a86c00',
+  blue: '#1558a6',
+  brightBlue: '#1d6cc7',
+  magenta: '#7d2d94',
+  brightMagenta: '#993ab5',
+  cyan: '#0b6870',
+  brightCyan: '#0e818a',
+  white: '#d4cfc1',
+  brightWhite: '#fcfbf8',
+}
 
 const props = defineProps<{ session: string }>()
 const emit = defineEmits<{ exit: [code: number | null] }>()
@@ -81,29 +129,7 @@ onMounted(async () => {
     cursorBlink: true,
     scrollback: 4000,
     allowProposedApi: false,
-    theme: {
-      background: '#17191a',
-      foreground: '#e9e6dc',
-      cursor: '#ff671f',
-      cursorAccent: '#17191a',
-      selectionBackground: 'rgba(255, 103, 31, 0.32)',
-      black: '#1f2223',
-      brightBlack: '#6b7175',
-      red: '#ef6b62',
-      brightRed: '#ff8a80',
-      green: '#57c26d',
-      brightGreen: '#7edb90',
-      yellow: '#e0a93a',
-      brightYellow: '#f3c665',
-      blue: '#6aa7e8',
-      brightBlue: '#8fc0f5',
-      magenta: '#c58be0',
-      brightMagenta: '#dba9f0',
-      cyan: '#4fc1c4',
-      brightCyan: '#7bdcdf',
-      white: '#d6d3c8',
-      brightWhite: '#f3f1ea',
-    },
+    theme: isDarkTheme.value ? DARK_TERM_THEME : LIGHT_TERM_THEME,
   })
   fit = new FitAddon()
   term.loadAddon(fit)
@@ -134,6 +160,10 @@ onMounted(async () => {
   pump()
 })
 
+watch(isDarkTheme, (dark) => {
+  if (term) term.options.theme = dark ? DARK_TERM_THEME : LIGHT_TERM_THEME
+})
+
 onBeforeUnmount(() => {
   alive = false
   reading?.abort()
@@ -157,7 +187,7 @@ defineExpose({ focus: () => term?.focus() })
   position: relative;
   min-height: 0;
   padding: 8px 4px 8px 10px;
-  background: #17191a;
+  background: var(--term-bg);
 }
 .term-host {
   width: 100%;
@@ -170,10 +200,10 @@ defineExpose({ focus: () => term?.focus() })
   align-items: center;
   justify-content: center;
   gap: 8px;
-  color: #a7adb1;
+  color: var(--term-muted);
 }
 .term .xterm-viewport {
   scrollbar-width: thin;
-  scrollbar-color: #474d51 transparent;
+  scrollbar-color: var(--term-scroll) transparent;
 }
 </style>

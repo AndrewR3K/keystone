@@ -35,6 +35,311 @@ const GUARD_START: &str = "<!-- keystone:guardrails:start -->";
 const GUARD_END: &str = "<!-- keystone:guardrails:end -->";
 const IGNORE_START: &str = "# >>> keystone token-diet >>>";
 const IGNORE_END: &str = "# <<< keystone token-diet <<<";
+const SEC_IGNORE_START: &str = "# >>> keystone security-ignore >>>";
+const SEC_IGNORE_END: &str = "# <<< keystone security-ignore <<<";
+
+const SENSITIVE_CLAUDE_DENY_RULES: &[&str] = &[
+    "Read(.env)",
+    "Read(.env.*)",
+    "Read(**/.env)",
+    "Read(**/.env.*)",
+    "Edit(.env)",
+    "Edit(.env.*)",
+    "Edit(**/.env)",
+    "Edit(**/.env.*)",
+    "Read(**/*.pem)",
+    "Read(**/*.key)",
+    "Read(**/*.p12)",
+    "Read(**/*.pfx)",
+    "Read(**/*.jks)",
+    "Read(**/*.keystore)",
+    "Read(**/id_rsa*)",
+    "Read(**/id_ed25519*)",
+    "Read(**/*credentials*.json)",
+    "Read(**/*service-account*.json)",
+    "Read(**/.npmrc)",
+    "Read(**/.pypirc)",
+    "Read(**/.netrc)",
+];
+
+const SENSITIVE_IGNORE_PATTERNS: &[&str] = &[
+    ".env",
+    ".env.*",
+    "!.env.example",
+    "!.env.sample",
+    "!.env.template",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "id_rsa*",
+    "id_ed25519*",
+    "*credentials*.json",
+    "*service-account*.json",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+];
+
+fn security_ignore_block() -> String {
+    let mut out = format!(
+        "{}\n# Sensitive secret & credential files. Managed by Keystone; edit outside this block.\n",
+        SEC_IGNORE_START
+    );
+    for p in SENSITIVE_IGNORE_PATTERNS {
+        out.push_str(p);
+        out.push('\n');
+    }
+    out.push_str(SEC_IGNORE_END);
+    out.push('\n');
+    out
+}
+
+fn gitignore_covers_secrets(content: &str) -> bool {
+    if content.contains(SEC_IGNORE_START) {
+        return true;
+    }
+    let mut has_env = false;
+    let mut has_pem = false;
+    let mut has_key = false;
+    for raw in content.lines() {
+        let l = raw.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with('!') {
+            continue;
+        }
+        let norm = l.trim_start_matches("./").trim_start_matches("**/");
+        if matches!(norm, ".env" | ".env*" | ".env.*" | "*.env") {
+            has_env = true;
+        }
+        if matches!(norm, "*.pem" | "*.p12") {
+            has_pem = true;
+        }
+        if matches!(norm, "*.key" | "*.keystore") {
+            has_key = true;
+        }
+    }
+    has_env && has_pem && has_key
+}
+
+/// Detect sensitive files (`.env`, private keys, credential stores) present on disk OR tracked in git.
+/// Only inspects file names — NEVER reads secret file contents.
+fn detect_sensitive_files(root: &Path) -> (Vec<String>, Vec<String>) {
+    let mut on_disk: Vec<String> = vec![];
+    let mut checked = 0usize;
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .git_ignore(false)
+        .git_exclude(false)
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !matches!(
+                name.as_ref(),
+                ".git" | "node_modules" | "target" | "dist" | "build" | "out" | ".next" | ".nuxt" | ".output" | ".venv" | "venv" | "__pycache__"
+            )
+        })
+        .build();
+    for ent in walker.flatten() {
+        if checked >= 15_000 || on_disk.len() >= 25 {
+            break;
+        }
+        if !ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        checked += 1;
+        if crate::security::is_sensitive_path(ent.path()) {
+            let rel = ent.path().strip_prefix(root).unwrap_or(ent.path()).to_string_lossy().replace('\\', "/");
+            if !on_disk.contains(&rel) {
+                on_disk.push(rel);
+            }
+        }
+    }
+    on_disk.sort();
+
+    let mut git_tracked: Vec<String> = vec![];
+    if root.join(".git").exists() {
+        let mut g = crate::util::command(Path::new("git"));
+        g.args(["-c", "core.fsmonitor=false", "-C", &root.to_string_lossy(), "ls-files"]);
+        if let Ok(out) = g.output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if crate::security::is_sensitive_path(Path::new(line)) {
+                    let norm = line.replace('\\', "/");
+                    if !git_tracked.contains(&norm) {
+                        git_tracked.push(norm);
+                        if git_tracked.len() >= 25 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    git_tracked.sort();
+    (on_disk, git_tracked)
+}
+
+fn security_checkup(
+    root: &Path,
+    have_claude_deny: &HashSet<String>,
+    gemini_ignore_raw: &str,
+    gitignore_raw: &str,
+) -> (Value, bool, usize, bool, bool) {
+    let (sensitive_on_disk, tracked_sensitive) = detect_sensitive_files(root);
+    let claude_missing: Vec<&str> = SENSITIVE_CLAUDE_DENY_RULES
+        .iter()
+        .copied()
+        .filter(|r| !have_claude_deny.contains(*r))
+        .collect();
+    let sec_ig = security_ignore_block();
+    let gemini_secret_ok = gemini_ignore_raw.contains(sec_ig.trim());
+    let gitignore_ok = gitignore_covers_secrets(gitignore_raw);
+    let shields_done = claude_missing.is_empty() && gemini_secret_ok && gitignore_ok;
+
+    // Deterministic secret & repo-trust checks (zero tokens, no external commands).
+    let secret_scan = crate::security::scan_repo(root, "secrets", false);
+    let mut findings: Vec<Value> = secret_scan
+        .get("findings")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Ensure every tracked sensitive file (including *.pem, *.key, credentials.json) is surfaced as critical.
+    for tf in &tracked_sensitive {
+        let already = findings
+            .iter()
+            .any(|f| f.get("file").and_then(|x| x.as_str()) == Some(tf.as_str()) && f.get("category").and_then(|x| x.as_str()) == Some("secret"));
+        if !already {
+            findings.push(json!({
+                "id": "git-tracked-secret-file",
+                "category": "secret",
+                "severity": "critical",
+                "file": tf,
+                "line": 1,
+                "title": format!("Sensitive file `{}` is tracked in git", tf),
+                "detail": "Secret and key files committed to git leak credentials across every clone and CI log.",
+                "remediation": format!("Add `{}` to `.gitignore`, run `git rm --cached {}`, and rotate any exposed credentials.", tf, tf),
+            }));
+        }
+    }
+
+    let trust_findings = crate::security::audit_untrusted_repo(root);
+    let trust_count = trust_findings.len();
+    for tf in trust_findings {
+        if let Ok(v) = serde_json::to_value(tf) {
+            findings.push(v);
+        }
+    }
+
+    let mut crit = 0usize;
+    let mut high = 0usize;
+    let mut med = 0usize;
+    let mut low = 0usize;
+    let mut secret_finding_count = 0usize;
+    for f in &findings {
+        match f.get("severity").and_then(|x| x.as_str()).unwrap_or("low") {
+            "critical" => crit += 1,
+            "high" => high += 1,
+            "medium" => med += 1,
+            _ => low += 1,
+        }
+        if f.get("category").and_then(|x| x.as_str()) == Some("secret") {
+            secret_finding_count += 1;
+        }
+    }
+
+    let agent_check_status = if claude_missing.is_empty() && gemini_secret_ok {
+        "pass"
+    } else if !sensitive_on_disk.is_empty() {
+        "warn"
+    } else {
+        "warn"
+    };
+    let agent_check_detail = if claude_missing.is_empty() && gemini_secret_ok {
+        "Claude Code (.claude/settings.json) and Gemini CLI (.geminiignore) both block .env, keys, and credential files.".to_string()
+    } else {
+        let mut gaps = vec![];
+        if !claude_missing.is_empty() {
+            gaps.push(format!("{} Claude deny rules missing", claude_missing.len()));
+        }
+        if !gemini_secret_ok {
+            gaps.push(".geminiignore missing secret block".into());
+        }
+        if !sensitive_on_disk.is_empty() {
+            format!("{} — {} sensitive {} on disk could be read by agents.", gaps.join("; "), sensitive_on_disk.len(), if sensitive_on_disk.len() == 1 { "file" } else { "files" })
+        } else {
+            format!("{}. Apply secret shields below.", gaps.join("; "))
+        }
+    };
+
+    let gitignore_status = if !tracked_sensitive.is_empty() {
+        "critical"
+    } else if gitignore_ok {
+        "pass"
+    } else {
+        "warn"
+    };
+    let gitignore_detail = if !tracked_sensitive.is_empty() {
+        format!("{} sensitive {} tracked in git ({}). Remove from git index and rotate credentials.", tracked_sensitive.len(), if tracked_sensitive.len() == 1 { "file is" } else { "files are" }, tracked_sensitive.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+    } else if gitignore_ok {
+        ".gitignore covers .env files and private key extensions (.pem, .key).".to_string()
+    } else {
+        ".gitignore does not explicitly exclude .env, *.pem, and *.key files.".to_string()
+    };
+
+    let secrets_status = if secret_finding_count > 0 { "critical" } else { "pass" };
+    let secrets_detail = if secret_finding_count > 0 {
+        format!("{} potential hardcoded secret or tracked env {} detected in repo files.", secret_finding_count, if secret_finding_count == 1 { "issue" } else { "issues" })
+    } else {
+        "No hardcoded API keys, tokens, or private keys detected in tracked source files.".to_string()
+    };
+
+    let trust_status = if trust_count == 0 {
+        "pass"
+    } else if findings.iter().any(|f| f.get("category").and_then(|x| x.as_str()) != Some("secret") && matches!(f.get("severity").and_then(|x| x.as_str()), Some("critical" | "high"))) {
+        "critical"
+    } else {
+        "warn"
+    };
+    let trust_detail = if trust_count == 0 {
+        "No suspicious repo hooks, unpinned MCP configs, or hidden prompt-injection characters found.".to_string()
+    } else {
+        format!("{} repo-config or prompt-safety {} flagged for review.", trust_count, if trust_count == 1 { "item" } else { "items" })
+    };
+
+    let overall = if crit > 0 || !tracked_sensitive.is_empty() || secrets_status == "critical" || trust_status == "critical" {
+        "critical"
+    } else if !shields_done || high > 0 || med > 0 || trust_count > 0 {
+        "attention"
+    } else {
+        "clean"
+    };
+
+    findings.truncate(40);
+    let report = json!({
+        "status": overall,
+        "shields_done": shields_done,
+        "sensitive_files": sensitive_on_disk,
+        "tracked_sensitive_files": tracked_sensitive,
+        "summary": {
+            "critical": crit,
+            "high": high,
+            "medium": med,
+            "low": low,
+            "total": crit + high + med + low,
+        },
+        "checks": [
+            { "id": "agent_shields", "label": "Agent CLI secret shields", "status": agent_check_status, "detail": agent_check_detail },
+            { "id": "gitignore_hygiene", "label": ".gitignore secret hygiene", "status": gitignore_status, "detail": gitignore_detail },
+            { "id": "hardcoded_secrets", "label": "Hardcoded secrets scan", "status": secrets_status, "detail": secrets_detail },
+            { "id": "repo_trust", "label": "Repo hooks & prompt safety", "status": trust_status, "detail": trust_detail },
+        ],
+        "findings": findings,
+    });
+    (report, shields_done, claude_missing.len(), gemini_secret_ok, gitignore_ok)
+}
 
 fn guardrails_export_block() -> String {
     format!(
@@ -113,6 +418,7 @@ fn instruction_block(stacks: &[&str], never: &[String]) -> String {
     if !never.is_empty() {
         l.push(format!("- Never read lockfiles, build output, vendored dependencies, images or data dumps. In this repo that means: {}.", never.join(", ")));
     }
+    l.push("- Never read, print, or commit `.env`, `.env.*`, private keys (`*.pem`, `*.key`, `id_rsa*`), or credential files; inspect `.env.example` for variable names instead.".into());
     if which("keystone").is_some() {
         l.push("- Keep command output short. Use quiet flags, and run anything noisy as `keystone run -- <command>`: it prints failures and the summary, and saves the full log to a file you can grep.".into());
     } else {
@@ -323,13 +629,48 @@ pub fn scan(project_path: &str) -> Value {
     let block = instruction_block(&plan.stacks, &never);
 
     let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
+    let gemini_ignore_raw = read(".geminiignore");
+    let gitignore_raw = read(".gitignore");
+    let (security_report, sec_shields_done, claude_sec_missing, gemini_sec_ok, gitignore_sec_ok) =
+        security_checkup(root, &have, &gemini_ignore_raw, &gitignore_raw);
+
     let ig = ignore_block(&gitignore_patterns(&patterns));
-    let ignore_current = read(".geminiignore").contains(ig.trim());
+    let ignore_current = gemini_ignore_raw.contains(ig.trim());
     let agents_current = read("AGENTS.md").contains(block.trim());
     let claude_md = read("CLAUDE.md");
     let claude_md_ok = claude_md.contains("@AGENTS.md") || claude_md.contains(block.trim());
 
     let mut actions = vec![];
+    let sec_preview = format!(
+        ".claude/settings.json (permissions.deny):\n{}\n\n.geminiignore & .gitignore:\n{}",
+        SENSITIVE_CLAUDE_DENY_RULES.join("\n"),
+        security_ignore_block().trim_end()
+    );
+    let sec_detail = if sec_shields_done {
+        "Claude Code deny rules, .geminiignore, and .gitignore already shield .env files, private keys, and credential stores.".to_string()
+    } else {
+        let mut parts: Vec<String> = vec![];
+        if claude_sec_missing > 0 {
+            parts.push(format!("adds {} Claude Read/Edit deny rules", claude_sec_missing));
+        }
+        if !gemini_sec_ok {
+            parts.push("adds managed secret patterns to .geminiignore".into());
+        }
+        if !gitignore_sec_ok {
+            parts.push("adds .env & private key rules to .gitignore".into());
+        }
+        format!("Shields secrets from agent reads and accidental commits ({}). Keeps .env.example readable and preserves all existing rules.", parts.join(", "))
+    };
+    actions.push(json!({
+        "id": "secret-shields",
+        "category": "security",
+        "title": "Block agents & git from reading or leaking .env, keys, and secrets",
+        "file": ".claude/settings.json, .geminiignore, .gitignore",
+        "detail": sec_detail,
+        "done": sec_shields_done,
+        "preview": sec_preview,
+    }));
+
     if !patterns.is_empty() {
         actions.push(json!({
             "id": "claude-deny",
@@ -389,6 +730,7 @@ pub fn scan(project_path: &str) -> Value {
         "hogs": plan.hogs,
         "rules": plan.rules.iter().map(|(p, r)| json!({ "pattern": p, "why": r.why, "tokens": r.tokens, "files": r.files })).collect::<Vec<_>>(),
         "instruction_files": plan.instruction_files,
+        "security": security_report,
         "actions": actions,
     })
 }
@@ -403,6 +745,62 @@ pub fn apply(project_path: &str, action_ids: &[String]) -> Result<Value, String>
     let patterns: Vec<String> = plan.rules.iter().map(|r| r.0.clone()).collect();
     let mut written: Vec<String> = vec![];
     let es = |e: std::io::Error| e.to_string();
+
+    if action_ids.iter().any(|a| a == "secret-shields") {
+        let (mut settings, have) = existing_deny(root);
+        if !settings.is_object() {
+            settings = json!({});
+        }
+        let obj = settings.as_object_mut().unwrap();
+        let perms = obj.entry("permissions").or_insert_with(|| Value::Object(Map::new()));
+        if !perms.is_object() {
+            *perms = Value::Object(Map::new());
+        }
+        let deny = perms.as_object_mut().unwrap().entry("deny").or_insert_with(|| json!([]));
+        if !deny.is_array() {
+            *deny = json!([]);
+        }
+        let arr = deny.as_array_mut().unwrap();
+        let mut changed_claude = false;
+        for rule in SENSITIVE_CLAUDE_DENY_RULES {
+            if !have.contains(*rule) {
+                arr.push(Value::String((*rule).into()));
+                changed_claude = true;
+            }
+        }
+        if changed_claude || !root.join(".claude").join("settings.json").is_file() {
+            std::fs::create_dir_all(root.join(".claude")).map_err(es)?;
+            std::fs::write(
+                root.join(".claude").join("settings.json"),
+                serde_json::to_string_pretty(&settings).unwrap_or_default() + "\n",
+            )
+            .map_err(es)?;
+            if !written.iter().any(|w| w == ".claude/settings.json") {
+                written.push(".claude/settings.json".into());
+            }
+        }
+
+        let sec_block = security_ignore_block();
+        let existing_gem = std::fs::read_to_string(root.join(".geminiignore")).unwrap_or_default();
+        let next_gem = upsert_block(&existing_gem, SEC_IGNORE_START, SEC_IGNORE_END, &sec_block);
+        if next_gem != existing_gem {
+            std::fs::write(root.join(".geminiignore"), next_gem).map_err(es)?;
+            if !written.iter().any(|w| w == ".geminiignore") {
+                written.push(".geminiignore".into());
+            }
+        }
+
+        let existing_gi = std::fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+        if !gitignore_covers_secrets(&existing_gi) || existing_gi.contains(SEC_IGNORE_START) {
+            let next_gi = upsert_block(&existing_gi, SEC_IGNORE_START, SEC_IGNORE_END, &sec_block);
+            if next_gi != existing_gi {
+                std::fs::write(root.join(".gitignore"), next_gi).map_err(es)?;
+                if !written.iter().any(|w| w == ".gitignore") {
+                    written.push(".gitignore".into());
+                }
+            }
+        }
+    }
 
     if action_ids.iter().any(|a| a == "claude-deny") && !patterns.is_empty() {
         let (mut settings, have) = existing_deny(root);
@@ -512,7 +910,13 @@ pub fn apply(project_path: &str, action_ids: &[String]) -> Result<Value, String>
             }
         }
     }
-    Ok(json!({ "written": written }))
+    let mut uniq_written: Vec<String> = vec![];
+    for w in written {
+        if !uniq_written.contains(&w) {
+            uniq_written.push(w);
+        }
+    }
+    Ok(json!({ "written": uniq_written }))
 }
 
 #[cfg(test)]
@@ -540,7 +944,7 @@ mod tests {
         let s = scan(&dir.to_string_lossy());
         assert!(s["stacks"].as_array().unwrap().iter().any(|x| x == "nuxt"));
         assert!(s["tokens_shielded"].as_i64().unwrap() > 20_000);
-        let ids: Vec<String> = vec!["claude-deny".into(), "ignore-files".into(), "instructions".into(), "guardrails-export".into()];
+        let ids: Vec<String> = vec!["secret-shields".into(), "claude-deny".into(), "ignore-files".into(), "instructions".into(), "guardrails-export".into()];
         apply(&dir.to_string_lossy(), &ids).unwrap();
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap()).unwrap();
         assert_eq!(settings["model"], "sonnet");
@@ -578,6 +982,47 @@ mod tests {
         assert_eq!(claude["over_200_lines"].as_bool(), Some(true));
         assert_eq!(claude["heavy"].as_bool(), Some(true));
         assert!(claude["advice"].as_str().unwrap().contains(".claude/rules/*.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_checkup_detects_env_and_applies_secret_shields() {
+        let dir = std::env::temp_dir().join(format!("keystone-opt-sec-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "DATABASE_URL=postgres://localhost/app\n").unwrap();
+        std::fs::write(dir.join(".env.example"), "DATABASE_URL=\n").unwrap();
+        std::fs::write(dir.join("server.pem"), "dummy").unwrap();
+        std::fs::write(dir.join(".gitignore"), "dist/\n").unwrap();
+
+        let s1 = scan(&dir.to_string_lossy());
+        let sec1 = &s1["security"];
+        assert_eq!(sec1["shields_done"], false);
+        assert_eq!(sec1["status"], "attention");
+        let on_disk: Vec<&str> = sec1["sensitive_files"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        assert!(on_disk.contains(&".env"), "expected .env in {:?}", on_disk);
+        assert!(on_disk.contains(&"server.pem"), "expected server.pem in {:?}", on_disk);
+        assert!(!on_disk.contains(&".env.example"), ".env.example must stay allowed");
+
+        let sec_act = s1["actions"].as_array().unwrap().iter().find(|a| a["id"] == "secret-shields").unwrap();
+        assert_eq!(sec_act["done"], false);
+        assert_eq!(sec_act["category"], "security");
+
+        apply(&dir.to_string_lossy(), &["secret-shields".into()]).unwrap();
+
+        let claude_cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap()).unwrap();
+        let deny: Vec<&str> = claude_cfg["permissions"]["deny"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        assert!(deny.contains(&"Read(.env)") && deny.contains(&"Read(**/.env.*)") && deny.contains(&"Edit(.env)") && deny.contains(&"Read(**/*.pem)"));
+        let gem = std::fs::read_to_string(dir.join(".geminiignore")).unwrap();
+        assert!(gem.contains(".env.*") && gem.contains("!.env.example") && gem.contains("*.pem"));
+        let gi = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert!(gi.contains("dist/") && gi.contains(".env.*") && gi.contains("!.env.example"));
+
+        let s2 = scan(&dir.to_string_lossy());
+        assert_eq!(s2["security"]["shields_done"], true);
+        assert_eq!(s2["security"]["status"], "clean");
+        let sec_act2 = s2["actions"].as_array().unwrap().iter().find(|a| a["id"] == "secret-shields").unwrap();
+        assert_eq!(sec_act2["done"], true);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

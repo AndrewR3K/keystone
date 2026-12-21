@@ -584,7 +584,7 @@ onBeforeUnmount(() => removeRoving?.())
           class="tb-btn tb-seg"
           :aria-label="panels.rightOpen && state.view !== 'browser' ? 'Hide right panel' : 'Show right panel'"
           :aria-pressed="panels.rightOpen && state.view !== 'browser'"
-          v-tip.bottom="(panels.rightOpen && state.view !== 'browser' ? 'Hide right panel  ' : 'Show right panel (Changes, Browser, Files)  ') + kbd('alt+r')"
+          v-tip.bottom="(panels.rightOpen && state.view !== 'browser' ? 'Hide right panel  ' : 'Show right panel (Changes, Browser, Files, Style System)  ') + kbd('alt+r')"
           @click="onToggleRightPanel"
         >
           <Icon name="panel-right" :size="14" />

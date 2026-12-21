@@ -1056,11 +1056,12 @@ pub fn parse_antigravity_models(text: &str) -> Vec<ModelInfo> {
 
 fn default_antigravity_models() -> Vec<ModelInfo> {
     vec![
-        m("Gemini 4 Hydrogen", "Gemini 4 Hydrogen", "light", 1_000_000),
-        m("Gemini 4 Neon", "Gemini 4 Neon", "standard", 1_000_000),
-        m("Orchestrator (Neon)", "Orchestrator (Neon)", "standard", 1_000_000),
-        m("Gemini 4 Carbon", "Gemini 4 Carbon", "deep", 1_000_000),
-        m("Orchestrator (Carbon)", "Orchestrator (Carbon)", "deep", 1_000_000),
+        m("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)", "light", 1_000_000),
+        m("gemini-4-neon-medium", "Gemini Neon (Medium)", "standard", 1_000_000),
+        m("gemini-4-neon-high", "Gemini Neon (High)", "deep", 1_000_000),
+        m("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "standard", 1_000_000),
+        m("gemini-4-carbon-high", "Gemini Carbon (High)", "deep", 1_000_000),
+        m("gemini-pro-orchestrator", "Orchestrator (Carbon)", "deep", 1_000_000),
     ]
 }
 

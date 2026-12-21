@@ -533,6 +533,13 @@ defineExpose({ reload: load, scan })
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  container-type: inline-size;
+}
+.ds-root.compact .ds-card {
+  padding: 10px 11px;
+}
+.ds-root.compact .ds-head {
+  gap: 8px;
 }
 .ds-head {
   display: flex;
@@ -762,6 +769,18 @@ defineExpose({ reload: load, scan })
 .grow {
   flex: 1;
   min-width: 0;
+}
+@container (max-width: 680px) {
+  .ds-meta-grid,
+  .ds-two {
+    grid-template-columns: 1fr;
+  }
+  .ds-color-grid {
+    grid-template-columns: 1fr;
+  }
+  .ds-fn-k {
+    width: 104px;
+  }
 }
 @media (max-width: 820px) {
   .ds-meta-grid,

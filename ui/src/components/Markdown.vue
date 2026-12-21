@@ -6,7 +6,7 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import { api } from '../api'
 import { inDesktopShell } from '../store'
-import { copyText, theme } from '../ui'
+import { copyText, isDarkTheme } from '../ui'
 import { navigateBrowser } from '../browserBridge'
 import Icon from './Icon.vue'
 
@@ -159,7 +159,9 @@ function modeOf(key: string) {
   return modes[key] || 'preview'
 }
 function svgToHtml(svg: string) {
-  return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111316;color:#e8eaed}svg{max-width:100%;height:auto}</style></head><body>${svg}</body></html>`
+  const bg = isDarkTheme.value ? '#111316' : '#fcfbf8'
+  const fg = isDarkTheme.value ? '#e8eaed' : '#1c1f21'
+  return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;min-height:100vh;display:grid;place-items:center;background:${bg};color:${fg}}svg{max-width:100%;height:auto}</style></head><body>${svg}</body></html>`
 }
 
 // Lazy Mermaid rendering (only downloads chunk when a mermaid block appears)
@@ -171,14 +173,14 @@ let mermaidSeq = 0
 async function renderMermaids() {
   const targets = blocks.value.filter((b) => b.kind === 'mermaid')
   if (!targets.length) return
-  const dark = theme.value === 'dark' || (theme.value === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+  const dark = isDarkTheme.value
   try {
     const mod = await import('mermaid')
     const mermaid = mod.default
     mermaid.initialize({
       startOnLoad: false,
       securityLevel: 'strict',
-      theme: dark ? 'dark' : 'default',
+      theme: dark ? 'dark' : 'neutral',
     })
     mermaidReady = true
     for (const b of targets) {
@@ -197,7 +199,7 @@ async function renderMermaids() {
 }
 
 watch(
-  () => [props.text, theme.value],
+  () => [props.text, isDarkTheme.value],
   () => {
     if (blocks.value.some((b) => b.kind === 'mermaid')) nextTick(renderMermaids)
   },
@@ -406,13 +408,13 @@ function onClick(e: MouseEvent) {
   color: var(--ink);
   max-width: 92vw;
   max-height: 90vh;
-  box-shadow: var(--shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.45));
+  box-shadow: var(--shadow-lg);
 }
 .lightbox:modal {
   overscroll-behavior: contain;
 }
 .lightbox::backdrop {
-  background: rgba(8, 10, 14, 0.72);
+  background: var(--scrim);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -461,7 +463,7 @@ function onClick(e: MouseEvent) {
   border-left-color: var(--good);
 }
 .md :deep(.md-callout-important) {
-  border-left-color: #a074c4;
+  border-left-color: var(--important);
 }
 .md :deep(.md-callout-warning) {
   border-left-color: var(--warn);

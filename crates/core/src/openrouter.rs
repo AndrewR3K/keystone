@@ -709,7 +709,8 @@ pub fn offload_large_output(data_dir: &Path, label: &str, full_text: &str, max_i
         .collect();
     let safe_label = if safe_label.is_empty() { "cmd".to_string() } else { safe_label };
     let log_path = runs_dir.join(format!("or-{}-{}.log", crate::util::new_id("r"), safe_label));
-    let saved = std::fs::write(&log_path, full_text).is_ok();
+    let redacted_full = crate::security::redact_secrets(full_text);
+    let saved = crate::security::write_restricted_file(&log_path, &redacted_full).is_ok();
 
     let head_keep = (max_inline_chars / 5).clamp(1200, 2200);
     let tail_keep = (max_inline_chars / 5).clamp(1200, 2200);
@@ -983,6 +984,20 @@ fn tool_defs(mode: &str, in_app_browser: bool, computer_use: bool, web_search: b
                         "superseded_by": { "type": "integer" }
                     },
                     "required": ["id"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "security_scan",
+                "description": "Run Keystone's deterministic local security scanner on the active workspace (secrets, SAST, untrusted repo hooks/prompt-injections, GitHub Actions pinning, and optional external CVE scanners).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["full", "secrets", "trust", "deps"] },
+                        "run_external": { "type": "boolean" }
+                    }
                 }
             }
         }),
@@ -1281,19 +1296,7 @@ fn tool_defs(mode: &str, in_app_browser: bool, computer_use: bool, web_search: b
 }
 
 fn resolve_ws_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let p = PathBuf::from(rel);
-    let full = if p.is_absolute() { p } else { root.join(p) };
-    let norm_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if let Ok(canon) = std::fs::canonicalize(&full) {
-        if !canon.starts_with(&norm_root) {
-            return Err("Path escapes the workspace folder.".into());
-        }
-        return Ok(canon);
-    }
-    if rel.contains("..") {
-        return Err("Relative '..' path traversal is not allowed.".into());
-    }
-    Ok(full)
+    crate::security::resolve_contained_path(root, rel, false)
 }
 
 /// Resolve a path for `read_file`: allows workspace files AND read-only `.log` files offloaded into
@@ -1320,18 +1323,7 @@ fn resolve_readable_path(root: &Path, data_dir: &Path, rel: &str) -> Result<Path
 }
 
 fn is_secret_env_path(rel: &str) -> bool {
-    let fname = Path::new(rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if fname == ".env" {
-        return true;
-    }
-    if fname.starts_with(".env.") {
-        return !matches!(fname.as_str(), ".env.example" | ".env.sample" | ".env.template");
-    }
-    false
+    crate::security::is_sensitive_path(Path::new(rel))
 }
 
 fn execute_tool(
@@ -1410,6 +1402,9 @@ fn execute_tool(
                 return (false, "Read-only Plan mode blocks editing files.".into(), None);
             }
             let rel = s("path");
+            if bundle.policy.block_secrets && is_secret_env_path(&rel) {
+                return (false, "Blocked by guardrail: editing sensitive credential/.env files is not allowed.".into(), None);
+            }
             let target = s("target");
             let replacement = s("replacement");
             match resolve_ws_path(root, &rel) {
@@ -1441,6 +1436,15 @@ fn execute_tool(
             if let Err(reason) = crate::guardrails::check_bash_command(&cmd_str, Some(root), &bundle.policy) {
                 return (false, reason, None);
             }
+            let hook_payload = json!({
+                "event": "beforeShellExecution",
+                "command": cmd_str,
+                "project_id": project.id,
+                "cwd": project.path,
+            });
+            if let Err(reason) = crate::guardrails::run_custom_hooks(&eng.data_dir, Some(root), "beforeShellExecution", &cmd_str, &hook_payload) {
+                return (false, reason, None);
+            }
             let mut cmd = if cfg!(windows) {
                 let mut c = command(Path::new("powershell.exe"));
                 c.args(["-NoProfile", "-NonInteractive", "-Command", &cmd_str]);
@@ -1450,22 +1454,48 @@ fn execute_tool(
                 c.args(["-c", &cmd_str]);
                 c
             };
-            cmd.current_dir(root);
-            match cmd.output() {
-                Ok(o) => {
-                    let mut text = String::from_utf8_lossy(&o.stdout).to_string();
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    if !err.trim().is_empty() {
-                        if !text.is_empty() {
-                            text.push('\n');
+            cmd.current_dir(root)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+                    let mut timed_out = false;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) => {
+                                if std::time::Instant::now() >= deadline {
+                                    let _ = child.kill();
+                                    timed_out = true;
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(40));
+                            }
+                            Err(_) => break,
                         }
-                        text.push_str(&err);
                     }
-                    let code = o.status.code().unwrap_or(-1);
-                    let trimmed = text.trim();
-                    let body = offload_large_output(&eng.data_dir, "cmd", trimmed, 10_000);
-                    let out = format!("{}\n[exit code: {}]", body, code);
-                    (o.status.success(), out, None)
+                    match child.wait_with_output() {
+                        Ok(o) => {
+                            let mut text = String::from_utf8_lossy(&o.stdout).to_string();
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            if !err.trim().is_empty() {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&err);
+                            }
+                            if timed_out {
+                                text.push_str("\n[Command timed out after 120s and was terminated]");
+                            }
+                            let code = o.status.code().unwrap_or(-1);
+                            let trimmed = text.trim();
+                            let body = offload_large_output(&eng.data_dir, "cmd", trimmed, 10_000);
+                            let out = format!("{}\n[exit code: {}]", body, code);
+                            (o.status.success() && !timed_out, out, None)
+                        }
+                        Err(e) => (false, format!("Command failed: {}", e), None),
+                    }
                 }
                 Err(e) => (false, format!("Command failed: {}", e), None),
             }
@@ -1679,8 +1709,23 @@ fn execute_tool(
                 Err(e) => (false, e, None),
             }
         }
+        "security_scan" => {
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("full");
+            let run_ext = args.get("run_external").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rep = crate::security::scan_repo(root, mode, run_ext);
+            (true, serde_json::to_string_pretty(&rep).unwrap_or_default(), None)
+        }
         "browser_open" | "browser_screenshot" | "browser_read" => {
             let act = name.strip_prefix("browser_").unwrap_or("read");
+            if act == "open" {
+                let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if !u.trim().is_empty() {
+                    let api_url = browser::discover_api_url(&eng.data_dir);
+                    if let Err(e) = crate::web::validate_browser_or_audit_url(Some(&eng.store), &api_url, u) {
+                        return (false, e, None);
+                    }
+                }
+            }
             match browser::call_remote(&eng.data_dir, act, args.clone()) {
                 Ok(mut v) => {
                     let b64 = v.get("base64").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -1689,15 +1734,29 @@ fn execute_tool(
                         o.remove("base64");
                     }
                     let img = if b64.is_empty() { None } else { Some((mime, b64)) };
-                    (true, serde_json::to_string_pretty(&v).unwrap_or_default(), img)
+                    let rendered = serde_json::to_string_pretty(&v).unwrap_or_default();
+                    let out = if act == "read" {
+                        crate::security::fence_untrusted_content("untrusted-browser-content", "browser_read", &rendered)
+                    } else {
+                        rendered
+                    };
+                    (true, out, img)
                 }
                 Err(e) => (false, e, None),
             }
         }
         t if t.starts_with("desktop_") => {
             let act = t.strip_prefix("desktop_").unwrap_or("status");
-            if mode == "plan" && matches!(act, "mouse" | "type" | "key" | "click_element" | "launch") {
-                return (false, "Read-only Plan mode blocks desktop input actions. Switch thread mode to Edit or Full.".into(), None);
+            let mutating_windows = act == "windows"
+                && args.get("action").and_then(|x| x.as_str()).map(|a| a != "list").unwrap_or(false);
+            let mutating_clipboard = act == "clipboard"
+                && args.get("action").and_then(|x| x.as_str()).map(|a| a == "write").unwrap_or(false);
+            if mode == "plan"
+                && (matches!(act, "mouse" | "type" | "key" | "click_element" | "launch")
+                    || mutating_windows
+                    || mutating_clipboard)
+            {
+                return (false, "Read-only Plan mode blocks desktop mutations. Switch thread mode to Request Review, Auto, or Turbo.".into(), None);
             }
             match computer::dispatch(eng, act, args, true) {
                 Ok(mut v) => {
@@ -1869,11 +1928,13 @@ pub fn run_turn(
         if att.get("kind").and_then(|x| x.as_str()) == Some("image") {
             let p = att.get("path").and_then(|x| x.as_str()).unwrap_or("");
             let mime = att.get("mime").and_then(|x| x.as_str()).unwrap_or("image/png");
-            if let Ok(bytes) = std::fs::read(p) {
-                img_parts.push(json!({
-                    "type": "image_url",
-                    "image_url": { "url": format!("data:{};base64,{}", mime, encode_base64(&bytes)) }
-                }));
+            if let Ok(safe_p) = crate::security::resolve_allowed_attachment_path(&eng.data_dir, Some(Path::new(&project.path)), p) {
+                if let Ok(bytes) = std::fs::read(&safe_p) {
+                    img_parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{};base64,{}", mime, encode_base64(&bytes)) }
+                    }));
+                }
             }
         }
     }
@@ -1911,7 +1972,41 @@ pub fn run_turn(
     let mut total_cost = 0.0f64;
     let mut saw_cost = false;
 
-    for step in 0..32 {
+    live.set_steer_mode("live");
+    let push_steers = |messages: &mut Vec<Value>, steers: Vec<crate::runner::QueuedMessage>| -> bool {
+        let mut added = false;
+        for sm in steers {
+            let mut img_parts: Vec<Value> = vec![];
+            for att in &sm.attachments {
+                if att.get("kind").and_then(|x| x.as_str()) == Some("image") {
+                    let p = att.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                    let mime = att.get("mime").and_then(|x| x.as_str()).unwrap_or("image/png");
+                    if let Ok(safe_p) = crate::security::resolve_allowed_attachment_path(&eng.data_dir, Some(Path::new(&project.path)), p) {
+                        if let Ok(bytes) = std::fs::read(&safe_p) {
+                            img_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{};base64,{}", mime, encode_base64(&bytes)) }
+                            }));
+                        }
+                    }
+                }
+            }
+            if img_parts.is_empty() {
+                if !sm.text.trim().is_empty() {
+                    messages.push(json!({ "role": "user", "content": sm.text }));
+                    added = true;
+                }
+            } else {
+                let mut parts = vec![json!({ "type": "text", "text": sm.text })];
+                parts.extend(img_parts);
+                messages.push(json!({ "role": "user", "content": parts }));
+                added = true;
+            }
+        }
+        added
+    };
+
+    for step in 0..48 {
         if live.cancelled.load(Ordering::SeqCst) {
             out.ok = false;
             out.error = Some("Stopped.".into());
@@ -1973,7 +2068,7 @@ pub fn run_turn(
 
         let reader = BufReader::new(resp.into_reader());
         for line in reader.lines() {
-            if live.cancelled.load(Ordering::SeqCst) {
+            if live.cancelled.load(Ordering::SeqCst) || live.has_steers() {
                 break;
             }
             let Ok(line) = line else { break };
@@ -2049,13 +2144,27 @@ pub fn run_turn(
             out.final_text = text_acc.clone();
         }
 
-        if tc_map.is_empty() || live.cancelled.load(Ordering::SeqCst) {
+        if live.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        if tc_map.is_empty() {
+            let steers = live.take_steers();
+            if !steers.is_empty() {
+                if !text_acc.trim().is_empty() {
+                    messages.push(json!({ "role": "assistant", "content": text_acc }));
+                }
+                if push_steers(&mut messages, steers) {
+                    live.set_phase(&eng.store, &thread.id, "Pivoting to steer", chosen_model);
+                    continue;
+                }
+            }
             break;
         }
 
         // Record assistant message with tool_calls and execute each tool.
         let mut assistant_calls = vec![];
         let mut tool_results: Vec<(String, String, Option<(String, String)>)> = vec![];
+        let mut steered_mid_batch = false;
         for (idx, (raw_id, name, raw_args)) in tc_map {
             let call_id = if raw_id.is_empty() { format!("call_{}_{}", step, idx) } else { raw_id };
             let parsed_args: Value = serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({}));
@@ -2064,6 +2173,17 @@ pub fn run_turn(
                 "type": "function",
                 "function": { "name": name, "arguments": if raw_args.is_empty() { "{}".to_string() } else { raw_args.clone() } }
             }));
+            // If user steered mid-batch, skip remaining queued tool calls cleanly while still returning
+            // matching `role: "tool"` entries so the next LLM step satisfies OpenAI/OpenRouter schemas.
+            if steered_mid_batch || live.has_steers() {
+                steered_mid_batch = true;
+                tool_results.push((
+                    call_id,
+                    "Skipped because the user steered this turn mid-batch. Follow the user's new instruction immediately.".into(),
+                    None,
+                ));
+                continue;
+            }
             // Unwrap cache-stable `tool_call` gateway wrapper so approvals and UI reflect the real inner tool.
             let (eff_name, eff_args, bad_wrapper) = if name == "tool_call" {
                 let inner_name = parsed_args.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
@@ -2173,6 +2293,10 @@ pub fn run_turn(
             let mut parts = vec![json!({ "type": "text", "text": "Here is the visual output from the previous tool call:" })];
             parts.extend(follow_images);
             messages.push(json!({ "role": "user", "content": parts }));
+        }
+        let post_steers = live.take_steers();
+        if !post_steers.is_empty() && push_steers(&mut messages, post_steers) {
+            live.set_phase(&eng.store, &thread.id, "Pivoting to steer", chosen_model);
         }
     }
 

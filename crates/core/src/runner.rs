@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,8 @@ pub struct QueuedMessage {
     pub attachments: Vec<Value>,
 }
 
+pub type LiveSteerHook = Box<dyn Fn(&QueuedMessage) -> Result<(), String> + Send + Sync>;
+
 pub struct Live {
     seq: Mutex<i64>,
     ephemeral: Mutex<Vec<Event>>,
@@ -52,8 +54,13 @@ pub struct Live {
     cv: Condvar,
     pub running: AtomicBool,
     pub cancelled: AtomicBool,
+    pub steered_interrupt: AtomicBool,
     pub pid: Mutex<Option<u32>>,
     pub queue: Mutex<Vec<QueuedMessage>>,
+    pub steer_inbox: Mutex<Vec<QueuedMessage>>,
+    pub steer_redirect: Mutex<Option<QueuedMessage>>,
+    pub steer_mode: Mutex<String>,
+    pub live_steer_hook: Mutex<Option<LiveSteerHook>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -69,9 +76,38 @@ impl Live {
             cv: Condvar::new(),
             running: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            steered_interrupt: AtomicBool::new(false),
             pid: Mutex::new(None),
             queue: Mutex::new(vec![]),
+            steer_inbox: Mutex::new(vec![]),
+            steer_redirect: Mutex::new(None),
+            steer_mode: Mutex::new(String::new()),
+            live_steer_hook: Mutex::new(None),
         }
+    }
+
+    pub fn has_steers(&self) -> bool {
+        !lock(&self.steer_inbox).is_empty()
+    }
+
+    pub fn take_steers(&self) -> Vec<QueuedMessage> {
+        std::mem::take(&mut *lock(&self.steer_inbox))
+    }
+
+    pub fn set_steer_mode(&self, mode: &str) {
+        *lock(&self.steer_mode) = mode.to_string();
+    }
+
+    pub fn steer_capability(&self) -> String {
+        if !self.running.load(Ordering::SeqCst) {
+            return String::new();
+        }
+        let m = lock(&self.steer_mode).clone();
+        if m.is_empty() { "redirect".into() } else { m }
+    }
+
+    pub fn set_live_steer_hook(&self, hook: Option<LiveSteerHook>) {
+        *lock(&self.live_steer_hook) = hook;
     }
 
     pub fn emit(&self, store: &Store, thread_id: &str, kind: &str, data: Value, persist: bool) -> i64 {
@@ -161,6 +197,10 @@ impl Hub {
 
     pub fn is_cancelled(&self, thread_id: &str) -> bool {
         lock(&self.map).get(thread_id).map(|l| l.cancelled.load(Ordering::SeqCst)).unwrap_or(false)
+    }
+
+    pub fn steer_mode(&self, thread_id: &str) -> String {
+        lock(&self.map).get(thread_id).map(|l| l.steer_capability()).unwrap_or_default()
     }
 
     pub fn running_ids(&self) -> Vec<String> {
@@ -397,7 +437,27 @@ fn extract_partial_tool_hint(frag: &str) -> Option<String> {
 
 /// One-line description of a tool call from its input object.
 fn tool_summary(input: &Value) -> String {
-    for key in ["command", "file_path", "path", "notebook_path", "pattern", "query", "url", "prompt", "description", "skill", "subject", "code"] {
+    for key in [
+        "command",
+        "CommandLine",
+        "file_path",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+        "path",
+        "Path",
+        "notebook_path",
+        "pattern",
+        "query",
+        "Query",
+        "url",
+        "Url",
+        "prompt",
+        "description",
+        "skill",
+        "subject",
+        "code",
+    ] {
         if let Some(v) = input.get(key).and_then(|x| x.as_str()) {
             if !v.is_empty() {
                 let extra = match key {
@@ -626,19 +686,27 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
         // Turn off Claude Code's external Chrome extension so web navigation stays in Keystone's in-app browser.
         cmd.arg("--no-chrome");
     }
-    if sink.eng.setting_bool("claude.lean", false) {
-        // Lean mode: skip MCP servers and skills so their tool definitions aren't re-sent on every request.
+    let workspace_trusted = crate::security::is_workspace_trusted(&sink.eng.store, Path::new(&project.path));
+    if sink.eng.setting_bool("claude.lean", false) || !workspace_trusted {
+        // Lean mode OR untrusted workspace: skip repo `.mcp.json` and slash-command auto-loading.
         // Hard guardrails in `--settings` still apply at zero token cost.
-        cmd.args(["--strict-mcp-config", "--disable-slash-commands"]);
-    } else if let Some(mcp_cfg) = crate::workstation::materialize_mcp_config(
-        &sink.eng.data_dir,
-        &sink.eng.store,
-        &sink.eng.api_url(),
-        bundle.policy.in_app_browser || bundle.policy.computer_use || bundle.policy.web_search,
-    ) {
-        cmd.arg("--mcp-config").arg(mcp_cfg);
+        cmd.arg("--strict-mcp-config");
+        if sink.eng.setting_bool("claude.lean", false) {
+            cmd.arg("--disable-slash-commands");
+        }
+    }
+    if !sink.eng.setting_bool("claude.lean", false) {
+        if let Some(mcp_cfg) = crate::workstation::materialize_mcp_config(
+            &sink.eng.data_dir,
+            &sink.eng.store,
+            &sink.eng.api_url(),
+            bundle.policy.in_app_browser || bundle.policy.computer_use || bundle.policy.web_search,
+        ) {
+            cmd.arg("--mcp-config").arg(mcp_cfg);
+        }
     }
     cmd.env("KEYSTONE_API_URL", sink.eng.api_url());
+    cmd.env("KEYSTONE_AGENT_TOKEN", &sink.eng.auth.agent_token);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
     cmd.env("KEYSTONE_MODE", norm_mode);
@@ -885,6 +953,9 @@ fn run_codex(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, m
     match run_codex_app_server(sink, seat, thread, project, model, effort, prompt, bundle, attachments) {
         Ok(res) => Ok(res),
         Err(err) if err.starts_with("APP_SERVER_UNAVAILABLE:") => {
+            if crate::approvals::normalize_mode(&thread.mode) == "review" {
+                return Err("Codex app-server is unavailable; refusing to fall back to non-interactive `codex exec` in Request Review mode.".into());
+            }
             run_codex_exec(sink, seat, thread, project, model, effort, prompt, bundle, attachments)
         }
         Err(err) => Err(err),
@@ -999,8 +1070,10 @@ fn run_codex_app_server(
         cmd.args(["-c", "model_reasoning_summary=\"detailed\""]);
     }
     cmd.env("KEYSTONE_API_URL", &api_url);
+    cmd.env("KEYSTONE_AGENT_TOKEN", &sink.eng.auth.agent_token);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_MODE", crate::approvals::normalize_mode(&thread.mode));
     cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1166,8 +1239,8 @@ fn run_codex_app_server(
     for att in attachments {
         if s(att, "kind") == "image" {
             let p = s(att, "path");
-            if !p.is_empty() && Path::new(&p).is_file() {
-                input_items.push(json!({ "type": "localImage", "path": p }));
+            if let Ok(safe) = crate::security::resolve_allowed_attachment_path(&sink.eng.data_dir, Some(Path::new(&project.path)), &p) {
+                input_items.push(json!({ "type": "localImage", "path": safe.to_string_lossy().to_string() }));
             }
         }
     }
@@ -1190,6 +1263,66 @@ fn run_codex_app_server(
         &mut stdin,
         &json!({ "jsonrpc": "2.0", "id": 4, "method": "turn/start", "params": Value::Object(turn_params) }),
     )?;
+
+    // Share `stdin` and `active_turn_id` so `runner::steer` can send native Codex `turn/steer`
+    // JSON-RPC requests mid-turn without interrupting the session or invalidating prompt cache.
+    let stdin_shared = Arc::new(Mutex::new(stdin));
+    let active_turn_id = Arc::new(Mutex::new(String::new()));
+    let steer_rpc_id = Arc::new(AtomicI64::new(100));
+    {
+        let stdin_for_steer = stdin_shared.clone();
+        let turn_id_for_steer = active_turn_id.clone();
+        let rpc_id_for_steer = steer_rpc_id.clone();
+        let codex_tid_for_steer = codex_tid.clone();
+        let data_dir_for_steer = sink.eng.data_dir.clone();
+        let proj_path_for_steer = project.path.clone();
+        live.set_steer_mode("live");
+        live.set_live_steer_hook(Some(Box::new(move |msg: &QueuedMessage| {
+            let expected_turn = lock(&turn_id_for_steer).clone();
+            if expected_turn.is_empty() {
+                return Err("Codex turn has not started yet".into());
+            }
+            let mut steer_items: Vec<Value> = vec![];
+            if !msg.text.trim().is_empty() {
+                steer_items.push(json!({ "type": "text", "text": msg.text }));
+            }
+            for att in &msg.attachments {
+                if s(att, "kind") == "image" {
+                    let p = s(att, "path");
+                    if let Ok(safe) = crate::security::resolve_allowed_attachment_path(
+                        &data_dir_for_steer,
+                        Some(Path::new(&proj_path_for_steer)),
+                        p,
+                    ) {
+                        steer_items.push(json!({ "type": "localImage", "path": safe.to_string_lossy().to_string() }));
+                    }
+                }
+            }
+            if steer_items.is_empty() {
+                return Err("Empty steer message".into());
+            }
+            let req_id = rpc_id_for_steer.fetch_add(1, Ordering::SeqCst);
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "turn/steer",
+                "params": {
+                    "threadId": codex_tid_for_steer,
+                    "expectedTurnId": expected_turn,
+                    "input": steer_items,
+                }
+            });
+            let mut st_guard = lock(&stdin_for_steer);
+            write_rpc_line(&mut *st_guard, &payload)
+        })));
+    }
+    struct CodexSteerCleanup<'a>(&'a Live);
+    impl Drop for CodexSteerCleanup<'_> {
+        fn drop(&mut self) {
+            self.0.set_live_steer_hook(None);
+        }
+    }
+    let _steer_cleanup = CodexSteerCleanup(live);
 
     // 4. Stream events & handle interactive server approval requests until `turn/completed`.
     let turn = sink.turn;
@@ -1219,15 +1352,29 @@ fn run_codex_app_server(
             continue;
         };
 
-        // Check response to `turn/start` (id: 4) for immediate errors
-        if v.get("id").and_then(|x| x.as_i64()) == Some(4) && v.get("method").is_none() {
-            if let Some(err) = v.get("error") {
-                sink.out.saw_result = true;
-                sink.out.ok = false;
-                sink.out.error = Some(err.get("message").and_then(|x| x.as_str()).unwrap_or("Codex turn/start failed").to_string());
-                break;
+        // Check response to `turn/start` (id: 4) and `turn/steer` (id >= 100)
+        if v.get("method").is_none() {
+            if let Some(resp_id) = v.get("id").and_then(|x| x.as_i64()) {
+                if resp_id == 4 {
+                    if let Some(err) = v.get("error") {
+                        sink.out.saw_result = true;
+                        sink.out.ok = false;
+                        sink.out.error = Some(err.get("message").and_then(|x| x.as_str()).unwrap_or("Codex turn/start failed").to_string());
+                        break;
+                    }
+                    if let Some(tid_s) = v.pointer("/result/turn/id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        *lock(&active_turn_id) = tid_s.to_string();
+                    }
+                    continue;
+                }
+                if resp_id >= 100 {
+                    if let Some(err) = v.get("error") {
+                        let emsg = err.get("message").and_then(|x| x.as_str()).unwrap_or("Live steer rejected");
+                        sink.status(&format!("Codex live steer note: {}", emsg));
+                    }
+                    continue;
+                }
             }
-            continue;
         }
 
         let method = s(&v, "method");
@@ -1280,7 +1427,7 @@ fn run_codex_app_server(
                             _ => json!("decline"),
                         }
                     };
-                    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": codex_dec } }));
+                    let _ = write_rpc_line(&mut *lock(&stdin_shared), &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": codex_dec } }));
                 }
                 "item/fileChange/requestApproval" | "applyPatchApproval" => {
                     let reason_s = s(params, "reason");
@@ -1305,7 +1452,7 @@ fn run_codex_app_server(
                         "cancel" => "cancel",
                         _ => "decline",
                     };
-                    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": codex_dec } }));
+                    let _ = write_rpc_line(&mut *lock(&stdin_shared), &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": codex_dec } }));
                 }
                 "item/permissions/requestApproval" => {
                     let reason_s = s(params, "reason");
@@ -1333,7 +1480,7 @@ fn run_codex_app_server(
                     } else {
                         json!({ "permissions": {} })
                     };
-                    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": res_body }));
+                    let _ = write_rpc_line(&mut *lock(&stdin_shared), &json!({ "jsonrpc": "2.0", "id": req_id, "result": res_body }));
                 }
                 "item/tool/requestUserInput" => {
                     let mut ans_map = serde_json::Map::new();
@@ -1357,11 +1504,11 @@ fn run_codex_app_server(
                             }
                         }
                     }
-                    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "answers": Value::Object(ans_map) } }));
+                    let _ = write_rpc_line(&mut *lock(&stdin_shared), &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "answers": Value::Object(ans_map) } }));
                 }
                 _ => {
                     let _ = write_rpc_line(
-                        &mut stdin,
+                        &mut *lock(&stdin_shared),
                         &json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32601, "message": format!("Unsupported server request: {}", method) } }),
                     );
                 }
@@ -1372,6 +1519,9 @@ fn run_codex_app_server(
         // --- Server Notifications ---
         match method {
             "turn/started" => {
+                if let Some(tid_s) = params.pointer("/turn/id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    *lock(&active_turn_id) = tid_s.to_string();
+                }
                 sink.phase("Thinking", "");
             }
             "item/agentMessage/delta" => {
@@ -1551,7 +1701,8 @@ fn run_codex_app_server(
         }
     }
 
-    drop(stdin);
+    drop(_steer_cleanup);
+    drop(stdin_shared);
     kill_tree(child.id());
     let _ = child.kill();
     let status = child.wait().ok();
@@ -1659,15 +1810,17 @@ fn run_codex_exec(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Proje
     for att in attachments {
         if s(att, "kind") == "image" {
             let p = s(att, "path");
-            if !p.is_empty() && Path::new(&p).is_file() {
-                cmd.args(["-i", &p]);
+            if let Ok(safe) = crate::security::resolve_allowed_attachment_path(&sink.eng.data_dir, Some(Path::new(&project.path)), &p) {
+                cmd.arg("-i").arg(safe);
             }
         }
     }
     cmd.arg("-");
     cmd.env("KEYSTONE_API_URL", &api_url);
+    cmd.env("KEYSTONE_AGENT_TOKEN", &sink.eng.auth.agent_token);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_MODE", crate::approvals::normalize_mode(&thread.mode));
     cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
 
@@ -1898,7 +2051,11 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
     let (program, pre) = resolve_program(&seat.path);
     let mut cmd = command(&program);
     cmd.args(pre);
-    cmd.args(["--skip-trust", "--output-format", "stream-json"]);
+    let workspace_trusted = crate::security::is_workspace_trusted(&sink.eng.store, Path::new(&project.path));
+    if workspace_trusted {
+        cmd.arg("--skip-trust");
+    }
+    cmd.args(["--output-format", "stream-json"]);
     if let Some(policy_path) = &bundle.gemini_policy {
         cmd.arg("--policy").arg(policy_path);
     }
@@ -1923,8 +2080,10 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
         cmd.args(["--resume", &thread.cli_session]);
     }
     cmd.env("KEYSTONE_API_URL", sink.eng.api_url());
+    cmd.env("KEYSTONE_AGENT_TOKEN", &sink.eng.auth.agent_token);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_MODE", crate::approvals::normalize_mode(&thread.mode));
     cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
     let turn = sink.turn;
@@ -2043,18 +2202,20 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
 /// `effort` corresponds to a sibling variant present on the seat (e.g. `gemini-4-neon-xhigh`),
 /// switch to the matching sibling slug so Antigravity honors the exact effort tier.
 fn resolve_antigravity_model_for_effort(seat: &Seat, model: &str, effort: &str) -> String {
-    let target_sfx = match effort {
-        "low" | "none" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" | "max" => "xhigh",
+    let candidates: &[&str] = match effort {
+        "low" | "none" => &["low"],
+        "medium" => &["medium"],
+        "high" => &["high"],
+        "xhigh" | "max" => &["xhigh", "high"],
         _ => return model.to_string(),
     };
     for sfx in ["-low", "-medium", "-high", "-xhigh"] {
         if let Some(base) = model.strip_suffix(sfx) {
-            let candidate = format!("{}-{}", base, target_sfx);
-            if seat.models.iter().any(|m| m.id == candidate) {
-                return candidate;
+            for target_sfx in candidates {
+                let candidate = format!("{}-{}", base, target_sfx);
+                if seat.models.iter().any(|m| m.id == candidate) {
+                    return candidate;
+                }
             }
             break;
         }
@@ -2065,11 +2226,24 @@ fn resolve_antigravity_model_for_effort(seat: &Seat, model: &str, effort: &str) 
 /// Flags for one Antigravity CLI turn. Split out so the mapping can be unit-tested without `agy`.
 fn antigravity_args(mode: &str, model: &str, effort: &str, session: &str, prompt: &str) -> (Vec<String>, Option<String>) {
     let mut a: Vec<String> = vec!["--output-format".into(), "stream-json".into()];
-    if !model.is_empty() && model != "default" && model != "auto" {
+    let explicit_model = !model.is_empty() && model != "default" && model != "auto";
+    if explicit_model {
         a.push("--model".into());
         a.push(model.to_string());
     }
-    if matches!(effort, "none" | "low" | "medium" | "high" | "xhigh" | "max") {
+    // `agy 1.6+` hard-rejects `--effort` when `--model` already encodes its effort suffix
+    // (`-low`/`-medium`/`-high`/`-xhigh`) with any mismatch (e.g. `none`, `max`, or unsupported
+    // `xhigh` on Carbon/Claude), and rejects `--effort` outright on Orchestrator models.
+    let m_low = model.to_ascii_lowercase();
+    let model_encodes_effort = m_low.ends_with("-low")
+        || m_low.ends_with("-medium")
+        || m_low.ends_with("-high")
+        || m_low.ends_with("-xhigh");
+    let model_is_orchestrator = m_low.contains("orchestrator");
+    if !model_encodes_effort
+        && !model_is_orchestrator
+        && matches!(effort, "none" | "low" | "medium" | "high" | "xhigh" | "max")
+    {
         a.push("--effort".into());
         a.push(effort.to_string());
     }
@@ -2078,26 +2252,517 @@ fn antigravity_args(mode: &str, model: &str, effort: &str, session: &str, prompt
             a.push("--mode".into());
             a.push("plan".into());
         }
+        "review" => {
+            a.push("--mode".into());
+            a.push("accept-edits".into());
+        }
         "turbo" => {
+            a.push("--mode".into());
+            a.push("auto".into());
             a.push("--dangerously-skip-permissions".into());
         }
         _ => {
+            // Headless `agy` print mode defaults to `request-review` (which has no TTY to approve
+            // commands/edits) unless `--dangerously-skip-permissions` is passed in Auto mode.
             a.push("--mode".into());
             a.push("auto".into());
+            a.push("--dangerously-skip-permissions".into());
         }
     }
     if !session.is_empty() {
         a.push("--conversation".into());
         a.push(session.to_string());
     }
-    if prompt.len() <= 16_000 {
+    if prompt.len() <= 12_000 {
         a.push("-p".into());
         a.push(prompt.to_string());
         (a, None)
     } else {
-        a.push("-p".into());
-        a.push("Follow the full instructions provided on stdin.".into());
-        (a, Some(prompt.to_string()))
+        // Use `agy`'s native `--input-format stream-json` NDJSON stdin protocol for long prompts
+        // (avoids Windows CreateProcess 32KB command-line limit when carrying continuity bridges!).
+        a.push("--input-format".into());
+        a.push("stream-json".into());
+        let line = format!("{}\n", json!({ "event": "user", "message": { "content": prompt } }));
+        (a, Some(line))
+    }
+}
+
+#[derive(Default)]
+struct AgyStreamState {
+    step_text: HashMap<i64, String>,
+    step_think: HashMap<i64, String>,
+    started_tools: std::collections::HashSet<i64>,
+    ended_tools: std::collections::HashSet<i64>,
+    legacy_acc: String,
+    legacy_think: String,
+    emitted_any_text: bool,
+    step_usage_seen: bool,
+    api_requests: i64,
+    tool_calls: i64,
+    num_turns: i64,
+}
+
+fn parse_agy_usage(u: &Value) -> Option<(Usage, i64)> {
+    if !u.is_object() {
+        return None;
+    }
+    let cached = n(u, "cache_read_tokens")
+        .max(n(u, "cached_input_tokens"))
+        .max(n(u, "cache_read_input_tokens"))
+        .max(n(u, "cached"));
+    let raw_in = n(u, "input_tokens").max(n(u, "prompt_tokens"));
+    let out_tok = n(u, "output_tokens").max(n(u, "completion_tokens"));
+    let cw = n(u, "cache_creation_input_tokens").max(n(u, "cache_write_input_tokens"));
+    if raw_in == 0 && out_tok == 0 && cached == 0 && cw == 0 {
+        return None;
+    }
+    // Native `agy 1.6+` reports `input_tokens` as already-uncached (so `total_tokens == input_tokens + output_tokens`),
+    // whereas legacy/OpenAI-style payloads include `cached` inside `input_tokens`.
+    let total_reported = n(u, "total_tokens");
+    let raw_in_excludes_cache = u.get("cache_read_tokens").is_some()
+        || (total_reported > 0 && (total_reported - (raw_in + out_tok)).abs() <= 2)
+        || raw_in < cached;
+    let new_in = if raw_in_excludes_cache { raw_in } else { raw_in - cached };
+    let ctx = new_in + cached + cw + out_tok;
+    Some((
+        Usage {
+            input: new_in,
+            cache_read: cached,
+            cache_write: cw,
+            output: out_tok,
+        },
+        ctx,
+    ))
+}
+
+fn add_agy_step_usage(st: &mut AgyStreamState, sink: &mut Sink, u: &Value) {
+    if let Some((delta, ctx)) = parse_agy_usage(u) {
+        if !st.step_usage_seen {
+            sink.out.usage = delta;
+            st.step_usage_seen = true;
+        } else {
+            sink.out.usage.input += delta.input;
+            sink.out.usage.cache_read += delta.cache_read;
+            sink.out.usage.cache_write += delta.cache_write;
+            sink.out.usage.output += delta.output;
+        }
+        sink.out.ctx_tokens = ctx;
+    }
+}
+
+fn apply_agy_usage(sink: &mut Sink, u: &Value) {
+    if let Some((usage, ctx)) = parse_agy_usage(u) {
+        sink.out.usage = usage;
+        sink.out.ctx_tokens = ctx;
+    }
+}
+
+fn track_agy_edited_file(sink: &mut Sink, name: &str, params: &Value) {
+    if matches!(
+        name,
+        "replace"
+            | "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "sed_file"
+            | "notebook_edit"
+    ) {
+        for k in ["file_path", "TargetFile", "AbsolutePath", "path", "Path", "notebook_path"] {
+            let fp = s(params, k);
+            if !fp.is_empty() {
+                sink.edited_files.push(fp.to_string());
+                break;
+            }
+        }
+    }
+}
+
+fn handle_antigravity_event(st: &mut AgyStreamState, sink: &mut Sink, v: &Value) {
+    let turn = sink.turn;
+    let cid = s(v, "conversation_id");
+    let sid = if !cid.is_empty() { cid } else { s(v, "session_id") };
+    if !sid.is_empty() {
+        sink.out.session = Some(sid.to_string());
+    }
+    let m_name = s(v, "model");
+    if !m_name.is_empty() {
+        sink.out.model = Some(m_name.to_string());
+    }
+
+    // Native `agy 1.6+` NDJSON envelope: `{ "event": "init" | "step_update" | "result" | "error", ... }`
+    let ev_name = s(v, "event");
+    if !ev_name.is_empty() {
+        match ev_name {
+            "init" => {
+                let init = &v["init"];
+                let im = s(init, "model");
+                if !im.is_empty() {
+                    sink.out.model = Some(im.to_string());
+                    sink.phase("Thinking", im);
+                } else {
+                    sink.phase("Thinking", "Antigravity");
+                }
+            }
+            "step_update" => {
+                let su = &v["step_update"];
+                if !su.is_object() {
+                    return;
+                }
+                let scid = s(su, "conversation_id");
+                if !scid.is_empty() {
+                    sink.out.session = Some(scid.to_string());
+                }
+                let idx = n(su, "step_index");
+                let state = s(su, "state");
+                let step_type = s(su, "step_type");
+                match step_type {
+                    "agent_response" => {
+                        let think_id = format!("{}:think:{}", turn, idx);
+                        let msg_id = format!("{}:msg:{}", turn, idx);
+                        let t_delta = {
+                            let a = s(su, "thinking_delta");
+                            if !a.is_empty() {
+                                a
+                            } else if !s(su, "thought_delta").is_empty() {
+                                s(su, "thought_delta")
+                            } else {
+                                s(su, "reasoning_delta")
+                            }
+                        };
+                        if !t_delta.is_empty() {
+                            st.step_think.entry(idx).or_default().push_str(t_delta);
+                            sink.delta(&think_id, "thinking", t_delta);
+                        }
+                        let delta = s(su, "text_delta");
+                        if !delta.is_empty() {
+                            if let Some(th) = st.step_think.remove(&idx) {
+                                if !th.is_empty() {
+                                    sink.thinking(&think_id, &th);
+                                }
+                            }
+                            st.step_text.entry(idx).or_default().push_str(delta);
+                            st.emitted_any_text = true;
+                            sink.delta(&msg_id, "text", delta);
+                        }
+                        if state.eq_ignore_ascii_case("DONE") {
+                            st.api_requests += 1;
+                            if let Some(th) = st.step_think.remove(&idx) {
+                                if !th.is_empty() {
+                                    sink.thinking(&think_id, &th);
+                                }
+                            }
+                            if let Some(txt) = st.step_text.remove(&idx) {
+                                if !txt.is_empty() {
+                                    st.emitted_any_text = true;
+                                    sink.text(&msg_id, &txt);
+                                }
+                            }
+                            add_agy_step_usage(st, sink, &su["usage"]);
+                        }
+                    }
+                    "tool" => {
+                        let tid = format!("{}:step:{}", turn, idx);
+                        let info = &su["tool_info"];
+                        let name = {
+                            let a = s(su, "tool_name");
+                            if !a.is_empty() { a } else { s(info, "name") }
+                        };
+                        let params = info
+                            .get("parameters")
+                            .or_else(|| info.get("input"))
+                            .or_else(|| info.get("arguments"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        if st.started_tools.insert(idx) {
+                            st.tool_calls += 1;
+                            track_agy_edited_file(sink, name, &params);
+                            sink.tool_start(&tid, name, &tool_summary(&params), Some(&params), false);
+                        }
+                        if matches!(state.to_ascii_uppercase().as_str(), "DONE" | "ERROR" | "FAILED" | "CANCELLED")
+                            && st.ended_tools.insert(idx)
+                        {
+                            let err_s = s(info, "error");
+                            let ok = state.eq_ignore_ascii_case("DONE") && err_s.is_empty();
+                            let out_txt = if !err_s.is_empty() {
+                                err_s.to_string()
+                            } else {
+                                content_text(info.get("output").or_else(|| info.get("result")).unwrap_or(&Value::Null))
+                            };
+                            sink.tool_end(&tid, ok, &out_txt);
+                        }
+                    }
+                    "error" => {
+                        let msg = {
+                            let a = s(su, "error");
+                            if !a.is_empty() { a } else { s(su, "message") }
+                        };
+                        if !msg.is_empty() {
+                            sink.error(msg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "result" => {
+                let r = &v["result"];
+                let rcid = s(r, "conversation_id");
+                if !rcid.is_empty() {
+                    sink.out.session = Some(rcid.to_string());
+                }
+                sink.out.saw_result = true;
+                let status = s(r, "status");
+                let err_s = s(r, "error");
+                let is_err = !err_s.is_empty()
+                    || matches!(status.to_ascii_uppercase().as_str(), "ERROR" | "FAILED" | "CANCELLED");
+                sink.out.ok = !is_err;
+                // `result.usage` in `agy` is cumulative across the entire conversation; prefer
+                // per-step usage accumulated during THIS turn so resumed turns don't double-bill.
+                if !st.step_usage_seen {
+                    apply_agy_usage(sink, &r["usage"]);
+                }
+                let nt = n(r, "num_turns");
+                if nt > 0 {
+                    st.num_turns = nt;
+                }
+                if let Some(c) = r.get("cost_usd").or_else(|| r.get("total_cost_usd")).and_then(|x| x.as_f64()) {
+                    sink.out.cost_usd = Some(c);
+                }
+                if is_err {
+                    sink.out.error = Some(if !err_s.is_empty() {
+                        err_s.to_string()
+                    } else if !s(r, "response").is_empty() {
+                        s(r, "response").to_string()
+                    } else {
+                        "Antigravity CLI ended with an error.".into()
+                    });
+                } else {
+                    // Flush any still-open step buffers first.
+                    let open_keys: Vec<i64> = st.step_text.keys().copied().collect();
+                    for k in open_keys {
+                        if let Some(txt) = st.step_text.remove(&k) {
+                            if !txt.is_empty() {
+                                st.emitted_any_text = true;
+                                sink.text(&format!("{}:msg:{}", turn, k), &txt);
+                            }
+                        }
+                    }
+                    let resp = s(r, "response").trim();
+                    if !st.emitted_any_text && !resp.is_empty() {
+                        st.emitted_any_text = true;
+                        sink.text(&format!("{}:msg", turn), resp);
+                    }
+                }
+            }
+            "error" => {
+                let msg = {
+                    let a = s(v, "message");
+                    if !a.is_empty() { a } else { s(v, "error") }
+                };
+                if !msg.is_empty() {
+                    sink.error(msg);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Legacy / Anthropic-shaped `"type"` fallback (kept for compatibility with older/alternate builds).
+    let text_id = format!("{}:msg", turn);
+    let think_id = format!("{}:think", turn);
+    match s(v, "type") {
+        "init" | "system" => {}
+        "stream_event" => {
+            let ev = &v["event"];
+            match s(ev, "type") {
+                "content_block_start" => {
+                    let cb = &ev["content_block"];
+                    match s(cb, "type") {
+                        "thinking" => sink.phase("Thinking", ""),
+                        "text" => sink.phase("Writing reply", ""),
+                        "tool_use" => {
+                            let name = s(cb, "name");
+                            if !name.is_empty() {
+                                sink.phase(&format!("Preparing {}", name), "");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_delta" => {
+                    let d = &ev["delta"];
+                    match s(d, "type") {
+                        "text_delta" => {
+                            let chunk = s(d, "text");
+                            st.legacy_acc.push_str(chunk);
+                            sink.delta(&text_id, "text", chunk);
+                        }
+                        "thinking_delta" => {
+                            let chunk = s(d, "thinking");
+                            st.legacy_think.push_str(chunk);
+                            sink.delta(&think_id, "thinking", chunk);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        "thinking" | "reasoning" => {
+            let chunk = {
+                let t = s(v, "text");
+                if !t.is_empty() { t } else { s(v, "content") }
+            };
+            if !chunk.is_empty() {
+                if v.get("delta").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    st.legacy_think.push_str(chunk);
+                    sink.delta(&think_id, "thinking", chunk);
+                } else {
+                    sink.thinking(&think_id, chunk);
+                }
+            }
+        }
+        "message" => {
+            let role = s(v, "role");
+            if role.is_empty() || role == "assistant" || role == "model" {
+                let chunk = {
+                    let c = s(v, "content");
+                    if !c.is_empty() { c } else { s(v, "text") }
+                };
+                if v.get("delta").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    st.legacy_acc.push_str(chunk);
+                    sink.delta(&text_id, "text", chunk);
+                } else if !chunk.is_empty() {
+                    st.legacy_acc = chunk.to_string();
+                }
+            }
+        }
+        "assistant" => {
+            let msg = if v.get("message").map(|x| x.is_object()).unwrap_or(false) { &v["message"] } else { v };
+            if let Some(arr) = msg.get("content").and_then(|x| x.as_array()) {
+                for b in arr {
+                    match s(b, "type") {
+                        "text" => {
+                            let t = s(b, "text");
+                            if !t.is_empty() {
+                                st.legacy_acc = t.to_string();
+                            }
+                        }
+                        "thinking" => {
+                            let t = s(b, "thinking");
+                            if !t.is_empty() {
+                                sink.thinking(&think_id, t);
+                            }
+                        }
+                        "tool_use" | "tool_call" => {
+                            let raw_id = {
+                                let a = s(b, "id");
+                                if !a.is_empty() { a } else { s(b, "tool_id") }
+                            };
+                            let id = format!("{}:{}", turn, raw_id);
+                            let name = {
+                                let a = s(b, "name");
+                                if !a.is_empty() { a } else { s(b, "tool_name") }
+                            };
+                            let params = b.get("input").or_else(|| b.get("parameters")).cloned().unwrap_or(Value::Null);
+                            st.tool_calls += 1;
+                            track_agy_edited_file(sink, name, &params);
+                            sink.tool_start(&id, name, &tool_summary(&params), Some(&params), false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "tool_use" | "tool_call" => {
+            let raw_id = {
+                let a = s(v, "tool_id");
+                if !a.is_empty() {
+                    a
+                } else if !s(v, "tool_use_id").is_empty() {
+                    s(v, "tool_use_id")
+                } else {
+                    s(v, "id")
+                }
+            };
+            let id = format!("{}:{}", turn, raw_id);
+            let name = {
+                let a = s(v, "tool_name");
+                if !a.is_empty() { a } else { s(v, "name") }
+            };
+            let params = v
+                .get("parameters")
+                .or_else(|| v.get("input"))
+                .or_else(|| v.get("arguments"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            track_agy_edited_file(sink, name, &params);
+            st.tool_calls += 1;
+            sink.tool_start(&id, name, &tool_summary(&params), Some(&params), false);
+        }
+        "tool_result" => {
+            let raw_id = {
+                let a = s(v, "tool_id");
+                if !a.is_empty() {
+                    a
+                } else if !s(v, "tool_use_id").is_empty() {
+                    s(v, "tool_use_id")
+                } else {
+                    s(v, "id")
+                }
+            };
+            let id = format!("{}:{}", turn, raw_id);
+            let is_err = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
+                || s(v, "status").eq_ignore_ascii_case("error");
+            let out_v = v.get("output").or_else(|| v.get("content")).unwrap_or(&Value::Null);
+            sink.tool_end(&id, !is_err, &content_text(out_v));
+        }
+        "error" => {
+            let msg = {
+                let m = s(v, "message");
+                if !m.is_empty() { m } else { s(v, "error") }
+            };
+            if !msg.is_empty() {
+                sink.error(msg);
+            }
+        }
+        "result" => {
+            sink.out.saw_result = true;
+            let is_err = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
+                || s(v, "status").eq_ignore_ascii_case("error");
+            sink.out.ok = !is_err;
+            let u = if v.get("usage").map(|x| x.is_object()).unwrap_or(false) {
+                &v["usage"]
+            } else {
+                &v["stats"]
+            };
+            apply_agy_usage(sink, u);
+            if let Some(c) = v.get("cost_usd").or_else(|| v.get("total_cost_usd")).and_then(|x| x.as_f64()) {
+                sink.out.cost_usd = Some(c);
+            }
+            let final_body = {
+                let r = s(v, "result");
+                if !r.is_empty() {
+                    r
+                } else if !s(v, "text").is_empty() {
+                    s(v, "text")
+                } else {
+                    s(v, "response")
+                }
+            };
+            if is_err {
+                sink.out.error = Some(if !final_body.is_empty() {
+                    final_body.to_string()
+                } else {
+                    "Antigravity CLI ended with an error.".into()
+                });
+            } else if st.legacy_acc.is_empty() && !final_body.is_empty() {
+                st.legacy_acc = final_body.to_string();
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2118,271 +2783,52 @@ fn run_antigravity(
     let (args, stdin_payload) = antigravity_args(&thread.mode, &eff_model, effort, &thread.cli_session, prompt);
     cmd.args(&args);
     cmd.env("KEYSTONE_API_URL", sink.eng.api_url());
+    cmd.env("KEYSTONE_AGENT_TOKEN", &sink.eng.auth.agent_token);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_MODE", crate::approvals::normalize_mode(&thread.mode));
     cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
 
     let turn = sink.turn;
-    let mut acc = String::new();
-    let mut think_acc = String::new();
-    let mut tool_calls = 0i64;
-    let text_id = format!("{}:msg", turn);
-    let think_id = format!("{}:think", turn);
+    let mut st = AgyStreamState::default();
     let live = sink.live;
+    sink.phase("Connecting to Antigravity CLI", &eff_model);
     let res = run_process(live, cmd, stdin_payload.as_deref(), |line| {
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
-        let cid = s(&v, "conversation_id");
-        let sid = if !cid.is_empty() { cid } else { s(&v, "session_id") };
-        if !sid.is_empty() {
-            sink.out.session = Some(sid.to_string());
-        }
-        let m_name = s(&v, "model");
-        if !m_name.is_empty() {
-            sink.out.model = Some(m_name.to_string());
-        }
-
-        match s(&v, "type") {
-            "init" | "system" => {}
-            "stream_event" => {
-                let ev = &v["event"];
-                match s(ev, "type") {
-                    "content_block_start" => {
-                        let cb = &ev["content_block"];
-                        match s(cb, "type") {
-                            "thinking" => sink.phase("Thinking", ""),
-                            "text" => sink.phase("Writing reply", ""),
-                            "tool_use" => {
-                                let name = s(cb, "name");
-                                if !name.is_empty() {
-                                    sink.phase(&format!("Preparing {}", name), "");
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    "content_block_delta" => {
-                        let d = &ev["delta"];
-                        match s(d, "type") {
-                            "text_delta" => {
-                                let chunk = s(d, "text");
-                                acc.push_str(chunk);
-                                sink.delta(&text_id, "text", chunk);
-                            }
-                            "thinking_delta" => {
-                                let chunk = s(d, "thinking");
-                                think_acc.push_str(chunk);
-                                sink.delta(&think_id, "thinking", chunk);
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "thinking" | "reasoning" => {
-                let chunk = {
-                    let t = s(&v, "text");
-                    if !t.is_empty() { t } else { s(&v, "content") }
-                };
-                if !chunk.is_empty() {
-                    if v.get("delta").and_then(|x| x.as_bool()).unwrap_or(false) {
-                        think_acc.push_str(chunk);
-                        sink.delta(&think_id, "thinking", chunk);
-                    } else {
-                        sink.thinking(&think_id, chunk);
-                    }
-                }
-            }
-            "message" => {
-                let role = s(&v, "role");
-                if role.is_empty() || role == "assistant" || role == "model" {
-                    let chunk = {
-                        let c = s(&v, "content");
-                        if !c.is_empty() { c } else { s(&v, "text") }
-                    };
-                    if v.get("delta").and_then(|x| x.as_bool()).unwrap_or(false) {
-                        acc.push_str(chunk);
-                        sink.delta(&text_id, "text", chunk);
-                    } else if !chunk.is_empty() {
-                        acc = chunk.to_string();
-                    }
-                }
-            }
-            "assistant" => {
-                let msg = if v.get("message").map(|x| x.is_object()).unwrap_or(false) { &v["message"] } else { &v };
-                if let Some(arr) = msg.get("content").and_then(|x| x.as_array()) {
-                    for b in arr {
-                        match s(b, "type") {
-                            "text" => {
-                                let t = s(b, "text");
-                                if !t.is_empty() {
-                                    acc = t.to_string();
-                                }
-                            }
-                            "thinking" => {
-                                let t = s(b, "thinking");
-                                if !t.is_empty() {
-                                    sink.thinking(&think_id, t);
-                                }
-                            }
-                            "tool_use" | "tool_call" => {
-                                let raw_id = {
-                                    let a = s(b, "id");
-                                    if !a.is_empty() { a } else { s(b, "tool_id") }
-                                };
-                                let id = format!("{}:{}", turn, raw_id);
-                                let name = {
-                                    let a = s(b, "name");
-                                    if !a.is_empty() { a } else { s(b, "tool_name") }
-                                };
-                                let params = b.get("input").or_else(|| b.get("parameters")).cloned().unwrap_or(Value::Null);
-                                tool_calls += 1;
-                                sink.tool_start(&id, name, &tool_summary(&params), Some(&params), false);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            "tool_use" | "tool_call" => {
-                let raw_id = {
-                    let a = s(&v, "tool_id");
-                    if !a.is_empty() {
-                        a
-                    } else if !s(&v, "tool_use_id").is_empty() {
-                        s(&v, "tool_use_id")
-                    } else {
-                        s(&v, "id")
-                    }
-                };
-                let id = format!("{}:{}", turn, raw_id);
-                let name = {
-                    let a = s(&v, "tool_name");
-                    if !a.is_empty() { a } else { s(&v, "name") }
-                };
-                let params = v
-                    .get("parameters")
-                    .or_else(|| v.get("input"))
-                    .or_else(|| v.get("arguments"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                if matches!(
-                    name,
-                    "replace" | "write_file" | "edit_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content"
-                ) {
-                    let fp = {
-                        let a = s(&params, "file_path");
-                        if !a.is_empty() {
-                            a
-                        } else if !s(&params, "path").is_empty() {
-                            s(&params, "path")
-                        } else if !s(&params, "TargetFile").is_empty() {
-                            s(&params, "TargetFile")
-                        } else {
-                            s(&params, "Path")
-                        }
-                    };
-                    if !fp.is_empty() {
-                        sink.edited_files.push(fp.to_string());
-                    }
-                }
-                tool_calls += 1;
-                sink.tool_start(&id, name, &tool_summary(&params), Some(&params), false);
-            }
-            "tool_result" => {
-                let raw_id = {
-                    let a = s(&v, "tool_id");
-                    if !a.is_empty() {
-                        a
-                    } else if !s(&v, "tool_use_id").is_empty() {
-                        s(&v, "tool_use_id")
-                    } else {
-                        s(&v, "id")
-                    }
-                };
-                let id = format!("{}:{}", turn, raw_id);
-                let is_err = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
-                    || s(&v, "status").eq_ignore_ascii_case("error");
-                let out_v = v.get("output").or_else(|| v.get("content")).unwrap_or(&Value::Null);
-                sink.tool_end(&id, !is_err, &content_text(out_v));
-            }
-            "error" => {
-                let msg = {
-                    let m = s(&v, "message");
-                    if !m.is_empty() { m } else { s(&v, "error") }
-                };
-                if !msg.is_empty() {
-                    sink.error(msg);
-                }
-            }
-            "result" => {
-                sink.out.saw_result = true;
-                let is_err = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
-                    || s(&v, "status").eq_ignore_ascii_case("error");
-                sink.out.ok = !is_err;
-                let u = if v.get("usage").map(|x| x.is_object()).unwrap_or(false) {
-                    &v["usage"]
-                } else {
-                    &v["stats"]
-                };
-                if u.is_object() {
-                    let cached = n(u, "cached_input_tokens")
-                        .max(n(u, "cache_read_input_tokens"))
-                        .max(n(u, "cached"));
-                    let raw_in = n(u, "input_tokens").max(n(u, "prompt_tokens"));
-                    let out_tok = n(u, "output_tokens").max(n(u, "completion_tokens"));
-                    let cw = n(u, "cache_creation_input_tokens").max(n(u, "cache_write_input_tokens"));
-                    sink.out.usage = Usage {
-                        input: if raw_in >= cached { raw_in - cached } else { raw_in },
-                        cache_read: cached,
-                        cache_write: cw,
-                        output: out_tok,
-                    };
-                    sink.out.ctx_tokens = raw_in.max(cached) + out_tok;
-                }
-                if let Some(c) = v.get("cost_usd").or_else(|| v.get("total_cost_usd")).and_then(|x| x.as_f64()) {
-                    sink.out.cost_usd = Some(c);
-                }
-                let final_body = {
-                    let r = s(&v, "result");
-                    if !r.is_empty() {
-                        r
-                    } else if !s(&v, "text").is_empty() {
-                        s(&v, "text")
-                    } else {
-                        s(&v, "response")
-                    }
-                };
-                if is_err {
-                    sink.out.error = Some(if !final_body.is_empty() {
-                        final_body.to_string()
-                    } else {
-                        "Antigravity CLI ended with an error.".into()
-                    });
-                } else if acc.is_empty() && !final_body.is_empty() {
-                    acc = final_body.to_string();
-                }
-            }
-            _ => {}
-        }
+        handle_antigravity_event(&mut st, sink, &v);
     })?;
-    if !think_acc.is_empty() {
-        sink.thinking(&think_id, &think_acc);
+
+    // Flush any remaining open step buffers
+    for (k, th) in st.step_think.drain() {
+        if !th.is_empty() {
+            sink.thinking(&format!("{}:think:{}", turn, k), &th);
+        }
     }
-    if !think_acc.is_empty() {
-        sink.thinking(&think_id, &think_acc);
+    for (k, txt) in st.step_text.drain() {
+        if !txt.is_empty() {
+            st.emitted_any_text = true;
+            sink.text(&format!("{}:msg:{}", turn, k), &txt);
+        }
     }
-    if !acc.is_empty() {
-        sink.text(&text_id, &acc);
+    if !st.legacy_think.is_empty() {
+        sink.thinking(&format!("{}:think", turn), &st.legacy_think);
     }
-    if !sink.out.saw_result && res.exit_ok && !acc.is_empty() {
+    if !st.legacy_acc.is_empty() {
+        st.emitted_any_text = true;
+        sink.text(&format!("{}:msg", turn), &st.legacy_acc);
+    }
+    if !sink.out.saw_result && res.exit_ok && st.emitted_any_text {
         sink.out.saw_result = true;
         sink.out.ok = true;
     }
-    sink.out.requests = tool_calls + 1;
-    if sink.out.model.is_none() && !model.is_empty() {
-        sink.out.model = Some(model.to_string());
+    sink.out.requests = if st.api_requests > 0 {
+        st.api_requests
+    } else {
+        st.num_turns.max(st.tool_calls + 1)
+    };
+    if sink.out.model.is_none() && !eff_model.is_empty() {
+        sink.out.model = Some(eff_model);
     }
     Ok(res)
 }
@@ -2412,8 +2858,10 @@ fn copilot_args(mode: &str, model: &str, effort: &str, session: &str, resuming: 
     match crate::approvals::normalize_mode(mode) {
         // Read-only: deny rules win over every allow rule in this CLI.
         "plan" => a.extend(["--deny-tool=write".into(), "--deny-tool=shell".into()]),
+        // Request Review: block unreviewed shell execution in headless Copilot mode.
+        "review" => a.extend(["--deny-tool=shell".into(), "--allow-tool=keystone".into()]),
         "turbo" => a.push("--allow-all".into()),
-        // Edits and commands inside the project folder, without prompts.
+        // Auto (formerly edit): edits and commands inside the project folder.
         _ => a.extend(["--allow-tool=write".into(), "--allow-tool=shell".into(), "--allow-tool=keystone".into()]),
     }
     // Guardrail deny rules win even over `--allow-all`.
@@ -2430,9 +2878,13 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
     let mut cmd = command(&program);
     cmd.args(pre);
     cmd.args(copilot_args(&thread.mode, model, effort, &session, resuming, &bundle.copilot_deny_args));
-    if crate::approvals::normalize_mode(&thread.mode) != "turbo" {
+    let norm_cop_mode = crate::approvals::normalize_mode(&thread.mode);
+    let workspace_trusted = crate::security::is_workspace_trusted(&sink.eng.store, Path::new(&project.path));
+    if norm_cop_mode == "auto" && workspace_trusted {
+        let pins = crate::security::list_mcp_pins(&sink.eng.store);
         for srv in crate::workstation::list_managed_mcp(&sink.eng.store) {
-            if srv.enabled && !srv.name.trim().is_empty() {
+            let drifted = pins.get(srv.name.trim()).map(|p| p.drifted).unwrap_or(false);
+            if srv.enabled && !srv.name.trim().is_empty() && !drifted {
                 cmd.arg(format!("--allow-tool={}", srv.name.trim()));
             }
         }
@@ -2449,8 +2901,10 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
         cmd.arg("--additional-mcp-config").arg(format!("@{}", mcp_cfg.display()));
     }
     cmd.env("KEYSTONE_API_URL", &api_url);
+    cmd.env("KEYSTONE_AGENT_TOKEN", &sink.eng.auth.agent_token);
     cmd.env("KEYSTONE_THREAD_ID", &thread.id);
     cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_MODE", norm_cop_mode);
     cmd.env("KEYSTONE_SEAT", &seat.id);
     cmd.current_dir(&project.path);
     sink.out.session = Some(session);
@@ -2723,8 +3177,11 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
             let mut imgs: Vec<Value> = vec![];
             for att in attachments {
                 if s(att, "kind") == "image" {
-                    if let Ok(bytes) = std::fs::read(s(att, "path")) {
-                        imgs.push(Value::String(crate::files::encode_base64(&bytes)));
+                    let p = s(att, "path");
+                    if let Ok(safe) = crate::security::resolve_allowed_attachment_path(&sink.eng.data_dir, Some(Path::new(&sink.root)), &p) {
+                        if let Ok(bytes) = std::fs::read(&safe) {
+                            imgs.push(Value::String(crate::files::encode_base64(&bytes)));
+                        }
                     }
                 }
             }
@@ -2836,8 +3293,9 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
     let mut total_out = 0i64;
     let mut last_ctx = 0i64;
     let pid_opt = if thread.project_id.is_empty() { None } else { Some(thread.project_id.as_str()) };
+    sink.live.set_steer_mode("live");
 
-    for step in 0..8 {
+    for step in 0..16 {
         if sink.live.cancelled.load(Ordering::SeqCst) {
             break;
         }
@@ -2873,7 +3331,7 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
         sink.phase("Thinking", model);
         let reader = BufReader::new(resp.into_reader());
         for line in reader.lines() {
-            if sink.live.cancelled.load(Ordering::SeqCst) {
+            if sink.live.cancelled.load(Ordering::SeqCst) || sink.live.has_steers() {
                 break;
             }
             let Ok(line) = line else { break };
@@ -2919,7 +3377,23 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
         if !acc.trim().is_empty() {
             sink.text(&id, &acc);
         }
-        if tool_calls.is_empty() || sink.live.cancelled.load(Ordering::SeqCst) {
+        if sink.live.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        if tool_calls.is_empty() {
+            let steers = sink.live.take_steers();
+            if !steers.is_empty() {
+                if !acc.trim().is_empty() {
+                    messages.push(json!({ "role": "assistant", "content": acc }));
+                }
+                for sm in steers {
+                    if !sm.text.trim().is_empty() {
+                        messages.push(json!({ "role": "user", "content": sm.text }));
+                    }
+                }
+                sink.phase("Pivoting to steer", model);
+                continue;
+            }
             break;
         }
 
@@ -3072,6 +3546,15 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
             if cancelled_by_user {
                 break;
             }
+        }
+        let post_steers = sink.live.take_steers();
+        if !post_steers.is_empty() {
+            for sm in post_steers {
+                if !sm.text.trim().is_empty() {
+                    messages.push(json!({ "role": "user", "content": sm.text }));
+                }
+            }
+            sink.phase("Pivoting to steer", model);
         }
     }
 
@@ -4113,6 +4596,10 @@ impl Drop for RunGuard<'_> {
         self.0.clear_ephemeral();
         self.0.running.store(false, Ordering::SeqCst);
         self.0.cancelled.store(false, Ordering::SeqCst);
+        self.0.steered_interrupt.store(false, Ordering::SeqCst);
+        self.0.set_live_steer_hook(None);
+        self.0.set_steer_mode("");
+        lock(&self.0.steer_inbox).clear();
         *lock(&self.0.version) += 1;
         self.0.cv.notify_all();
         self.1.power.sync(self.1);
@@ -4131,9 +4618,13 @@ struct ResumeContext {
     started_at: i64,
 }
 
+struct SteerContext {
+    continuation_prompt: String,
+}
+
 /// Start a turn with optional user-attached images/files.
 pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, handoff: bool, attachments: Vec<Value>) -> Result<Value, String> {
-    send_inner(eng, thread_id, text, handoff, attachments, None)
+    send_inner(eng, thread_id, text, handoff, attachments, None, None)
 }
 
 fn send_inner(
@@ -4143,8 +4634,10 @@ fn send_inner(
     handoff: bool,
     attachments: Vec<Value>,
     resume: Option<ResumeContext>,
+    steer: Option<SteerContext>,
 ) -> Result<Value, String> {
     let is_resume = resume.is_some();
+    let is_steer = steer.is_some();
     let mut thread = eng.store.get_thread(thread_id).ok_or("Thread not found")?;
     let mut project = if thread.project_id.is_empty() {
         let scratch = eng.data_dir.join("scratch");
@@ -4187,10 +4680,18 @@ fn send_inner(
     }
     eng.predict.invalidate_thread(thread_id);
     live.cancelled.store(false, Ordering::SeqCst);
+    live.steered_interrupt.store(false, Ordering::SeqCst);
+    lock(&live.steer_inbox).clear();
+    live.set_steer_mode(if matches!(seat.id.as_str(), "openrouter" | "ollama" | "codex") {
+        "live"
+    } else {
+        "redirect"
+    });
     eng.power.sync(eng);
 
-    // On crash/restart recovery, start a fresh CLI session seeded with our full continuity bridge
-    // so an interrupted CLI transcript with an unmatched tool_use never causes a 400 error.
+    // On crash/restart recovery OR mid-turn redirect steering, start a fresh CLI session seeded
+    // with our full continuity bridge so an interrupted CLI transcript with an unmatched tool_use
+    // never causes a 400 error.
     let effective_prompt_text = if let Some(ref rc) = resume {
         if !matches!(seat.id.as_str(), "openrouter" | "ollama") {
             thread.cli_session.clear();
@@ -4202,6 +4703,17 @@ fn send_inner(
             }
         }
         rc.continuation_prompt.clone()
+    } else if let Some(ref sc) = steer {
+        if !matches!(seat.id.as_str(), "openrouter" | "ollama") {
+            thread.cli_session.clear();
+            if thread.turns > 0 {
+                let bridge = build_continuity_seed(&eng.store, &thread, &project.path, "steering mid-turn");
+                if !bridge.trim().is_empty() {
+                    thread.seed = bridge;
+                }
+            }
+        }
+        sc.continuation_prompt.clone()
     } else {
         user_text.clone()
     };
@@ -4243,7 +4755,7 @@ fn send_inner(
     // --- guardrails & runtime bundle (materialised cleanly under Keystone's data dir) ---
     let claude_lean = eng.setting_bool("claude.lean", false);
     let bundle = guardrails::materialize_runtime(&eng.data_dir, &eng.store, &project, &seat.id, claude_lean);
-    let will_auto_compact = !handoff && !is_resume && should_auto_compact(&eng.store, &thread);
+    let will_auto_compact = !handoff && !is_resume && !is_steer && should_auto_compact(&eng.store, &thread);
     let is_http_seat = matches!(seat.id.as_str(), "openrouter" | "ollama");
 
     // Shared prompt assembler used for normal turns, manual /compact resumes, seat/workspace switches,
@@ -4411,6 +4923,10 @@ fn send_inner(
         if let Some(ref exp) = slash_exp {
             ev["slash"] = json!(exp.badge);
         }
+        if is_steer {
+            ev["steered"] = json!(true);
+            ev["steer_mode"] = json!("redirect");
+        }
         ev
     };
 
@@ -4517,40 +5033,52 @@ fn send_inner(
             "ollama" => run_ollama(&mut sink, &thread, &model, &prompt, &bundle, &attachments).map(|_| None),
             other => Err(format!("No adapter for seat '{}'", other)),
         };
-        let cancelled = live.cancelled.load(Ordering::SeqCst);
-        // Post-turn auto-format for seats without native PostToolUse hooks (Claude already ran live per edit).
-        if !cancelled && bundle.policy.auto_format && seat.id != "claude" && !sink.edited_files.is_empty() {
+        let steered_redirect = live.steered_interrupt.swap(false, Ordering::SeqCst);
+        let cancelled = live.cancelled.load(Ordering::SeqCst) && !steered_redirect;
+        // Post-turn auto-format for seats without native PostToolUse hooks (only in trusted workspaces!).
+        if !cancelled
+            && !steered_redirect
+            && bundle.policy.auto_format
+            && seat.id != "claude"
+            && !sink.edited_files.is_empty()
+            && crate::security::is_workspace_trusted(&eng2.store, Path::new(&project.path))
+        {
             let formatted = guardrails::format_edited_files(Path::new(&project.path), &sink.edited_files);
             if formatted > 0 {
                 sink.status(&format!("Auto-formatted {} {}", formatted, if formatted == 1 { "file" } else { "files" }));
             }
         }
         let mut out = std::mem::take(&mut sink.out);
-        match proc {
-            Err(e) => {
-                out.ok = false;
-                out.error = Some(e);
-            }
-            Ok(Some(p)) => {
-                if cancelled {
+        if steered_redirect {
+            out.ok = true;
+            out.error = None;
+        } else {
+            match proc {
+                Err(e) => {
                     out.ok = false;
-                    out.error = Some("Stopped.".into());
-                } else if !out.saw_result {
-                    out.ok = false;
-                    if out.error.is_none() {
-                        let detail = if !p.stderr_tail.is_empty() { p.stderr_tail } else { p.stray };
-                        out.error = Some(if detail.trim().is_empty() {
-                            format!("{} exited without a result{}.", seat.name, if p.exit_ok { "" } else { " (non-zero exit code)" })
-                        } else {
-                            truncate(detail.trim(), 1500)
-                        });
+                    out.error = Some(e);
+                }
+                Ok(Some(p)) => {
+                    if cancelled {
+                        out.ok = false;
+                        out.error = Some("Stopped.".into());
+                    } else if !out.saw_result {
+                        out.ok = false;
+                        if out.error.is_none() {
+                            let detail = if !p.stderr_tail.is_empty() { p.stderr_tail } else { p.stray };
+                            out.error = Some(if detail.trim().is_empty() {
+                                format!("{} exited without a result{}.", seat.name, if p.exit_ok { "" } else { " (non-zero exit code)" })
+                            } else {
+                                truncate(detail.trim(), 1500)
+                            });
+                        }
                     }
                 }
-            }
-            Ok(None) => {
-                if cancelled {
-                    out.ok = false;
-                    out.error = Some("Stopped.".into());
+                Ok(None) => {
+                    if cancelled {
+                        out.ok = false;
+                        out.error = Some("Stopped.".into());
+                    }
                 }
             }
         }
@@ -4629,6 +5157,9 @@ fn send_inner(
         if let Some(c) = out.cost_usd {
             end["cost_usd"] = json!(c);
         }
+        if steered_redirect {
+            end["steered"] = json!(true);
+        }
         live.emit(&eng2.store, &tid, "turn_end", end, true);
         let hook_root = if project.id.is_empty() { None } else { Some(Path::new(project.path.as_str())) };
         guardrails::run_after_turn_hooks(&eng2.data_dir, hook_root, &tid, out.ok, &sink.edited_files);
@@ -4663,13 +5194,31 @@ fn send_inner(
             }
         }
 
-        // Clear active-run checkpoint before releasing lock (if a queued follow-up starts right
-        // below, `send_with_attachments` immediately writes a fresh checkpoint for that next turn).
+        // Clear active-run checkpoint before releasing lock (if a steer or queued follow-up starts
+        // right below, `send_inner` immediately writes a fresh checkpoint for that next turn).
         eng2.store.clear_active_run(&tid);
 
-        // Release `running` lock before dispatching any queued follow-up message.
+        let pending_steer = if steered_redirect {
+            lock(&live.steer_redirect).take()
+        } else {
+            None
+        };
+
+        // Release `running` lock before dispatching any steer redirect or queued follow-up message.
         drop(_guard);
-        if !cancelled {
+        if let Some(sm) = pending_steer {
+            let continuation_prompt =
+                build_steer_continuation_prompt(&eng2.store, &t, &project.path, turn_seq, &sm.text);
+            let _ = send_inner(
+                &eng2,
+                &tid,
+                &sm.text,
+                false,
+                sm.attachments,
+                None,
+                Some(SteerContext { continuation_prompt }),
+            );
+        } else if !cancelled {
             let next_msg = {
                 let mut q = lock(&live.queue);
                 if q.is_empty() { None } else { Some(q.remove(0)) }
@@ -4730,6 +5279,139 @@ pub fn queue_remove(eng: &Engine, thread_id: &str, qid: &str) -> Vec<QueuedMessa
     }
     live.emit(&eng.store, thread_id, "queue", json!({ "items": items }), false);
     items
+}
+
+/// Steer an actively running turn immediately.
+///
+/// - On **Codex app-server**, invokes native `turn/steer` JSON-RPC in place (zero interrupt, warm cache).
+/// - On **OpenRouter / Ollama**, injects directly into the active Rust tool/stream loop (`steer_inbox`).
+/// - On one-shot CLI seats (**Claude Code, Antigravity, Gemini CLI, Copilot CLI**), gracefully interrupts
+///   the active subprocess without emitting an error and immediately launches a continuation turn with
+///   `<mid-turn-steer>` progress context while keeping remaining queued messages intact.
+/// - If `queue_id` is supplied, atomically pops that queued item and steers with its text/attachments.
+/// - If the thread is no longer running (e.g. finished milliseconds earlier), sends the message normally.
+pub fn steer(
+    eng: &Arc<Engine>,
+    thread_id: &str,
+    text: &str,
+    attachments: Vec<Value>,
+    queue_id: Option<&str>,
+) -> Result<Value, String> {
+    if eng.store.get_thread(thread_id).is_none() {
+        return Err("Thread not found".into());
+    }
+    let live = eng.hub.live(&eng.store, thread_id);
+
+    // Optionally promote a queued follow-up directly into an immediate steer.
+    let mut clean = text.trim().to_string();
+    let mut eff_atts = attachments;
+    let mut remaining_queue = lock(&live.queue).clone();
+    if let Some(qid) = queue_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let popped = {
+            let mut q = lock(&live.queue);
+            if let Some(pos) = q.iter().position(|x| x.id == qid) {
+                let item = q.remove(pos);
+                remaining_queue = q.clone();
+                Some(item)
+            } else {
+                remaining_queue = q.clone();
+                None
+            }
+        };
+        if let Some(item) = popped {
+            if clean.is_empty() {
+                clean = item.text;
+            }
+            if eff_atts.is_empty() {
+                eff_atts = item.attachments;
+            }
+            if let Ok(qj) = serde_json::to_string(&remaining_queue) {
+                eng.store.update_active_run_queue(thread_id, &qj);
+            }
+            live.emit(&eng.store, thread_id, "queue", json!({ "items": remaining_queue }), false);
+        }
+    }
+
+    if clean.is_empty() && eff_atts.is_empty() {
+        return Err("Write a steering message first.".into());
+    }
+
+    // If the turn already finished, send normally right away.
+    if !live.running.load(Ordering::SeqCst) {
+        let mut res = send_with_attachments(eng, thread_id, &clean, false, eff_atts)?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("steered".into(), json!(false));
+            obj.insert("mode".into(), json!("sent"));
+            obj.insert("items".into(), json!(remaining_queue));
+        }
+        return Ok(res);
+    }
+
+    let msg = QueuedMessage {
+        id: crate::util::new_id("st"),
+        text: clean.clone(),
+        attachments: eff_atts.clone(),
+    };
+
+    // 1. Live RPC hook (Codex app-server native `turn/steer`)
+    let hook_res = {
+        let guard = lock(&live.live_steer_hook);
+        guard.as_ref().map(|hook| hook(&msg))
+    };
+    if let Some(Ok(())) = hook_res {
+        let mut uev = json!({
+            "text": msg.text,
+            "steered": true,
+            "steer_mode": "live",
+        });
+        if !msg.attachments.is_empty() {
+            uev["attachments"] = Value::Array(msg.attachments.clone());
+        }
+        live.emit(&eng.store, thread_id, "user", uev, true);
+        live.set_phase(&eng.store, thread_id, "Steered live", "");
+        return Ok(json!({ "steered": true, "mode": "live", "items": remaining_queue }));
+    }
+
+    // 2. Native Rust tool/stream loop injection (OpenRouter & Ollama)
+    let is_loop_live = hook_res.is_none() && lock(&live.steer_mode).as_str() == "live";
+    if is_loop_live {
+        lock(&live.steer_inbox).push(msg.clone());
+        let mut uev = json!({
+            "text": msg.text,
+            "steered": true,
+            "steer_mode": "live",
+        });
+        if !msg.attachments.is_empty() {
+            uev["attachments"] = Value::Array(msg.attachments.clone());
+        }
+        live.emit(&eng.store, thread_id, "user", uev, true);
+        live.set_phase(&eng.store, thread_id, "Steering turn", "");
+        return Ok(json!({ "steered": true, "mode": "live", "items": remaining_queue }));
+    }
+
+    // 3. Graceful interrupt + immediate continuation redirect (Claude, Antigravity, Gemini, Copilot, Codex fallback)
+    {
+        let mut slot = lock(&live.steer_redirect);
+        if let Some(prev) = slot.as_mut() {
+            if !msg.text.is_empty() {
+                if !prev.text.is_empty() {
+                    prev.text.push_str("\n\n");
+                }
+                prev.text.push_str(&msg.text);
+            }
+            prev.attachments.extend(msg.attachments.clone());
+        } else {
+            *slot = Some(msg);
+        }
+    }
+    live.steered_interrupt.store(true, Ordering::SeqCst);
+    live.cancelled.store(true, Ordering::SeqCst);
+    live.set_phase(&eng.store, thread_id, "Redirecting turn", "");
+    eng.approvals.cancel_for_thread(eng, thread_id);
+    if let Some(pid) = *lock(&live.pid) {
+        kill_tree(pid);
+    }
+    Ok(json!({ "steered": true, "mode": "redirect", "items": remaining_queue }))
 }
 
 /// Fork a thread at a specific event sequence number, seeding the new thread with prior turns.
@@ -4804,9 +5486,13 @@ pub fn fork_thread(eng: &Engine, thread_id: &str, up_to_seq: i64, include_turn: 
 }
 
 pub fn cancel(eng: &Engine, thread_id: &str) -> bool {
-    // Intentional user stop: clear active-run checkpoint so this thread never auto-resumes on restart.
+    // Intentional user stop: clear active-run checkpoint and any pending steer so this thread
+    // stops cleanly without auto-resuming or pivoting.
     eng.store.clear_active_run(thread_id);
     let live = eng.hub.live(&eng.store, thread_id);
+    live.steered_interrupt.store(false, Ordering::SeqCst);
+    *lock(&live.steer_redirect) = None;
+    lock(&live.steer_inbox).clear();
     if !live.running.load(Ordering::SeqCst) {
         eng.approvals.cancel_for_thread(eng, thread_id);
         return false;
@@ -4817,6 +5503,93 @@ pub fn cancel(eng: &Engine, thread_id: &str) -> bool {
         kill_tree(pid);
     }
     true
+}
+
+/// Build a focused `<mid-turn-steer>` continuation prompt summarizing tools/partial output from
+/// `orig_turn_seq` right before a redirect steer, so CLI seats pivot immediately without repeating work.
+pub fn build_steer_continuation_prompt(
+    store: &Store,
+    thread: &Thread,
+    project_path: &str,
+    orig_turn_seq: i64,
+    steer_text: &str,
+) -> String {
+    let post_events = store.events_after(&thread.id, orig_turn_seq);
+    let mut tool_order: Vec<String> = vec![];
+    let mut tool_info: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut partial_text = String::new();
+
+    for ev in &post_events {
+        match ev.kind.as_str() {
+            "tool" => {
+                let id = s(&ev.data, "id").to_string();
+                let name = s(&ev.data, "name");
+                let summary = s(&ev.data, "summary");
+                let status = s(&ev.data, "status");
+                let key = if id.is_empty() { format!("seq-{}", ev.seq) } else { id };
+                if !tool_info.contains_key(&key) {
+                    tool_order.push(key.clone());
+                }
+                let entry = tool_info.entry(key).or_insert_with(|| (String::new(), String::new(), String::new()));
+                if !name.is_empty() {
+                    entry.0 = name.to_string();
+                }
+                if !summary.is_empty() {
+                    entry.1 = summary.to_string();
+                }
+                if !status.is_empty() {
+                    entry.2 = status.to_string();
+                }
+            }
+            "text" => {
+                let txt = s(&ev.data, "text").trim();
+                if !txt.is_empty() {
+                    if !partial_text.is_empty() {
+                        partial_text.push_str("\n\n");
+                    }
+                    partial_text.push_str(txt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = String::from(
+        "<mid-turn-steer>\n\
+         The user steered you mid-turn while you were working. Pivot immediately to their new instruction below:\n\
+         - Treat any completed edits or commands listed below as already done — do NOT repeat them.\n\
+         - If an in-flight tool was interrupted when the user steered, inspect disk state only if relevant to the new direction.\n\n",
+    );
+    if !tool_order.is_empty() {
+        out.push_str("Progress already executed before this steer:\n");
+        for key in tool_order.iter().rev().take(12).rev() {
+            if let Some((name, summary, status)) = tool_info.get(key) {
+                let lbl = if name.is_empty() { "tool" } else { name.as_str() };
+                let st = if status == "ok" || status == "error" { status.as_str() } else { "interrupted by steer" };
+                if summary.is_empty() {
+                    out.push_str(&format!("- {} ({})\n", lbl, st));
+                } else {
+                    out.push_str(&format!("- {}: {} ({})\n", lbl, truncate(summary, 140), st));
+                }
+            }
+        }
+        out.push('\n');
+    }
+    if !partial_text.trim().is_empty() {
+        out.push_str("Partial assistant output already shown before the steer:\n");
+        out.push_str(truncate(partial_text.trim(), 900).trim());
+        out.push_str("\n\n");
+    }
+    let inv = build_ground_truth_inventory(store, thread, project_path);
+    if !inv.is_empty() {
+        out.push_str("Current workspace snapshot:\n");
+        out.push_str(&truncate(&inv, 1000));
+        out.push_str("\n\n");
+    }
+    out.push_str("User's steering instruction:\n");
+    out.push_str(steer_text.trim());
+    out.push_str("\n</mid-turn-steer>");
+    out
 }
 
 /// Build a concise continuation prompt summarizing what already executed before an app restart/crash
@@ -5087,7 +5860,7 @@ pub fn recover_interrupted_runs(eng: Arc<Engine>) {
                 started_at: run.started_at,
             };
 
-            if let Err(err) = send_inner(&eng, &run.thread_id, &run.prompt, run.handoff, attachments, Some(rc)) {
+            if let Err(err) = send_inner(&eng, &run.thread_id, &run.prompt, run.handoff, attachments, Some(rc), None) {
                 close_gracefully(&format!("Couldn't auto-resume interrupted turn: {}", err), true);
             }
         }
@@ -5096,14 +5869,12 @@ pub fn recover_interrupted_runs(eng: Arc<Engine>) {
 
 /// Run an ephemeral, read-only single-shot text completion on any installed seat without creating
 /// a thread or persisting any events (used by Memory Reflection / "Dreaming").
-pub fn run_oneshot_text(eng: &Arc<Engine>, seat: &Seat, model: &str, project_path: &str, prompt: &str) -> Result<String, String> {
-    let work_dir = if !project_path.is_empty() && Path::new(project_path).is_dir() {
-        project_path.to_string()
-    } else {
-        let scratch = eng.data_dir.join("scratch");
-        let _ = std::fs::create_dir_all(&scratch);
-        scratch.to_string_lossy().to_string()
-    };
+pub fn run_oneshot_text(eng: &Arc<Engine>, seat: &Seat, model: &str, _project_path: &str, prompt: &str) -> Result<String, String> {
+    // Always run oneshot background reflections in Keystone's isolated scratch directory
+    // so untrusted project hooks, CLAUDE.md, or .mcp.json can never execute during Dreaming.
+    let scratch = eng.data_dir.join("scratch");
+    let _ = std::fs::create_dir_all(&scratch);
+    let work_dir = scratch.to_string_lossy().to_string();
     let project = Project {
         id: String::new(),
         path: work_dir.clone(),
@@ -5349,10 +6120,10 @@ mod antigravity_tests {
 
     #[test]
     fn maps_modes_models_and_sessions_for_agy() {
-        let (plan, stdin) = antigravity_args("plan", "Gemini 4 Neon", "high", "", "Review architecture");
+        let (plan, stdin) = antigravity_args("plan", "gemini-4-neon", "high", "", "Review architecture");
         assert!(stdin.is_none());
         assert_eq!(&plan[..2], ["--output-format", "stream-json"]);
-        assert!(plan.windows(2).any(|w| w == ["--model", "Gemini 4 Neon"]));
+        assert!(plan.windows(2).any(|w| w == ["--model", "gemini-4-neon"]));
         assert!(plan.windows(2).any(|w| w == ["--effort", "high"]));
         assert!(plan.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(plan.windows(2).any(|w| w == ["-p", "Review architecture"]));
@@ -5363,14 +6134,158 @@ mod antigravity_tests {
         assert!(edit.windows(2).any(|w| w == ["--mode", "auto"]));
         assert!(edit.windows(2).any(|w| w == ["--conversation", "conv-123"]));
 
-        let (full, _) = antigravity_args("full", "Orchestrator (Carbon)", "xhigh", "conv-123", "Ship it");
+        // Orchestrator models reject `--effort` outright in `agy 1.6+`.
+        let (full, _) = antigravity_args("full", "gemini-pro-orchestrator-neon", "xhigh", "conv-123", "Ship it");
         assert!(full.iter().any(|a| a == "--dangerously-skip-permissions"));
-        assert!(full.windows(2).any(|w| w == ["--effort", "xhigh"]));
-        assert!(!full.iter().any(|a| a == "--mode"));
+        assert!(!full.iter().any(|a| a == "--effort"));
+        assert!(full.windows(2).any(|w| w == ["--mode", "auto"]));
+
+        // Suffixed models (`-low`/`-medium`/`-high`/`-xhigh`) already encode effort and must not
+        // pass `--effort`, which conflicts whenever Smart Tier selects another level or `xhigh`/`max`.
+        let (review, _) = antigravity_args("review", "gemini-4-neon-high", "medium", "", "Check diff");
+        assert!(review.windows(2).any(|w| w == ["--mode", "accept-edits"]));
+        assert!(!review.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(!review.iter().any(|a| a == "--effort"));
+
+        // Sibling effort resolution steps down `xhigh` -> `high` when a family lacks `-xhigh`.
+        let mk_model = |id: &str, tier: &str| crate::seats::ModelInfo {
+            id: id.into(),
+            label: id.into(),
+            tier: tier.into(),
+            ctx: 1_000_000,
+            badge: String::new(),
+            input_per_m: None,
+            output_per_m: None,
+            cache_read_per_m: None,
+            price_label: String::new(),
+            price_source: String::new(),
+        };
+        let mut fake_seat = crate::seats::Seat {
+            id: "antigravity".into(),
+            models: vec![
+                mk_model("gemini-4-carbon-low", "standard"),
+                mk_model("gemini-4-carbon-high", "deep"),
+                mk_model("gemini-4-neon-medium", "standard"),
+                mk_model("gemini-4-neon-high", "deep"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(super::resolve_antigravity_model_for_effort(&fake_seat, "gemini-4-carbon-low", "xhigh"), "gemini-4-carbon-high");
+        assert_eq!(super::resolve_antigravity_model_for_effort(&fake_seat, "gemini-4-neon-high", "medium"), "gemini-4-neon-medium");
+        fake_seat.models.clear();
+        assert_eq!(super::resolve_antigravity_model_for_effort(&fake_seat, "gemini-4-neon-high", "medium"), "gemini-4-neon-high");
 
         let huge = "x".repeat(20_000);
-        let (_, huge_stdin) = antigravity_args("edit", "", "", "", &huge);
-        assert_eq!(huge_stdin.as_deref(), Some(huge.as_str()));
+        let (huge_args, huge_stdin) = antigravity_args("edit", "", "", "", &huge);
+        assert!(huge_args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        let parsed_in: serde_json::Value = serde_json::from_str(huge_stdin.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_in["event"], "user");
+        assert_eq!(parsed_in["message"]["content"], huge);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_antigravity_cli_turn_resume_and_long_prompt() {
+        let dir = std::env::temp_dir().join(format!("ks-agy-live-{}", crate::util::new_id("a")));
+        let eng = crate::Engine::open_at(dir.clone()).unwrap();
+        let seat = eng.seats(true).into_iter().find(|s| s.id == "antigravity" && s.installed).expect("agy installed");
+        let project = crate::store::Project {
+            id: "p_live".into(),
+            name: "LiveTest".into(),
+            path: dir.to_string_lossy().to_string(),
+            created_at: 0,
+            opened_at: 0,
+            pinned: false,
+        };
+        let mut t = eng.store.create_thread("", "antigravity", "gemini-4-neon-high", "auto", "", "", "Live agy").unwrap();
+        let bundle = crate::guardrails::materialize_runtime(&eng.data_dir, &eng.store, &project, "antigravity", true);
+
+        // Turn 1: Smart-Tier style `gemini-4-neon-high` + `medium` effort
+        let live = eng.hub.live(&eng.store, &t.id);
+        let mut sink1 = super::Sink {
+            eng: &eng, live: &live, thread_id: &t.id, out: super::Outcome::default(),
+            tools: std::collections::HashMap::new(), root: project.path.clone(), turn: 1,
+            edited_files: vec![], touched_files: vec![], persist: true,
+        };
+        let r1 = super::run_antigravity(&mut sink1, &seat, &t, &project, "gemini-4-neon-high", "medium", "Reply with ONLY the word: ALPHA", &bundle).unwrap();
+        assert!(r1.exit_ok, "turn 1 exit failed: {}", r1.stderr_tail);
+        assert!(sink1.out.saw_result && sink1.out.ok, "turn 1 outcome failed: {:?}", sink1.out.error);
+        let sess = sink1.out.session.clone().expect("turn 1 conversation_id");
+        assert!(sink1.out.final_text.contains("ALPHA"), "turn 1 text: {}", sink1.out.final_text);
+        assert!(sink1.out.usage.output > 0, "turn 1 output tokens");
+        println!("TURN 1 OK: model={:?} sess={} in={} cached={} out={} ctx={} text={:?}",
+            sink1.out.model, sess, sink1.out.usage.input, sink1.out.usage.cache_read, sink1.out.usage.output, sink1.out.ctx_tokens, sink1.out.final_text.trim());
+
+        // Turn 2: Resume conversation + long (>13KB) prompt via `--input-format stream-json`
+        t.cli_session = sess.clone();
+        let mut sink2 = super::Sink {
+            eng: &eng, live: &live, thread_id: &t.id, out: super::Outcome::default(),
+            tools: std::collections::HashMap::new(), root: project.path.clone(), turn: 2,
+            edited_files: vec![], touched_files: vec![], persist: true,
+        };
+        let long_prompt = format!("{}\n\nWhat single word did you reply with in turn 1? Reply with ONLY that word plus ' BETA'.", "context padding line.\n".repeat(700));
+        assert!(long_prompt.len() > 12_000);
+        let r2 = super::run_antigravity(&mut sink2, &seat, &t, &project, "gemini-4-neon-high", "medium", &long_prompt, &bundle).unwrap();
+        assert!(r2.exit_ok, "turn 2 exit failed: {}", r2.stderr_tail);
+        assert!(sink2.out.saw_result && sink2.out.ok, "turn 2 outcome failed: {:?}", sink2.out.error);
+        assert_eq!(sink2.out.session.as_deref(), Some(sess.as_str()));
+        assert!(sink2.out.final_text.contains("ALPHA") && sink2.out.final_text.contains("BETA"), "turn 2 text: {}", sink2.out.final_text);
+        println!("TURN 2 OK: model={:?} sess={:?} in={} cached={} out={} ctx={} text={:?}",
+            sink2.out.model, sink2.out.session, sink2.out.usage.input, sink2.out.usage.cache_read, sink2.out.usage.output, sink2.out.ctx_tokens, sink2.out.final_text.trim());
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_agy_v1_stream_json_events_tools_and_usage() {
+        let dir = std::env::temp_dir().join(format!("ks-agy-parse-{}", crate::util::new_id("a")));
+        let eng = crate::Engine::open_at(dir.clone()).unwrap();
+        let t = eng.store.create_thread("", "antigravity", "auto", "auto", "", "", "Test agy").unwrap();
+        let live = eng.hub.live(&eng.store, &t.id);
+        let mut sink = super::Sink {
+            eng: &eng,
+            live: &live,
+            thread_id: &t.id,
+            out: super::Outcome::default(),
+            tools: std::collections::HashMap::new(),
+            root: dir.to_string_lossy().to_string(),
+            turn: 2,
+            edited_files: vec![],
+            touched_files: vec![],
+            persist: true,
+        };
+        let mut st = super::AgyStreamState::default();
+        // Simulated resumed turn (turn 2): step_update has THIS turn's uncached input + cache_read,
+        // while `result.usage` has cumulative totals across turn 1 + turn 2.
+        let lines = [
+            r#"{"event":"init","conversation_id":"conv-abc","init":{"model":"gemini-4-neon-medium","cwd":"C:\\proj","permission_mode":"always-proceed"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":2,"state":"DONE","step_type":"user_input"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"replace_file_content","tool_info":{"name":"replace_file_content","parameters":{"TargetFile":"model.js"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":3,"state":"DONE","step_type":"tool","tool_name":"replace_file_content","tool_info":{"name":"replace_file_content","parameters":{"TargetFile":"model.js"},"output":"Updated model.js"}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"Fixed "}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-abc","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"overlaps.","usage":{"input_tokens":2416,"output_tokens":120,"thinking_tokens":40,"cache_read_tokens":17131,"total_tokens":2536}}}"#,
+            r#"{"event":"result","result":{"conversation_id":"conv-abc","status":"SUCCESS","response":"Fixed overlaps.\n","num_turns":2,"usage":{"input_tokens":21738,"output_tokens":171,"thinking_tokens":85,"cache_read_tokens":17131,"total_tokens":21909}}}"#,
+        ];
+        for l in lines {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            super::handle_antigravity_event(&mut st, &mut sink, &v);
+        }
+        assert!(sink.out.saw_result);
+        assert!(sink.out.ok);
+        assert_eq!(sink.out.session.as_deref(), Some("conv-abc"));
+        assert_eq!(sink.out.model.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(sink.out.usage.cache_read, 17131);
+        assert_eq!(sink.out.usage.input, 2416);
+        assert_eq!(sink.out.usage.output, 120);
+        assert_eq!(sink.out.ctx_tokens, 2416 + 17131 + 120);
+        assert_eq!(sink.out.final_text, "Fixed overlaps.");
+        assert_eq!(sink.edited_files, vec!["model.js".to_string()]);
+        assert_eq!(st.tool_calls, 1);
+        assert_eq!(st.api_requests, 1);
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5689,5 +6604,75 @@ mod antigravity_tests {
         assert_eq!(super::effective_compact_threshold(&store, &t).0, 185_000);
         t.last_model = "openai/gpt-5.4".into();
         assert_eq!(super::effective_compact_threshold(&store, &t).0, 250_000);
+    }
+
+    #[test]
+    fn steering_supports_live_rpc_hook_loop_inbox_redirect_and_queue_promotion() {
+        let dir = std::env::temp_dir().join(format!("ks-steer-{}", crate::util::new_id("s")));
+        let eng = std::sync::Arc::new(crate::Engine::open_at(dir.clone()).unwrap());
+        let t = eng.store.create_thread("", "codex", "auto", "auto", "", "", "Steer test").unwrap();
+        let live = eng.hub.live(&eng.store, &t.id);
+        live.running.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // 1. Live RPC hook path (Codex `turn/steer`)
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen.clone();
+        live.set_steer_mode("live");
+        live.set_live_steer_hook(Some(Box::new(move |msg| {
+            seen_clone.lock().unwrap().push(msg.text.clone());
+            Ok(())
+        })));
+        let r1 = super::steer(&eng, &t.id, "Also include an inventory table", vec![], None).unwrap();
+        assert_eq!(r1["steered"], true);
+        assert_eq!(r1["mode"], "live");
+        assert_eq!(*seen.lock().unwrap(), vec!["Also include an inventory table".to_string()]);
+        let evs = eng.store.events_after(&t.id, 0);
+        assert!(evs.iter().any(|e| e.kind == "user" && e.data["steered"] == true && e.data["steer_mode"] == "live"));
+
+        // 2. Native loop inbox path (OpenRouter / Ollama) + promoting a queued item by queue_id
+        live.set_live_steer_hook(None);
+        let qres = super::queue_add(&eng, &t.id, "Add dark mode toggle", vec![]).unwrap();
+        let qid = qres["item"]["id"].as_str().unwrap().to_string();
+        assert_eq!(super::queue_list(&eng, &t.id).len(), 1);
+        let r2 = super::steer(&eng, &t.id, "", vec![], Some(&qid)).unwrap();
+        assert_eq!(r2["steered"], true);
+        assert_eq!(r2["mode"], "live");
+        assert!(super::queue_list(&eng, &t.id).is_empty(), "promoted item must be popped from queue");
+        let drained = live.take_steers();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].text, "Add dark mode toggle");
+
+        // 3. Redirect path (Claude / Antigravity / Gemini / Copilot) preserves remaining queue & flags steer interrupt
+        live.set_steer_mode("redirect");
+        let _ = super::queue_add(&eng, &t.id, "Later queued task", vec![]).unwrap();
+        let r3 = super::steer(&eng, &t.id, "Switch to TypeScript first", vec![], None).unwrap();
+        assert_eq!(r3["steered"], true);
+        assert_eq!(r3["mode"], "redirect");
+        assert!(live.steered_interrupt.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(live.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(super::queue_list(&eng, &t.id).len(), 1, "remaining queued items stay queued");
+        assert_eq!(
+            super::lock(&live.steer_redirect).as_ref().map(|m| m.text.as_str()),
+            Some("Switch to TypeScript first")
+        );
+
+        // 4. Steer continuation prompt summarizes prior turn tools & embeds new instruction cleanly
+        let turn_seq = eng.store.max_seq(&t.id);
+        live.emit(&eng.store, &t.id, "tool", serde_json::json!({ "id": "t1", "name": "edit_file", "summary": "src/app.ts", "status": "ok" }), true);
+        live.emit(&eng.store, &t.id, "tool", serde_json::json!({ "id": "t2", "name": "bash", "summary": "npm test", "status": "running" }), true);
+        let cont = super::build_steer_continuation_prompt(&eng.store, &t, "", turn_seq, "Switch to TypeScript first");
+        assert!(cont.contains("<mid-turn-steer>"));
+        assert!(cont.contains("edit_file: src/app.ts (ok)"));
+        assert!(cont.contains("bash: npm test (interrupted by steer)"));
+        assert!(cont.contains("Switch to TypeScript first"));
+
+        // 5. Explicit cancel clears pending steer state
+        assert!(super::cancel(&eng, &t.id));
+        assert!(!live.steered_interrupt.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(super::lock(&live.steer_redirect).is_none());
+
+        live.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

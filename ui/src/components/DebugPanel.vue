@@ -317,8 +317,8 @@ onMounted(() => void refreshDebugState())
   font-size: 12px;
 }
 .dbg-stop {
-  background: var(--bad);
-  border-color: var(--bad);
+  background: var(--danger);
+  border-color: var(--danger);
   color: #fff;
 }
 .dbg-meta {

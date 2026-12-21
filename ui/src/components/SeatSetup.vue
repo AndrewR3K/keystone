@@ -636,9 +636,10 @@ function openDocs() {
   display: flex;
   flex-direction: column;
   flex: none;
+  border: 1px solid var(--term-line);
   border-radius: var(--r-md);
   overflow: hidden;
-  background: #17191a;
+  background: var(--term-bg);
   animation: su-in var(--t-slow) var(--ease-out);
 }
 @keyframes su-in {
@@ -660,35 +661,35 @@ function openDocs() {
   gap: 10px;
   min-height: 36px;
   padding: 4px 8px 4px 12px;
-  border-bottom: 1px solid #2b2f31;
-  color: #d6d3c8;
+  border-bottom: 1px solid var(--term-line);
+  color: var(--term-muted);
 }
 .su-term-head code {
   padding: 0;
   background: none;
-  color: #e9e6dc;
+  color: var(--term-ink);
   font-size: 12.5px;
 }
 .su-state {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: #a7adb1;
+  color: var(--term-muted);
   white-space: nowrap;
 }
 .su-state.ok {
-  color: #7edb90;
+  color: var(--good);
 }
 .su-state.bad {
-  color: #ff8a80;
+  color: var(--bad);
 }
 .su-dark {
-  color: #e9e6dc;
-  border-color: #474d51;
+  color: var(--term-ink);
+  border-color: var(--term-line);
   background: transparent;
 }
 .su-dark:hover {
-  background: #2b2f31;
+  background: var(--hover);
 }
 .su-term-body {
   height: min(300px, 34vh);

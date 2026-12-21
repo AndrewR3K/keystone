@@ -37,6 +37,7 @@ pub mod predict;
 pub mod pricing;
 pub mod runner;
 pub mod seats;
+pub mod security;
 pub mod server;
 pub mod setup;
 pub mod slash;
@@ -45,6 +46,7 @@ pub mod term;
 pub mod tiering;
 pub mod updater;
 pub mod util;
+pub mod vcs_ai;
 pub mod voice;
 pub mod web;
 pub mod workstation;
@@ -88,6 +90,8 @@ pub struct Engine {
     pub web: web::WebHub,
     /// Ultra-cheap, LRU-cached Codex-style next-prompt prediction hub.
     pub predict: predict::PredictHub,
+    /// Per-launch split bearer tokens (admin UI token vs narrowly scoped agent capability token).
+    pub auth: security::ApiAuthTokens,
     /// Active loopback HTTP URL (e.g. `http://127.0.0.1:4318`) once `server::start` binds.
     api_url: Mutex<String>,
     seats_cache: Mutex<Option<(Instant, Vec<seats::Seat>)>>,
@@ -101,7 +105,11 @@ impl Engine {
     pub fn open_at(data_dir: PathBuf) -> Result<Arc<Engine>, String> {
         let _ = std::fs::create_dir_all(&data_dir);
         let store = store::Store::open(&data_dir.join("keystone.db"))?;
+        security::restrict_file_permissions(&data_dir.join("keystone.db"));
+        security::migrate_plaintext_secrets(&store);
+        security::migrate_existing_projects_trust(&store);
         let _ = store.audit_and_rescope_global_memories();
+        let auth = security::ApiAuthTokens::generate();
         Ok(Arc::new(Engine {
             store,
             hub: runner::Hub::default(),
@@ -121,6 +129,7 @@ impl Engine {
             approvals: approvals::ApprovalHub::default(),
             web: web::WebHub::default(),
             predict: predict::PredictHub::default(),
+            auth,
             api_url: Mutex::new(String::new()),
             seats_cache: Mutex::new(None),
         }))

@@ -4,6 +4,7 @@ import { go, project, state } from '../store'
 import {
   ALL_RIGHT_TABS,
   act,
+  onAct,
   closeRightTab,
   kbd,
   openMenu,
@@ -20,6 +21,7 @@ import { dbg } from '../debug'
 import Browser from '../views/Browser.vue'
 import ChangesPanel from './ChangesPanel.vue'
 import DebugPanel from './DebugPanel.vue'
+import DesignSystemEditor from './DesignSystemEditor.vue'
 import ExtensionsPanel from './ExtensionsPanel.vue'
 import FileTree from './FileTree.vue'
 import Icon from './Icon.vue'
@@ -45,6 +47,9 @@ onMounted(() => {
     parentObserver = new ResizeObserver(measureParent)
     parentObserver.observe(par)
   }
+  offDesignReload = onAct('design:reload', () => {
+    nextTick(() => designEditorRef.value?.reload())
+  })
 })
 
 // Keep the chat column comfortable even when reopening on a smaller window (without overwriting the user's saved wide width).
@@ -64,8 +69,11 @@ const isExpanded = computed(() => isFullBrowser.value || (panels.rightOpen && pa
 const browserSeen = ref(false)
 const changesSeen = ref(false)
 const filesSeen = ref(false)
+const designSeen = ref(false)
 const debugSeen = ref(false)
 const extSeen = ref(false)
+const designEditorRef = ref<InstanceType<typeof DesignSystemEditor> | null>(null)
+let offDesignReload: (() => void) | null = null
 
 watch(
   [() => state.view, () => panels.rightOpen, () => panels.rightActiveTab, browserVisible],
@@ -73,6 +81,7 @@ watch(
     if (v === 'browser' || bv || (open && tab === 'browser')) browserSeen.value = true
     if (open && tab === 'changes') changesSeen.value = true
     if (open && tab === 'files') filesSeen.value = true
+    if (open && tab === 'design') designSeen.value = true
     if (open && tab === 'debug') debugSeen.value = true
     if (open && tab === 'extensions') extSeen.value = true
   },
@@ -107,6 +116,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', measureParent)
   parentObserver?.disconnect()
   parentObserver = null
+  offDesignReload?.()
+  offDesignReload = null
 })
 
 function startResize(e: PointerEvent) {
@@ -297,6 +308,23 @@ const dockStyle = computed(() => {
 
         <div v-if="extSeen" v-show="!isFullBrowser && panels.rightActiveTab === 'extensions'" class="rp-pane">
           <ExtensionsPanel :active="!isFullBrowser && isExpanded && panels.rightActiveTab === 'extensions'" />
+        </div>
+
+        <div v-if="designSeen" v-show="!isFullBrowser && panels.rightActiveTab === 'design'" class="rp-pane rp-design">
+          <div v-if="!project" class="rp-empty">
+            <Icon name="palette" :size="22" class="faint" />
+            <strong>No project open</strong>
+            <p class="small muted">Open a project folder to learn and edit its Style System (<span class="mono">DESIGN.md</span>).</p>
+            <button type="button" class="btn sm primary" @click="openProjectPicker('open')"><Icon name="folder-plus" :size="13" /> Open project</button>
+          </div>
+          <div v-else class="rp-design-scroll">
+            <DesignSystemEditor
+              ref="designEditorRef"
+              :project-id="project.id"
+              compact
+              @saved="act('design:saved')"
+            />
+          </div>
         </div>
 
         <div v-if="filesSeen" v-show="!isFullBrowser && panels.rightActiveTab === 'files'" class="rp-pane rp-files">
@@ -524,6 +552,16 @@ const dockStyle = computed(() => {
 }
 .rp-files {
   background: var(--surface);
+}
+.rp-design {
+  background: var(--page);
+}
+.rp-design-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px 20px;
 }
 .rp-files-head {
   display: flex;

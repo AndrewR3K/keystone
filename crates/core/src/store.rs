@@ -491,14 +491,29 @@ impl Store {
     // ---- settings -------------------------------------------------------
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
-        self.conn()
+        let raw: String = self
+            .conn()
             .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0))
             .optional()
             .ok()
-            .flatten()
+            .flatten()?;
+        if crate::voice::is_secret_key(key) {
+            Some(crate::security::decrypt_secret_from_storage(&raw))
+        } else {
+            Some(raw)
+        }
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Res<()> {
+        let stored = if crate::voice::is_secret_key(key) && !value.trim().is_empty() {
+            crate::security::encrypt_secret_for_storage(value)
+        } else {
+            value.to_string()
+        };
+        self.set_setting_raw(key, &stored)
+    }
+
+    pub fn set_setting_raw(&self, key: &str, value: &str) -> Res<()> {
         self.conn()
             .execute(
                 "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

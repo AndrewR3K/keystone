@@ -208,6 +208,33 @@ fn parse_http_url(raw: &str) -> Result<tauri::Url, String> {
     }
 }
 
+fn is_blocked_browser_url(u: &tauri::Url, ks_port: Option<u16>) -> bool {
+    let scheme = u.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let host = u.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    let port = u.port_or_known_default().unwrap_or(if scheme == "https" { 443 } else { 80 });
+    // NEVER let a child browser tab hit Keystone's own loopback API server!
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]") || host.ends_with(".localhost") {
+        if let Some(kp) = ks_port {
+            if port == kp {
+                return true;
+            }
+        }
+    }
+    // Block cloud metadata & link-local SSRF targets inside the in-app browser.
+    if host == "169.254.169.254" || host == "metadata.google.internal" || host == "metadata.goog" || host.starts_with("169.254.") {
+        return true;
+    }
+    false
+}
+
+fn keystone_api_port(app: &AppHandle) -> Option<u16> {
+    let url = app.state::<Arc<DesktopState>>().engine.api_url();
+    tauri::Url::parse(&url).ok().and_then(|u| u.port_or_known_default())
+}
+
 #[tauri::command]
 async fn browser_open(
     app: AppHandle,
@@ -223,6 +250,10 @@ async fn browser_open(
 ) -> Result<Value, String> {
     let label = browser_label(&id)?;
     let parsed = parse_http_url(&url)?;
+    let ks_port = keystone_api_port(&app);
+    if is_blocked_browser_url(&parsed, ks_port) {
+        return Err("Blocked by Keystone security guard: browser tabs cannot navigate to Keystone's own API port or cloud metadata endpoints.".into());
+    }
     let pos = LogicalPosition::new(x.max(0.0), y.max(0.0));
     let size = LogicalSize::new(width.max(1.0), height.max(1.0));
     let rt = app.state::<Arc<BrowserRuntime>>().inner().clone();
@@ -259,12 +290,17 @@ async fn browser_open(
         let rt_load = rt.clone();
         let app_new = app.clone();
 
+        let ks_port_nav = ks_port;
+        let ks_port_new = ks_port;
         // Start on about:blank so CDP Console/Network/NavigationCompleted hooks attach BEFORE the first navigation.
         let blank: tauri::Url = "about:blank".parse().unwrap();
         let builder = WebviewBuilder::new(&label, WebviewUrl::External(blank))
             .data_directory(profile_dir)
             .on_navigation(move |u| {
-                let ok = matches!(u.scheme(), "http" | "https" | "about" | "blob" | "data");
+                if is_blocked_browser_url(u, ks_port_nav) {
+                    return false;
+                }
+                let ok = matches!(u.scheme(), "http" | "https" | "about" | "blob");
                 if ok && matches!(u.scheme(), "http" | "https") {
                     let _ = app_nav.emit_to("main", "browser:nav", json!({ "id": id_nav, "url": u.as_str() }));
                 }
@@ -292,10 +328,14 @@ async fn browser_open(
                 }
             })
             .on_new_window(move |u, features| {
+                // Strictly deny non-http(s) schemes and any popup targeting Keystone's API or metadata endpoints.
+                if !matches!(u.scheme(), "http" | "https") || is_blocked_browser_url(&u, ks_port_new) {
+                    return NewWindowResponse::Deny;
+                }
                 // Keep small explicit popup windows (e.g. OAuth login popups with window.opener) working,
                 // while routing normal target="_blank" links into a new tab inside Keystone's browser.
                 let is_sized_popup = features.size().is_some();
-                if !is_sized_popup && matches!(u.scheme(), "http" | "https") {
+                if !is_sized_popup {
                     let _ = app_new.emit_to("main", "browser:new_tab", json!({ "url": u.as_str() }));
                     NewWindowResponse::Deny
                 } else {
@@ -628,11 +668,37 @@ async fn browser_input(app: AppHandle, id: String, kind: String, params: Value) 
 }
 
 /// Attach local files to an `<input type="file">` via CDP `DOM.setFileInputFiles`.
+/// Enforces workspace / uploads containment and blocks all sensitive credential files.
 #[tauri::command]
 async fn browser_upload(app: AppHandle, id: String, selector: String, files: Vec<String>) -> Result<Value, String> {
     let label = browser_label(&id)?;
     let wv = app.get_webview(&label).ok_or_else(|| "No active browser page loaded in this tab".to_string())?;
-    browser_cdp::upload_files(&wv, &selector, &files).await
+    let eng = app.state::<Arc<DesktopState>>().engine.clone();
+    let projects = eng.store.list_projects();
+    let mut safe_files: Vec<String> = vec![];
+    for raw in &files {
+        let mut resolved = keystone_core::security::resolve_allowed_attachment_path(&eng.data_dir, None, raw).ok();
+        if resolved.is_none() {
+            for p in &projects {
+                if let Ok(ok_p) = keystone_core::security::resolve_allowed_attachment_path(
+                    &eng.data_dir,
+                    Some(std::path::Path::new(&p.path)),
+                    raw,
+                ) {
+                    resolved = Some(ok_p);
+                    break;
+                }
+            }
+        }
+        let canon = resolved.ok_or_else(|| {
+            format!(
+                "Blocked by Keystone security guard: `{}` is outside registered workspaces/uploads or is a sensitive credential file.",
+                raw
+            )
+        })?;
+        safe_files.push(canon.to_string_lossy().trim_start_matches(r"\\?\").to_string());
+    }
+    browser_cdp::upload_files(&wv, &selector, &safe_files).await
 }
 
 /// Emulate responsive viewports (mobile/tablet/desktop) and `prefers-color-scheme` dark/light mode.
@@ -751,7 +817,6 @@ fn main() {
     engine.power.sync(&engine);
 
     let url = format!("{}/?shell=desktop", running.url);
-    let origin = running.url.clone();
     let setup_state = desktop_state.clone();
     tauri::Builder::default()
         .manage(BrowserProfile(browser_profile))
@@ -855,17 +920,39 @@ fn main() {
             }
             let window = win_builder.build()?;
 
-            let dark = matches!(window.theme(), Ok(tauri::Theme::Dark));
-            let chrome = if dark { Color(0x0d, 0x0f, 0x10, 0xff) } else { Color(0xea, 0xe7, 0xdd, 0xff) };
+            let saved_theme = setup_state
+                .engine
+                .store
+                .get_setting("ui.layout")
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| v.get("theme").and_then(|t| t.as_str()).map(str::to_string));
+            let dark = match saved_theme.as_deref() {
+                Some("dark") => true,
+                Some("light") => false,
+                _ => matches!(window.theme(), Ok(tauri::Theme::Dark)),
+            };
+            let chrome = if dark { Color(0x0d, 0x0f, 0x10, 0xff) } else { Color(0xe7, 0xe3, 0xd8, 0xff) };
             let _ = window.set_background_color(Some(chrome));
 
             if restore_maximized {
                 let _ = window.maximize();
             }
 
-            let target = url.parse().expect("loopback URL is valid");
+            let target: tauri::Url = url.parse().expect("loopback URL is valid");
+            let expected_scheme = target.scheme().to_string();
+            let expected_host = target.host_str().unwrap_or("127.0.0.1").to_string();
+            let expected_port = target.port_or_known_default();
+            let admin_token_script = format!(
+                "Object.defineProperty(window, '__KEYSTONE_ADMIN_TOKEN__', {{ value: {}, writable: false, configurable: false, enumerable: false }});",
+                serde_json::to_string(&setup_state.engine.auth.admin_token).unwrap_or_else(|_| "\"\"".into())
+            );
             let main_builder = WebviewBuilder::new("main", WebviewUrl::External(target))
-                .on_navigation(move |u| u.as_str().starts_with(&origin));
+                .initialization_script(&admin_token_script)
+                .on_navigation(move |u| {
+                    u.scheme() == expected_scheme
+                        && u.host_str() == Some(expected_host.as_str())
+                        && u.port_or_known_default() == expected_port
+                });
 
             let scale = window.scale_factor().unwrap_or(1.0);
             let phys = window.inner_size().unwrap_or(tauri::PhysicalSize::new(default_w as u32, default_h as u32));

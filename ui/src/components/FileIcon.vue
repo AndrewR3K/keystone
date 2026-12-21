@@ -248,7 +248,7 @@ const px = computed(() => props.size || 16)
 
     <!-- PostCSS -->
     <template v-else-if="kind === 'postcss'">
-      <path d="M4 6.5h16v2.1H4V6.5zm0 4.4h12.5v2.1H4v-2.1zm0 4.4h15v2.1H4v-2.1z" fill="#cfd5d9" />
+      <path d="M4 6.5h16v2.1H4V6.5zm0 4.4h12.5v2.1H4v-2.1zm0 4.4h15v2.1H4v-2.1z" fill="#8b949a" />
     </template>
 
     <!-- CSS (#) -->

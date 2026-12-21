@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::{approvals, audit, browser, chrome, computer, debug, design_system, dream, files, git, guardrails, lighthouse, media, memory, openrouter, optimizer, predict, pricing, runner, slash, tiering, updater, voice, web, workstation, Engine};
+use crate::{approvals, audit, browser, chrome, computer, debug, design_system, dream, files, git, guardrails, lighthouse, media, memory, openrouter, optimizer, predict, pricing, runner, slash, tiering, updater, vcs_ai, voice, web, workstation, Engine};
 
 #[derive(RustEmbed)]
 #[folder = "../../ui/dist/"]
@@ -178,15 +178,22 @@ fn mime(path: &str) -> &'static str {
 fn static_file(path: &str) -> Resp {
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
-    if rel.contains("..") {
+    if rel.contains("..") || rel.contains('\\') {
         return fail(400, "bad path");
     }
-    // Dev override: serve the UI straight from disk.
+    // Dev override: serve the UI straight from disk (strictly canonicalized inside KEYSTONE_UI_DIR).
     if let Ok(dir) = std::env::var("KEYSTONE_UI_DIR") {
-        let p = PathBuf::from(&dir).join(rel);
-        let p = if p.is_file() { p } else { PathBuf::from(&dir).join("index.html") };
-        if let Ok(bytes) = std::fs::read(&p) {
-            return Resp { status: 200, ctype: mime(&p.to_string_lossy()), body: bytes, cache: false, extra: vec![] };
+        let base = PathBuf::from(&dir);
+        if let Ok(canon_base) = std::fs::canonicalize(&base) {
+            let p = crate::security::resolve_contained_path(&canon_base, rel, false)
+                .ok()
+                .filter(|f| f.is_file())
+                .unwrap_or_else(|| canon_base.join("index.html"));
+            if p.starts_with(&canon_base) {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    return Resp { status: 200, ctype: mime(&p.to_string_lossy()), body: bytes, cache: false, extra: vec![] };
+                }
+            }
         }
     }
     if let Some(f) = Ui::get(rel) {
@@ -208,6 +215,7 @@ fn static_file(path: &str) -> Resp {
 fn thread_json(eng: &Engine, t: &crate::store::Thread) -> Value {
     let mut v = serde_json::to_value(t).unwrap_or(json!({}));
     v["running"] = json!(eng.hub.is_running(&t.id));
+    v["steer_mode"] = json!(eng.hub.steer_mode(&t.id));
     v
 }
 
@@ -591,7 +599,62 @@ fn limits(eng: &Engine) -> Value {
 fn public_settings(eng: &Engine) -> Value {
     let mut m = eng.store.all_settings();
     m.retain(|k, _| !k.starts_with("limits.") && !k.starts_with("audit.") && !k.starts_with("models.cache.") && !voice::is_secret_key(k));
+    // Redact any embedded custom MCP header/env secrets inside `mcp.servers` JSON.
+    if let Some(Value::String(raw_mcp)) = m.get("mcp.servers").cloned() {
+        if let Ok(mut list) = serde_json::from_str::<Vec<Value>>(&raw_mcp) {
+            for item in &mut list {
+                if let Some(hdrs) = item.get_mut("headers").and_then(|x| x.as_object_mut()) {
+                    for (_, v) in hdrs.iter_mut() {
+                        *v = Value::String("[REDACTED]".into());
+                    }
+                }
+                if let Some(envs) = item.get_mut("env").and_then(|x| x.as_object_mut()) {
+                    for (ek, v) in envs.iter_mut() {
+                        let up = ek.to_ascii_uppercase();
+                        if up.contains("KEY") || up.contains("TOKEN") || up.contains("SECRET") || up.contains("AUTH") || up.contains("PASS") || up.contains("HEADER") {
+                            *v = Value::String("[REDACTED]".into());
+                        }
+                    }
+                }
+            }
+            if let Ok(clean) = serde_json::to_string(&list) {
+                m.insert("mcp.servers".into(), Value::String(clean));
+            }
+        }
+    }
     Value::Object(m)
+}
+
+fn security_status_json(eng: &Engine) -> Value {
+    let trust_enforced = eng.setting_bool("security.workspace_trust", true);
+    let trusted: Vec<String> = crate::security::list_trusted_workspaces(&eng.store).into_iter().collect();
+    let pins: Vec<Value> = crate::security::list_mcp_pins(&eng.store)
+        .into_values()
+        .map(|p| json!(p))
+        .collect();
+    let projects_trust: Vec<Value> = eng
+        .store
+        .list_projects()
+        .into_iter()
+        .map(|p| {
+            let trusted_flag = crate::security::is_workspace_trusted(&eng.store, Path::new(&p.path));
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "path": p.path,
+                "trusted": trusted_flag,
+            })
+        })
+        .collect();
+    json!({
+        "workspace_trust_enforced": trust_enforced,
+        "trusted_workspaces": trusted,
+        "projects": projects_trust,
+        "mcp_pins": pins,
+        "dpapi_active": cfg!(windows),
+        "api_auth_active": true,
+        "kill_switch_hotkey": "Ctrl+Alt+Esc",
+    })
 }
 
 fn resolve_git_dir(eng: &Engine, project_id: &str, thread_id: Option<&str>) -> Option<String> {
@@ -625,7 +688,67 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             "updates": eng.updater.snapshot(eng),
             "approvals": eng.approvals.list_pending(None),
             "permissions": approvals::snapshot(&eng.store),
+            "security": security_status_json(eng),
         })),
+        (Method::Post, ["auth", "cookie"]) => {
+            let cookie = format!("ks_session={}; HttpOnly; SameSite=Strict; Path=/api/", eng.auth.admin_token);
+            Resp {
+                status: 200,
+                ctype: "application/json",
+                body: json!({ "ok": true }).to_string().into_bytes(),
+                cache: false,
+                extra: vec![("Set-Cookie", cookie)],
+            }
+        }
+        (Method::Get, ["security", "status"]) => ok(security_status_json(eng)),
+        (Method::Post, ["security", "scan"]) => {
+            let pid = bs("project_id");
+            let mode = {
+                let m = bs("mode");
+                if m.trim().is_empty() { "full".to_string() } else { m }
+            };
+            let run_ext = body.get("run_external").and_then(|x| x.as_bool()).unwrap_or(false);
+            let root = if !pid.is_empty() {
+                match eng.store.get_project(&pid) {
+                    Some(p) => PathBuf::from(p.path),
+                    None => return fail(404, "Project not found"),
+                }
+            } else {
+                return fail(400, "project_id is required");
+            };
+            let mut rep = json!(crate::security::scan_repo(&root, &mode, run_ext));
+            if let Some(obj) = rep.as_object_mut() {
+                obj.insert("trusted".into(), json!(crate::security::is_workspace_trusted(&eng.store, &root)));
+            }
+            ok(rep)
+        }
+        (Method::Post, ["security", "trust"]) => {
+            let trusted = body.get("trusted").and_then(|x| x.as_bool()).unwrap_or(true);
+            let pid = bs("project_id");
+            let path_opt = if !pid.is_empty() {
+                eng.store.get_project(&pid).map(|p| PathBuf::from(p.path))
+            } else {
+                let raw = bs("path");
+                if raw.trim().is_empty() { None } else { Some(PathBuf::from(raw)) }
+            };
+            let Some(root) = path_opt else {
+                return fail(400, "Provide project_id or path");
+            };
+            let res = if trusted {
+                crate::security::trust_workspace(&eng.store, &root)
+            } else {
+                crate::security::untrust_workspace(&eng.store, &root)
+            };
+            from_res(res.map(|_| security_status_json(eng)))
+        }
+        (Method::Post, ["security", "mcp-pins", "approve"]) => {
+            let srv = bs("server");
+            let sha = body.get("sha256").and_then(|x| x.as_str());
+            from_res(crate::security::approve_mcp_pin(&eng.store, &srv, sha).map(|_| security_status_json(eng)))
+        }
+        (Method::Delete, ["security", "mcp-pins", server_name]) => {
+            from_res(crate::security::remove_mcp_pin(&eng.store, server_name).map(|_| security_status_json(eng)))
+        }
         (Method::Get, ["seats"]) => ok(json!({ "seats": eng.seats(q.get("refresh").is_some()), "limits": limits(eng), "setup": eng.setup.all() })),
         (Method::Get, ["limits"]) => ok(crate::limits::snapshot(eng)),
         (Method::Post, ["limits", "refresh"]) => {
@@ -692,7 +815,23 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             let list: Vec<Value> = audit::known_projects(eng).into_iter().filter(|p| !have.contains(&p["path"].as_str().unwrap_or("").to_lowercase())).collect();
             ok(json!(list))
         }
-        (Method::Post, ["projects"]) => from_res(eng.store.add_project(&bs("path")).map(|p| json!(p))),
+        (Method::Post, ["projects"]) => match eng.store.add_project(&bs("path")) {
+            Ok(p) => {
+                let trusted = crate::security::is_workspace_trusted(&eng.store, Path::new(&p.path));
+                let trust_findings = if trusted {
+                    vec![]
+                } else {
+                    crate::security::audit_untrusted_repo(Path::new(&p.path))
+                };
+                let mut v = json!(p);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("trusted".into(), json!(trusted));
+                    obj.insert("trust_findings".into(), json!(trust_findings));
+                }
+                ok(v)
+            }
+            Err(e) => fail(400, e),
+        },
         (Method::Post, ["projects", "create"]) => {
             let parent = bs("parent");
             let name = bs("name");
@@ -700,7 +839,11 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             let readme = body.get("readme").and_then(|x| x.as_bool()).unwrap_or(true);
             let gitignore = body.get("gitignore").and_then(|x| x.as_bool()).unwrap_or(true);
             match create_project_dir(&parent, &name, git_init, readme, gitignore) {
-                Ok(dir) => from_res(eng.store.add_project(&dir.to_string_lossy()).map(|p| json!(p))),
+                Ok(dir) => {
+                    // User explicitly created a fresh folder themselves -> auto-trust it.
+                    let _ = crate::security::trust_workspace(&eng.store, &dir);
+                    from_res(eng.store.add_project(&dir.to_string_lossy()).map(|p| json!(p)))
+                }
                 Err(msg) => fail(400, msg),
             }
         }
@@ -730,8 +873,24 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
                 let cols = body.get("cols").and_then(|x| x.as_u64()).unwrap_or(110) as u16;
                 let rows = body.get("rows").and_then(|x| x.as_u64()).unwrap_or(18) as u16;
                 let cwd_req = bs("cwd");
-                let cwd = if !cwd_req.is_empty() && Path::new(&cwd_req).is_dir() {
-                    PathBuf::from(cwd_req)
+                let cwd = if !cwd_req.is_empty() {
+                    let proj_root = Path::new(&p.path);
+                    let in_proj = crate::security::resolve_contained_path(proj_root, &cwd_req, false)
+                        .ok()
+                        .filter(|d| d.is_dir());
+                    let in_wt = eng.store.list_threads(id).into_iter().find_map(|t| {
+                        if t.worktree_path.is_empty() {
+                            None
+                        } else {
+                            crate::security::resolve_contained_path(Path::new(&t.worktree_path), &cwd_req, false)
+                                .ok()
+                                .filter(|d| d.is_dir())
+                        }
+                    });
+                    match in_proj.or(in_wt) {
+                        Some(safe_dir) => safe_dir,
+                        None => return fail(403, "Terminal cwd must stay inside the project workspace or its worktrees."),
+                    }
                 } else {
                     PathBuf::from(&p.path)
                 };
@@ -1019,6 +1178,11 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             from_res(runner::queue_add(eng, id, &bs("text"), attachments))
         }
         (Method::Delete, ["threads", id, "queue", qid]) => ok(json!({ "items": runner::queue_remove(eng, id, qid) })),
+        (Method::Post, ["threads", id, "steer"]) => {
+            let attachments = body.get("attachments").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            let qid = body.get("queue_id").and_then(|x| x.as_str()).map(str::to_string);
+            from_res(runner::steer(eng, id, &bs("text"), attachments, qid.as_deref()))
+        }
         (Method::Post, ["threads", id, "fork"]) => {
             let seq = body.get("seq").and_then(|x| x.as_i64()).unwrap_or(i64::MAX);
             let include_turn = body.get("include_turn").and_then(|x| x.as_bool()).unwrap_or(true);
@@ -1198,11 +1362,16 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             } else {
                 body.get("expires_at").and_then(|x| x.as_i64()).unwrap_or(0)
             };
+            let title_clean = bs("title").trim().to_string();
+            let body_clean = bs("body").trim().to_string();
+            if memory::looks_like_secret(&title_clean) || memory::looks_like_secret(&body_clean) {
+                return fail(400, "Refused to save memory containing secret or API token material.");
+            }
             let input = crate::store::MemoryInput {
                 scope,
                 kind,
-                title: bs("title").trim().to_string(),
-                body: bs("body").trim().to_string(),
+                title: title_clean,
+                body: body_clean,
                 tags: bs("tags").trim().to_string(),
                 pinned: body.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
                 files: bs("files"),
@@ -1254,11 +1423,16 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             } else {
                 body.get("expires_at").and_then(|x| x.as_i64()).unwrap_or(existing.expires_at)
             };
+            let title_clean = bs("title").trim().to_string();
+            let body_clean = bs("body").trim().to_string();
+            if memory::looks_like_secret(&title_clean) || memory::looks_like_secret(&body_clean) {
+                return fail(400, "Refused to save memory containing secret or API token material.");
+            }
             let input = crate::store::MemoryInput {
                 scope,
                 kind,
-                title: bs("title").trim().to_string(),
-                body: bs("body").trim().to_string(),
+                title: title_clean,
+                body: body_clean,
                 tags: bs("tags").trim().to_string(),
                 pinned: body.get("pinned").and_then(|x| x.as_bool()).unwrap_or(existing.pinned),
                 files: if body.get("files").is_some() { bs("files") } else { existing.files },
@@ -1315,13 +1489,25 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             None => fail(404, "Project not found"),
         },
 
-        // ---- git & worktrees ----
+        // ---- git, VCS & AI-native source control ----
+        (Method::Post, ["git", "init"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::init_repo(Path::new(&dir)).map(|_| git::status(&dir))),
+            None => fail(404, "Project not found"),
+        },
         (Method::Get, ["git", "status"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
             Some(dir) => ok(git::status(&dir)),
             None => fail(404, "Project not found"),
         },
         (Method::Get, ["git", "diff"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
-            Some(dir) => from_res(git::diff(&dir, q.get("file").unwrap_or("")).map(|d| json!({ "diff": d }))),
+            Some(dir) => {
+                let scope = q.get("scope").unwrap_or("all");
+                let commit = q.get("commit");
+                from_res(git::diff_scoped(&dir, q.get("file").unwrap_or(""), scope, commit).map(|d| json!({ "diff": d })))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "hunk"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::apply_hunk(&dir, &bs("patch"), &bs("mode"))),
             None => fail(404, "Project not found"),
         },
         (Method::Post, ["git", "stage"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
@@ -1339,13 +1525,49 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             None => fail(404, "Project not found"),
         },
         (Method::Post, ["git", "revert"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
-            Some(dir) => from_res(git::revert_file(&dir, &bs("file"))),
+            Some(dir) => {
+                let scope = body.get("scope").and_then(|x| x.as_str()).unwrap_or("all");
+                from_res(git::revert_file_scoped(&dir, &bs("file"), scope))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "discard-all"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let include_untracked = body.get("include_untracked").and_then(|x| x.as_bool()).unwrap_or(false);
+                from_res(git::discard_all(&dir, include_untracked))
+            }
             None => fail(404, "Project not found"),
         },
         (Method::Post, ["git", "commit"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
             Some(dir) => {
                 let stage_all = body.get("stage_all").and_then(|x| x.as_bool()).unwrap_or(false);
-                from_res(git::commit(&dir, &bs("message"), stage_all))
+                let amend = body.get("amend").and_then(|x| x.as_bool()).unwrap_or(false);
+                from_res(git::commit_opts(&dir, &bs("message"), stage_all, amend))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "undo-commit"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::undo_last_commit(&dir)),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "fetch"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let prune = body.get("prune").and_then(|x| x.as_bool()).unwrap_or(true);
+                from_res(git::fetch(&dir, prune))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "pull"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let rebase = body.get("rebase").and_then(|x| x.as_bool()).unwrap_or(false);
+                from_res(git::pull(&dir, rebase))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "push"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let set_upstream = body.get("set_upstream").and_then(|x| x.as_bool()).unwrap_or(false);
+                from_res(git::push(&dir, set_upstream))
             }
             None => fail(404, "Project not found"),
         },
@@ -1353,6 +1575,129 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             Some(dir) => {
                 let draft = body.get("draft").and_then(|x| x.as_bool()).unwrap_or(false);
                 from_res(git::create_pr(&dir, &bs("title"), &bs("body"), &bs("base"), draft))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Get, ["git", "branches"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
+            Some(dir) => from_res(git::branches_list(&dir)),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "branches", "checkout"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::branch_checkout(&dir, &bs("name"))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "branches", "create"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let pid = bs("project_id");
+                let pol = guardrails::EffectivePolicy::resolve(&eng.store, if pid.is_empty() { None } else { Some(pid.as_str()) });
+                let checkout = body.get("checkout").and_then(|x| x.as_bool()).unwrap_or(true);
+                from_res(git::branch_create(&dir, &bs("name"), &bs("base"), checkout, pol.no_agent_branches))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "branches", "delete"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let force = body.get("force").and_then(|x| x.as_bool()).unwrap_or(false);
+                from_res(git::branch_delete(&dir, &bs("name"), force))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "merge"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::merge_branch(&dir, &bs("source"))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "abort"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::abort_operation(&dir)),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "conflicts", "resolve"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::conflict_resolve(&dir, &bs("file"), &bs("strategy"))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Get, ["git", "conflicts", "context"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
+            Some(dir) => from_res(git::conflict_context(&dir, q.get("file").unwrap_or(""))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Get, ["git", "stashes"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
+            Some(dir) => from_res(git::stashes_list(&dir)),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "stashes"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let include_untracked = body.get("include_untracked").and_then(|x| x.as_bool()).unwrap_or(true);
+                let snapshot_only = body.get("snapshot_only").and_then(|x| x.as_bool()).unwrap_or(false);
+                from_res(git::stash_save(&dir, &bs("message"), include_untracked, snapshot_only))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "stashes", "apply"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let pop = body.get("pop").and_then(|x| x.as_bool()).unwrap_or(false);
+                from_res(git::stash_apply(&dir, &bs("ref"), pop))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "stashes", "drop"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::stash_drop(&dir, &bs("ref"))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Get, ["git", "stashes", "show"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
+            Some(dir) => from_res(git::stash_show(&dir, q.get("ref").unwrap_or("stash@{0}")).map(|d| json!({ "diff": d }))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Get, ["git", "log"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
+            Some(dir) => {
+                let limit = q.int("limit", 60).clamp(1, 200) as usize;
+                let all = matches!(q.get("all"), Some("1") | Some("true"));
+                let file = q.get("file").unwrap_or("");
+                let search = q.get("search").unwrap_or("");
+                from_res(git::log(&dir, limit, all, file, search))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Get, ["git", "commit-detail"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
+            Some(dir) => from_res(git::commit_detail(&dir, q.get("sha").unwrap_or(""))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "cherry-pick"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::cherry_pick(&dir, &bs("sha"))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "revert-commit"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => from_res(git::revert_commit(&dir, &bs("sha"))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Get, ["git", "blame"]) => match resolve_git_dir(eng, q.get("project").unwrap_or(""), q.get("thread")) {
+            Some(dir) => from_res(git::blame(&dir, q.get("file").unwrap_or(""))),
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "ai", "commit-message"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let tid = bs("thread_id");
+                let scope = body.get("scope").and_then(|x| x.as_str()).unwrap_or("auto");
+                from_res(vcs_ai::generate_commit_message(eng, &dir, if tid.is_empty() { None } else { Some(tid.as_str()) }, scope))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "ai", "pr-draft"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let tid = bs("thread_id");
+                from_res(vcs_ai::generate_pr_draft(eng, &dir, if tid.is_empty() { None } else { Some(tid.as_str()) }, &bs("base")))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "ai", "review"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let tid = bs("thread_id");
+                let scope = body.get("scope").and_then(|x| x.as_str()).unwrap_or("auto");
+                from_res(vcs_ai::review_diff(eng, &dir, if tid.is_empty() { None } else { Some(tid.as_str()) }, scope))
+            }
+            None => fail(404, "Project not found"),
+        },
+        (Method::Post, ["git", "ai", "split-plan"]) => match resolve_git_dir(eng, &bs("project_id"), Some(&bs("thread_id"))) {
+            Some(dir) => {
+                let tid = bs("thread_id");
+                from_res(vcs_ai::plan_commit_split(eng, &dir, if tid.is_empty() { None } else { Some(tid.as_str()) }))
             }
             None => fail(404, "Project not found"),
         },
@@ -1367,7 +1712,7 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             }
             None => fail(404, "Project not found"),
         },
-        (Method::Delete, ["git", "worktrees"]) => match eng.store.get_project(&bs("project_id")) {
+        (Method::Delete, ["git", "worktrees"]) | (Method::Post, ["git", "worktrees", "remove"]) => match eng.store.get_project(&bs("project_id")) {
             Some(p) => {
                 let force = body.get("force").and_then(|x| x.as_bool()).unwrap_or(false);
                 from_res(git::worktree_remove(&p.path, &bs("path"), force))
@@ -2055,6 +2400,34 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
     }
 }
 
+fn extract_bearer_token(req: &Request) -> Option<String> {
+    let raw = header(req, "Authorization")?;
+    let tok = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?.trim();
+    if tok.is_empty() { None } else { Some(tok.to_string()) }
+}
+
+fn extract_cookie_token(req: &Request) -> Option<String> {
+    let raw = header(req, "Cookie")?;
+    for part in raw.split(';') {
+        if let Some(v) = part.trim().strip_prefix("ks_session=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_media_get_route(rest: &str) -> bool {
+    rest == "fs/raw"
+        || rest.starts_with("uploads/")
+        || rest.starts_with("media/file/")
+        || rest.starts_with("computer/shot/")
+        || rest.starts_with("browser/shot/")
+        || rest.starts_with("lighthouse/report/")
+}
+
 fn handle(eng: &Arc<Engine>, mut req: Request, port: u16) {
     if !allowed(&req, port) {
         let _ = req.respond(Response::from_string("forbidden").with_status_code(403));
@@ -2064,21 +2437,62 @@ fn handle(eng: &Arc<Engine>, mut req: Request, port: u16) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let resp = if let Some(rest) = path.strip_prefix("/api/") {
-        let mut raw = String::new();
-        if matches!(method, Method::Post | Method::Put | Method::Patch) {
-            let _ = req.as_reader().take(16 * 1024 * 1024).read_to_string(&mut raw);
-        }
-        let body: Value = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(&raw).unwrap_or(json!({})) };
-        // Mutations must be JSON: a cross-site form post can't set this header without a preflight.
-        let is_json = header(&req, "Content-Type").map(|c| c.to_lowercase().starts_with("application/json")).unwrap_or(false);
-        if matches!(method, Method::Post | Method::Put | Method::Patch | Method::Delete) && !is_json && !raw.is_empty() {
-            fail(415, "Send JSON")
+        let decoded_rest = pct_decode(rest);
+        let q = Query::parse(query);
+
+        // Enforce per-launch split-token authentication on all `/api/*` endpoints except `/api/health`.
+        let method_str = method.as_str();
+        let full_api_path = format!("/api/{}", decoded_rest);
+        let auth_ok = if method == Method::Get && decoded_rest == "health" {
+            Ok(())
         } else {
-            let q = Query::parse(query);
-            let range_hdr = header(&req, "Range").map(|s| s.to_string());
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| api(eng, &method, &pct_decode(rest), &q, &body, range_hdr.as_deref()))) {
-                Ok(r) => r,
-                Err(_) => fail(500, "Internal error"),
+            let bearer = extract_bearer_token(&req);
+            let mut scope = bearer
+                .as_deref()
+                .map(|t| eng.auth.verify(t))
+                .unwrap_or(crate::security::AuthScope::None);
+            // Media/blob/iframe GET endpoints also accept the HttpOnly SameSite=Strict admin cookie or ?token=.
+            if scope == crate::security::AuthScope::None && method == Method::Get && is_media_get_route(&decoded_rest) {
+                if let Some(ct) = extract_cookie_token(&req) {
+                    scope = eng.auth.verify(&ct);
+                }
+                if scope == crate::security::AuthScope::None {
+                    if let Some(qt) = q.get("token") {
+                        scope = eng.auth.verify(qt);
+                    }
+                }
+            }
+            match scope {
+                crate::security::AuthScope::Admin => Ok(()),
+                crate::security::AuthScope::Agent => {
+                    if crate::security::is_agent_allowed_route(method_str, &full_api_path) {
+                        Ok(())
+                    } else {
+                        Err((403, "Forbidden: admin session required for this endpoint"))
+                    }
+                }
+                crate::security::AuthScope::None => Err((401, "Unauthorized: missing or invalid Keystone bearer token")),
+            }
+        };
+
+        if let Err((code, msg)) = auth_ok {
+            fail(code, msg)
+        } else {
+            let mut raw = String::new();
+            if matches!(method, Method::Post | Method::Put | Method::Patch | Method::Delete) {
+                let _ = req.as_reader().take(16 * 1024 * 1024).read_to_string(&mut raw);
+            }
+            let body: Value = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(&raw).unwrap_or(json!({})) };
+            // Mutations must be JSON: a cross-site form post can't set this header without a preflight.
+            let is_json = header(&req, "Content-Type").map(|c| c.to_lowercase().starts_with("application/json")).unwrap_or(false);
+            if matches!(method, Method::Post | Method::Put | Method::Patch | Method::Delete) && !is_json && !raw.is_empty() {
+                fail(415, "Send JSON")
+            } else {
+                let range_hdr = header(&req, "Range").map(|s| s.to_string());
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| api(eng, &method, &decoded_rest, &q, &body, range_hdr.as_deref()))) {
+                    Ok(r) => r,
+                    Err(_) => fail(500, "Internal error"),
+                }
             }
         }
     } else if method == Method::Get {
@@ -2093,10 +2507,15 @@ fn handle(eng: &Arc<Engine>, mut req: Request, port: u16) {
             response.add_header(h);
         }
     };
+    let has_custom_csp = resp.extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Security-Policy"));
     add("Content-Type", resp.ctype);
     add("Cache-Control", if resp.cache { "public, max-age=31536000, immutable" } else { "no-store" });
     add("X-Content-Type-Options", "nosniff");
     add("Referrer-Policy", "no-referrer");
+    if !has_custom_csp {
+        add("X-Frame-Options", "DENY");
+        add("Content-Security-Policy", "frame-ancestors 'none'");
+    }
     for (k, v) in &resp.extra {
         add(k, v);
     }
@@ -2115,7 +2534,11 @@ pub fn start(eng: Arc<Engine>, port: u16) -> Result<Running, String> {
     let url = format!("http://127.0.0.1:{}", actual);
     eng.set_api_url(&url);
     browser::write_server_info(&eng.data_dir, &url, actual);
+    // Persist ONLY the narrowly scoped agent capability token (0600) for local CLI/MCP helpers.
+    // The admin token stays strictly in-memory and is injected only into the trusted main UI window.
+    let _ = crate::security::write_restricted_file(&eng.data_dir.join("agent-token"), &eng.auth.agent_token);
     eng.power.sync(&eng);
+    crate::computer::ComputerHub::ensure_kill_switch_watcher(&eng);
     pricing::maybe_refresh_background(&eng.data_dir, &eng.store);
     let server = Arc::new(server);
     workstation::start_scheduler(eng.clone());

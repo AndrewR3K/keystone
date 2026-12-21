@@ -207,6 +207,20 @@ pub fn mcp_overview(store: &Store, project: Option<&Project>) -> Value {
             let has_secret = secret_value(store, &s.secret_key).is_some();
             let mut v = serde_json::to_value(&s).unwrap_or(json!({}));
             if let Some(obj) = v.as_object_mut() {
+                // Mask raw header/env values in API responses so tokens never leak via `/api/mcp`.
+                if let Some(hdrs) = obj.get_mut("headers").and_then(|x| x.as_object_mut()) {
+                    for (_, val) in hdrs.iter_mut() {
+                        *val = Value::String("[REDACTED]".into());
+                    }
+                }
+                if let Some(envs) = obj.get_mut("env").and_then(|x| x.as_object_mut()) {
+                    for (k, val) in envs.iter_mut() {
+                        let up = k.to_ascii_uppercase();
+                        if up.contains("KEY") || up.contains("TOKEN") || up.contains("SECRET") || up.contains("AUTH") || up.contains("PASS") || up.contains("HEADER") {
+                            *val = Value::String("[REDACTED]".into());
+                        }
+                    }
+                }
                 obj.insert("has_secret".into(), json!(has_secret));
             }
             v
@@ -245,6 +259,10 @@ pub fn materialize_mcp_config_for(
             let mut env = Map::new();
             if !api_url.is_empty() {
                 env.insert("KEYSTONE_API_URL".into(), json!(api_url));
+            }
+            let agent_tok = crate::security::read_agent_token(data_dir);
+            if !agent_tok.is_empty() {
+                env.insert("KEYSTONE_AGENT_TOKEN".into(), json!(agent_tok));
             }
             let defer_mcp = client != "claude" && crate::openrouter::tools_defer_enabled(store);
             let mut entry = Map::new();
@@ -315,7 +333,7 @@ pub fn materialize_mcp_config_for(
     let fname = if is_copilot { "mcp-servers-copilot.json" } else { "mcp-servers.json" };
     let path = dir.join(fname);
     let body = serde_json::to_string_pretty(&json!({ "mcpServers": Value::Object(servers) })).unwrap_or_default() + "\n";
-    if std::fs::write(&path, body).is_ok() {
+    if crate::security::write_restricted_file(&path, &body).is_ok() {
         Some(path)
     } else {
         None
@@ -369,10 +387,11 @@ pub fn codex_mcp_args_and_env(store: &Store) -> (Vec<String>, Vec<(String, Strin
                 args.push("-c".into());
                 args.push(format!("mcp_servers.{}.args={}", key, arr_toml));
             }
+            // Pass env secrets via child process environment + `env_vars` list so tokens NEVER appear in CLI argv!
+            let mut env_var_names: Vec<String> = vec![];
             for (ek, ev) in &s.env {
-                let ev_toml = serde_json::to_string(ev).unwrap_or_default();
-                args.push("-c".into());
-                args.push(format!("mcp_servers.{}.env.{}={}", key, ek, ev_toml));
+                env_var_names.push(ek.clone());
+                envs.push((ek.clone(), ev.clone()));
             }
             if let Some(tok) = secret {
                 if s.secret_format == "notion_openapi_headers" {
@@ -381,10 +400,14 @@ pub fn codex_mcp_args_and_env(store: &Store) -> (Vec<String>, Vec<(String, Strin
                         "Notion-Version": "2022-06-28",
                     })
                     .to_string();
-                    let ev_toml = serde_json::to_string(&hdr_json).unwrap_or_default();
-                    args.push("-c".into());
-                    args.push(format!("mcp_servers.{}.env.OPENAPI_MCP_HEADERS={}", key, ev_toml));
+                    env_var_names.push("OPENAPI_MCP_HEADERS".into());
+                    envs.push(("OPENAPI_MCP_HEADERS".into(), hdr_json));
                 }
+            }
+            if !env_var_names.is_empty() {
+                let arr_toml = serde_json::to_string(&env_var_names).unwrap_or_else(|_| "[]".into());
+                args.push("-c".into());
+                args.push(format!("mcp_servers.{}.env_vars={}", key, arr_toml));
             }
         }
     }

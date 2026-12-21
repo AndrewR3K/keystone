@@ -90,14 +90,19 @@ pub struct ActionLog {
     pub shot_url: String,
 }
 
+const MAX_MUTATING_ACTIONS_PER_MIN: usize = 30;
+const MAX_STORED_SHOTS: usize = 40;
+
 #[derive(Default)]
 pub struct ComputerHub {
     paused: AtomicBool,
+    kill_switch_started: AtomicBool,
     last_shot: Mutex<Option<ShotTransform>>,
     last_elements: Mutex<Vec<UiElement>>,
     /// The agent's own independent cursor position in physical screen coordinates.
     agent_cursor: Mutex<Option<(i32, i32)>>,
     history: Mutex<VecDeque<ActionLog>>,
+    action_times: Mutex<VecDeque<std::time::Instant>>,
 }
 
 impl ComputerHub {
@@ -113,6 +118,66 @@ impl ComputerHub {
         }
         paused
     }
+
+    fn check_rate_limit(&self) -> Result<(), String> {
+        let mut q = self.action_times.lock().unwrap_or_else(|p| p.into_inner());
+        let now = std::time::Instant::now();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) > Duration::from_secs(60) {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= MAX_MUTATING_ACTIONS_PER_MIN {
+            return Err(format!(
+                "Computer Use rate limit reached ({} mutating actions/min). Wait a few seconds before continuing.",
+                MAX_MUTATING_ACTIONS_PER_MIN
+            ));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    /// Start the OS-level Emergency Stop hotkey watcher (`Ctrl+Alt+Esc`) once per process on Windows.
+    #[cfg(windows)]
+    pub fn ensure_kill_switch_watcher(eng: &std::sync::Arc<Engine>) {
+        if eng.computer.kill_switch_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = std::sync::Arc::downgrade(eng);
+        std::thread::spawn(move || {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetAsyncKeyState(v_key: i32) -> i16;
+            }
+            const VK_CONTROL: i32 = 0x11;
+            const VK_MENU: i32 = 0x12; // Alt
+            const VK_ESCAPE: i32 = 0x1B;
+            loop {
+                std::thread::sleep(Duration::from_millis(80));
+                let Some(e) = weak.upgrade() else { break };
+                let pressed = unsafe {
+                    (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
+                        && (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0
+                        && (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0
+                };
+                if pressed && !e.computer.is_paused() {
+                    e.computer.set_paused(true);
+                    e.computer.record(
+                        "kill_switch",
+                        "Global Ctrl+Alt+Esc Emergency Stop triggered".into(),
+                        true,
+                        String::new(),
+                        String::new(),
+                    );
+                }
+            }
+        });
+    }
+
+    #[cfg(not(windows))]
+    pub fn ensure_kill_switch_watcher(_eng: &std::sync::Arc<Engine>) {}
 
     pub fn agent_cursor(&self) -> Option<(i32, i32)> {
         *self.agent_cursor.lock().unwrap_or_else(|p| p.into_inner())
@@ -225,16 +290,151 @@ pub fn read_shot_file(data_dir: &Path, raw_name: &str) -> Result<(Vec<u8>, &'sta
     Ok((bytes, "image/png"))
 }
 
+/// True if a window title or process belongs to a protected high-security surface that Computer Use
+/// must NEVER screenshot, inspect, focus, type into, or click (password managers, credential vaults,
+/// terminals, UAC/admin tools, banking/MFA dialogs, and Keystone's own approval window).
+pub fn is_protected_window(title: &str, process: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    let p = process.trim().to_ascii_lowercase();
+    let proc_stem = p.strip_suffix(".exe").unwrap_or(&p);
+
+    if matches!(
+        proc_stem,
+        "1password"
+            | "bitwarden"
+            | "keepass"
+            | "keepassxc"
+            | "dashlane"
+            | "lastpass"
+            | "protonpass"
+            | "keychain access"
+            | "credentialuibroker"
+            | "consent"
+            | "regedit"
+            | "taskmgr"
+            | "mmc"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "windowsterminal"
+            | "wt"
+            | "conhost"
+            | "terminal"
+            | "iterm2"
+            | "keystone-desktop"
+    ) {
+        return true;
+    }
+    if t == "keystone" || t.starts_with("keystone —") || t.starts_with("keystone -") {
+        return true;
+    }
+    for kw in [
+        "1password",
+        "bitwarden",
+        "keepass",
+        "dashlane",
+        "lastpass",
+        "proton pass",
+        "keychain access",
+        "credential manager",
+        "user account control",
+        "windows security",
+        "registry editor",
+        "task manager",
+        "command prompt",
+        "windows powershell",
+        "administrator:",
+        "two-factor",
+        "2fa verification",
+        "authenticator",
+    ] {
+        if t.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True for dangerous OS-level hotkeys that can bypass shell guardrails or terminate user sessions.
+pub fn is_blocked_key_chord(raw: &str) -> bool {
+    let norm = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace("control", "ctrl")
+        .replace("command", "win")
+        .replace("meta", "win")
+        .replace("super", "win")
+        .replace(' ', "");
+    matches!(
+        norm.as_str(),
+        "win+r"
+            | "r+win"
+            | "win+x"
+            | "ctrl+alt+del"
+            | "ctrl+alt+delete"
+            | "ctrl+shift+esc"
+            | "ctrl+shift+escape"
+            | "alt+f4"
+            | "win+l"
+            | "win+space"
+    )
+}
+
+fn check_foreground_window_safe() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Some(w) = win::list_windows().into_iter().find(|w| w.focused) {
+            if is_protected_window(&w.title, &w.process) {
+                return Err(format!(
+                    "Blocked by Keystone Computer Use security guard: foreground window '{}' ({}) is a protected sensitive window (password manager, terminal, admin prompt, or Keystone UI).",
+                    w.title, w.process
+                ));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(w) = macos::list_windows().into_iter().find(|w| w.focused) {
+            if is_protected_window(&w.title, &w.process) {
+                return Err(format!(
+                    "Blocked by Keystone Computer Use security guard: foreground window '{}' ({}) is a protected sensitive window.",
+                    w.title, w.process
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_old_shots(data_dir: &Path) {
+    let dir = shots_dir(data_dir);
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let mut files: Vec<_> = rd
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".png"))
+        .collect();
+    if files.len() > MAX_STORED_SHOTS {
+        files.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+        for old in files.iter().take(files.len() - MAX_STORED_SHOTS) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+}
+
 /// Forward a computer-use command to the live Keystone HTTP server when running inside `keystone mcp`
 /// or `keystone desktop`, so pause state, coordinate transforms, and UI history stay shared.
 pub fn call_remote(data_dir: &Path, action: &str, params: Value) -> Result<Value, String> {
     let base = crate::browser::discover_api_url(data_dir);
     if !base.is_empty() {
         let url = format!("{}/api/computer/action", base.trim_end_matches('/'));
-        let resp = ureq::post(&url)
+        let tok = crate::security::read_agent_token(data_dir);
+        let mut req = ureq::post(&url)
             .timeout(Duration::from_secs(35))
-            .set("Content-Type", "application/json")
-            .send_json(json!({ "action": action, "params": params }));
+            .set("Content-Type", "application/json");
+        if !tok.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", tok));
+        }
+        let resp = req.send_json(json!({ "action": action, "params": params }));
         match resp {
             Ok(r) => return r.into_json::<Value>().map_err(|e| format!("Invalid JSON from Keystone engine: {}", e)),
             Err(ureq::Error::Status(code, r)) => {
@@ -247,7 +447,7 @@ pub fn call_remote(data_dir: &Path, action: &str, params: Value) -> Result<Value
                 return Err(format!("Computer Use failed (HTTP {}): {}", code, truncate(body.trim(), 240)));
             }
             Err(ureq::Error::Transport(_)) => {
-                // Fall through to direct local execution when server isn't up.
+                // Only fall back when Keystone server is genuinely not running; never bypass pause!
             }
         }
     }
@@ -255,13 +455,20 @@ pub fn call_remote(data_dir: &Path, action: &str, params: Value) -> Result<Value
     dispatch(&eng, action, &params, true)
 }
 
-fn ensure_can_mutate(eng: &Engine) -> Result<(), String> {
+fn ensure_not_paused(eng: &Engine) -> Result<(), String> {
     if !is_enabled(eng) {
         return Err("Computer Use is disabled in Settings -> Guardrails & skills.".into());
     }
     if eng.computer.is_paused() {
-        return Err("Computer Use is currently paused (Emergency Stop active). Resume it in Keystone to continue.".into());
+        return Err("Computer Use is currently paused (Emergency Stop active — press Resume in Keystone to continue).".into());
     }
+    Ok(())
+}
+
+fn ensure_can_mutate(eng: &Engine) -> Result<(), String> {
+    ensure_not_paused(eng)?;
+    eng.computer.check_rate_limit()?;
+    check_foreground_window_safe()?;
     Ok(())
 }
 
@@ -286,9 +493,26 @@ pub fn dispatch(eng: &Engine, action: &str, params: &Value, include_base64: bool
     if !is_enabled(eng) {
         return Err("Computer Use is disabled in Settings -> Guardrails & skills.".into());
     }
+    if action != "status" {
+        // Emergency Stop halts BOTH mutating and read-side spying (`screenshot`, `inspect`, `clipboard`, `windows`).
+        ensure_not_paused(eng)?;
+    }
+    // Block targeting protected windows by title/process on screenshot, inspect, windows, and click_element.
+    let target_title = str_arg(params, "window_title");
+    let target_title2 = str_arg(params, "title");
+    let target_proc = str_arg(params, "process");
+    if (!target_title.is_empty() && is_protected_window(target_title, ""))
+        || (!target_title2.is_empty() && is_protected_window(target_title2, target_proc))
+        || (!target_proc.is_empty() && is_protected_window("", target_proc))
+    {
+        return Err("Blocked by Keystone Computer Use security guard: cannot target a protected window (password manager, terminal, admin prompt, or Keystone UI).".into());
+    }
     let res = match action {
         "status" => Ok(eng.computer.status(eng)),
-        "screenshot" => capture_screenshot(eng, params, include_base64),
+        "screenshot" => {
+            check_foreground_window_safe()?;
+            capture_screenshot(eng, params, include_base64)
+        }
         "mouse" => {
             ensure_can_mutate(eng)?;
             mouse_action(eng, params)
@@ -302,7 +526,10 @@ pub fn dispatch(eng: &Engine, action: &str, params: &Value, include_base64: bool
             key_action(eng, params)
         }
         "windows" => windows_action(eng, params),
-        "inspect" => inspect_action(eng, params),
+        "inspect" => {
+            check_foreground_window_safe()?;
+            inspect_action(eng, params)
+        }
         "click_element" => {
             ensure_can_mutate(eng)?;
             click_element_action(eng, params)
@@ -3412,6 +3639,7 @@ fn capture_screenshot(eng: &Engine, params: &Value, include_base64: bool) -> Res
         let png_bytes = encode_rgba_png(&rgba, dw, dh)?;
         let out_path = shots_dir(&eng.data_dir).join(&filename);
         std::fs::write(&out_path, &png_bytes).map_err(|e| format!("Failed saving screenshot: {}", e))?;
+        prune_old_shots(&eng.data_dir);
         eng.computer.set_last_shot(tr.clone());
 
         let active_win = target_window_info.or_else(|| win::list_windows().into_iter().find(|w| w.focused));
@@ -3885,6 +4113,9 @@ fn key_action(_eng: &Engine, params: &Value) -> Result<Value, String> {
             let mut ran = vec![];
             for item in arr {
                 if let Some(k) = item.as_str() {
+                    if is_blocked_key_chord(k) {
+                        return Err(format!("Blocked by Keystone Computer Use security guard: dangerous OS chord `{}` is not allowed.", k));
+                    }
                     win::press_chord(k)?;
                     ran.push(k.to_string());
                     std::thread::sleep(Duration::from_millis(35));
@@ -3895,6 +4126,9 @@ fn key_action(_eng: &Engine, params: &Value) -> Result<Value, String> {
         let key = str_arg(params, "key");
         if key.trim().is_empty() {
             return Err("key or keys is required.".into());
+        }
+        if is_blocked_key_chord(key) {
+            return Err(format!("Blocked by Keystone Computer Use security guard: dangerous OS chord `{}` is not allowed.", key));
         }
         for i in 0..repeat {
             win::press_chord(key)?;
@@ -4243,7 +4477,26 @@ fn click_element_action(eng: &Engine, params: &Value) -> Result<Value, String> {
 fn launch_action(_eng: &Engine, params: &Value) -> Result<Value, String> {
     let target = str_arg(params, "target").trim();
     if target.is_empty() {
-        return Err("target app, command, path, or URI is required.".into());
+        return Err("target app or executable is required.".into());
+    }
+    if target.chars().any(|c| matches!(c, '&' | '|' | ';' | '>' | '<' | '`' | '$' | '\n' | '\r')) {
+        return Err("Blocked by Keystone security guard: target contains disallowed shell metacharacters.".into());
+    }
+    let base_name = Path::new(target)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(target)
+        .to_ascii_lowercase();
+    let stem = base_name.strip_suffix(".exe").or_else(|| base_name.strip_suffix(".cmd")).or_else(|| base_name.strip_suffix(".bat")).unwrap_or(&base_name);
+    if matches!(
+        stem,
+        "cmd" | "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "wscript" | "cscript" | "mshta"
+            | "regedit" | "reg" | "rundll32" | "certutil" | "bitsadmin" | "msiexec" | "wt" | "windowsterminal"
+    ) {
+        return Err(format!("Blocked by Keystone Computer Use security guard: launching shell/system binary `{}` via desktop_launch is not allowed.", target));
+    }
+    if target.starts_with("\\\\") || target.starts_with("file://") {
+        return Err("Blocked by Keystone security guard: launching UNC paths or file:// URIs via desktop_launch is not allowed.".into());
     }
     let args: Vec<String> = params
         .get("args")
@@ -4253,24 +4506,18 @@ fn launch_action(_eng: &Engine, params: &Value) -> Result<Value, String> {
 
     #[cfg(windows)]
     {
-        if args.is_empty() && (target.contains("://") || target.starts_with("ms-settings:") || !Path::new(target).is_file()) {
-            let mut cmd = command(Path::new("cmd"));
-            cmd.args(["/C", "start", "", target]);
-            cmd.spawn().map_err(|e| format!("Could not launch '{}': {}", target, e))?;
-        } else {
-            let mut cmd = command(Path::new(target));
-            cmd.args(&args);
-            cmd.spawn().map_err(|e| format!("Could not launch '{}': {}", target, e))?;
+        if args.is_empty() && (target.starts_with("http://") || target.starts_with("https://")) {
+            return Err("Open web URLs inside Keystone's in-app browser (`browser_open`) instead of desktop_launch.".into());
         }
+        // Resolve directly without `cmd /C start` to prevent shell command injection.
+        let resolved = crate::util::which(target).unwrap_or_else(|| PathBuf::from(target));
+        let mut cmd = command(&resolved);
+        cmd.args(&args);
+        cmd.spawn().map_err(|e| format!("Could not launch '{}': {}", target, e))?;
     }
     #[cfg(target_os = "macos")]
     {
-        if args.is_empty() && (target.contains("://") || Path::new(target).exists()) {
-            command(Path::new("/usr/bin/open"))
-                .arg(target)
-                .spawn()
-                .map_err(|e| format!("Could not open '{}': {}", target, e))?;
-        } else if args.is_empty() && !target.contains('/') {
+        if args.is_empty() && !target.contains('/') && !target.contains("://") {
             command(Path::new("/usr/bin/open"))
                 .args(["-a", target])
                 .spawn()
@@ -4326,7 +4573,11 @@ fn clipboard_action(eng: &Engine, params: &Value) -> Result<Value, String> {
         };
         match op {
             "read" | "get" => {
-                let text = win::clipboard_get()?;
+                let raw_text = win::clipboard_get()?;
+                if crate::security::contains_secret(&raw_text) {
+                    return Err("Blocked by Keystone security guard: clipboard currently contains secret/credential material.".into());
+                }
+                let text = crate::security::strip_invisible_unicode(&raw_text);
                 Ok(json!({ "ok": true, "text": text, "chars": text.chars().count() }))
             }
             "write" | "set" => {
@@ -4516,5 +4767,26 @@ mod tests {
         // Should encode cleanly to PNG
         let png = encode_rgba_png(&rgba, CURSOR_CANVAS as u32, CURSOR_CANVAS as u32).unwrap();
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn computer_use_guards_block_protected_windows_and_dangerous_chords() {
+        for (title, proc_name) in [
+            ("1Password - Vault", "1password.exe"),
+            ("Bitwarden", "bitwarden.exe"),
+            ("Windows PowerShell", "powershell.exe"),
+            ("User Account Control", "consent.exe"),
+            ("Registry Editor", "regedit.exe"),
+            ("Keystone", "keystone-desktop.exe"),
+        ] {
+            assert!(is_protected_window(title, proc_name), "expected protected window block for {} ({})", title, proc_name);
+        }
+        assert!(!is_protected_window("Stardew Valley - Browser", "msedge.exe"));
+
+        for chord in ["win+r", "ctrl+alt+del", "alt+f4", "win+x", "ctrl+shift+esc"] {
+            assert!(is_blocked_key_chord(chord), "expected blocked key chord for {}", chord);
+        }
+        assert!(!is_blocked_key_chord("ctrl+c"));
+        assert!(!is_blocked_key_chord("enter"));
     }
 }

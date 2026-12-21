@@ -1041,9 +1041,9 @@ onBeforeUnmount(() => {
   color: var(--warn);
 }
 .kind-badge.decision {
-  background: color-mix(in srgb, #38bdf8 14%, transparent);
-  border-color: color-mix(in srgb, #38bdf8 35%, var(--line));
-  color: #38bdf8;
+  background: var(--info-wash);
+  border-color: color-mix(in srgb, var(--info) 35%, var(--line));
+  color: var(--info);
 }
 .kind-badge.working {
   border-style: dashed;

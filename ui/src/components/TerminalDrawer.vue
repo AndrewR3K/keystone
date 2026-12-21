@@ -661,7 +661,7 @@ onBeforeUnmount(() => {
   position: relative;
   flex: 1;
   min-height: 0;
-  background: #17191a;
+  background: var(--term-bg);
 }
 .td-term {
   position: absolute;

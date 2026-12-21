@@ -239,11 +239,13 @@ pub fn read_config(store: &Store) -> UpdateConfig {
         Some("true") | Some("1")
     );
 
-    let public_key = store
-        .get_setting("update.public_key")
+    // Compile-time signing key ALWAYS takes strict precedence over mutable SQLite/env overrides
+    // so an attacker with SQLite write access cannot swap or strip the release verification key.
+    let public_key = COMPILE_TIME_PUBKEY
+        .map(String::from)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("KEYSTONE_UPDATE_PUBKEY").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(|| COMPILE_TIME_PUBKEY.map(String::from).filter(|s| !s.trim().is_empty()))
+        .or_else(|| store.get_setting("update.public_key").filter(|s| !s.trim().is_empty()))
         .unwrap_or_default()
         .trim()
         .to_string();
@@ -742,18 +744,27 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
-fn apply_github_headers(mut req: ureq::Request, token: &str, accept: &str) -> ureq::Request {
+fn is_github_https_url(url: &str) -> bool {
+    let l = url.trim().to_ascii_lowercase();
+    l.starts_with("https://github.com/")
+        || l.starts_with("https://api.github.com/")
+        || l.starts_with("https://objects.githubusercontent.com/")
+        || l.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+fn apply_github_headers(mut req: ureq::Request, url: &str, token: &str, accept: &str) -> ureq::Request {
     req = req
         .set("User-Agent", &format!("Keystone/{}", crate::VERSION))
         .set("Accept", accept);
-    if !token.is_empty() {
+    // Only ever transmit the GitHub token to official GitHub HTTPS origins!
+    if !token.is_empty() && is_github_https_url(url) {
         req = req.set("Authorization", &format!("Bearer {}", token));
     }
     req
 }
 
 fn fetch_text(url: &str, token: &str, accept: &str) -> Result<String, String> {
-    let req = apply_github_headers(http_agent().get(url), token, accept);
+    let req = apply_github_headers(http_agent().get(url), url, token, accept);
     let resp = req.call().map_err(|e| format!("Request to {} failed: {}", url, e))?;
     let mut buf = String::new();
     resp.into_reader()
@@ -941,7 +952,7 @@ fn download_verified_file(
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(bool, bool), String> {
     let accept = if is_api_asset { "application/octet-stream" } else { "*/*" };
-    let req = apply_github_headers(http_agent().get(url), token, accept);
+    let req = apply_github_headers(http_agent().get(url), url, token, accept);
     let resp = req.call().map_err(|e| format!("Download failed: {}", e))?;
     let total = resp
         .header("Content-Length")
@@ -996,6 +1007,9 @@ fn download_verified_file(
             return Err(format!("SHA-256 verification failed (expected {}, got {})", exp, computed_sha));
         }
         true
+    } else if public_key.trim().is_empty() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Blocked unverified update: release manifest omitted both SHA-256 checksum and Ed25519 signature.".into());
     } else {
         false
     };

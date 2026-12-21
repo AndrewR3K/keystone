@@ -583,7 +583,7 @@ fn generate_gemini_cli(
     full_prompt.push_str("Use any installed image generation tool/extension (such as nanobanana) to create the PNG at output.png without asking questions.");
 
     let mut cmd = command(gemini_path);
-    cmd.args(["--skip-trust", "--output-format", "stream-json", "--approval-mode", "yolo"]);
+    cmd.args(["--output-format", "stream-json", "--approval-mode", "auto_edit"]);
     cmd.current_dir(&stage)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -890,7 +890,21 @@ pub fn generate(eng: &Engine, req: GenerateRequest) -> Result<Value, String> {
         req.aspect_ratio.clone()
     };
 
-    let ref_paths: Vec<PathBuf> = req.reference_images.iter().map(PathBuf::from).collect();
+    let active_proj_root: Option<PathBuf> = std::env::var("KEYSTONE_PROJECT_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| eng.store.get_project(&id))
+        .map(|p| PathBuf::from(p.path))
+        .or_else(|| std::env::current_dir().ok());
+    let mut ref_paths: Vec<PathBuf> = vec![];
+    for raw_ref in &req.reference_images {
+        let safe = crate::security::resolve_allowed_attachment_path(
+            &eng.data_dir,
+            active_proj_root.as_deref(),
+            raw_ref,
+        )?;
+        ref_paths.push(safe);
+    }
     let (model, (bytes, mime, note)) = match provider {
         "codex_cli" => {
             let bin = codex_bin.ok_or("Codex CLI is not installed or signed in.")?;
@@ -965,12 +979,20 @@ pub fn generate(eng: &Engine, req: GenerateRequest) -> Result<Value, String> {
 
     let mut final_path = archive_path.clone();
     if !req.output_path.is_empty() {
-        let out = PathBuf::from(&req.output_path);
-        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let gen_dir = generated_dir(&eng.data_dir);
+        let safe_out = if let Some(ref root) = active_proj_root {
+            crate::security::resolve_contained_path(root, &req.output_path, true)
+                .or_else(|_| crate::security::resolve_contained_path(&gen_dir, &req.output_path, true))
+                .map_err(|_| "output_path must stay inside the active project workspace or Keystone generated folder.".to_string())?
+        } else {
+            crate::security::resolve_contained_path(&gen_dir, &req.output_path, true)
+                .map_err(|_| "output_path must stay inside Keystone's generated folder.".to_string())?
+        };
+        if let Some(parent) = safe_out.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("Could not create output folder: {}", e))?;
         }
-        std::fs::write(&out, &bytes).map_err(|e| format!("Could not write output_path {}: {}", out.display(), e))?;
-        final_path = std::fs::canonicalize(&out).unwrap_or(out);
+        std::fs::write(&safe_out, &bytes).map_err(|e| format!("Could not write output_path {}: {}", safe_out.display(), e))?;
+        final_path = std::fs::canonicalize(&safe_out).unwrap_or(safe_out);
     }
 
     let mut path_str = final_path.to_string_lossy().to_string();

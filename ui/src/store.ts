@@ -1,5 +1,5 @@
 import { reactive, computed } from 'vue'
-import { api } from './api'
+import { api, initAuthCookie } from './api'
 import { hydrateLayoutFromSettings, toast, updateLayoutPrefs } from './ui'
 
 export interface ModelInfo {
@@ -165,6 +165,54 @@ export interface PermissionsState {
   rules: AllowRule[]
 }
 
+export interface SecurityFinding {
+  id: string
+  severity: 'critical' | 'high' | 'medium' | 'low' | string
+  category: string
+  file: string
+  line: number
+  title: string
+  detail: string
+  remediation: string
+}
+
+export interface SecurityScanReport {
+  root: string
+  mode: string
+  files_scanned: number
+  trusted?: boolean
+  external_tools_run: string[]
+  summary: { critical: number; high: number; medium: number; low: number; total: number }
+  findings: SecurityFinding[]
+}
+
+export interface McpToolPin {
+  server: string
+  sha256: string
+  tool_count: number
+  tool_names: string[]
+  approved_at: number
+  drifted: boolean
+  pending_sha256: string
+}
+
+export interface ProjectTrustInfo {
+  id: string
+  name: string
+  path: string
+  trusted: boolean
+}
+
+export interface SecurityStatus {
+  workspace_trust_enforced: boolean
+  trusted_workspaces: string[]
+  projects: ProjectTrustInfo[]
+  mcp_pins: McpToolPin[]
+  dpapi_active: boolean
+  api_auth_active: boolean
+  kill_switch_hotkey: string
+}
+
 export interface ApprovalRequest {
   id: string
   thread_id: string
@@ -308,6 +356,7 @@ export interface Thread {
   worktree_path?: string
   worktree_branch?: string
   running: boolean
+  steer_mode?: 'live' | 'redirect' | ''
 }
 
 // The desktop shell loads the UI with ?shell=desktop; remembered for the life of the window.
@@ -494,6 +543,7 @@ export const state = reactive({
   updates: null as UpdateSnapshot | null,
   permissions: { default_mode: 'auto', rules: [] } as PermissionsState,
   approvals: [] as ApprovalRequest[],
+  security: null as SecurityStatus | null,
   projects: [] as Project[],
   settings: {} as Record<string, string>,
   view: 'workspace' as View,
@@ -539,7 +589,7 @@ export async function saveSettings(patch: Record<string, string | number | boole
 export async function boot() {
   state.bootError = ''
   try {
-    const s = await api.get('state')
+    const [, s] = await Promise.all([initAuthCookie().catch(() => {}), api.get('state')])
     state.version = s.version
     state.dataDir = s.data_dir
     state.seats = s.seats
@@ -552,6 +602,7 @@ export async function boot() {
     if (s.updates) state.updates = s.updates
     if (s.permissions) state.permissions = { default_mode: normalizePermissionMode(s.permissions.default_mode), rules: s.permissions.rules || [] }
     if (Array.isArray(s.approvals)) state.approvals = s.approvals
+    if (s.security) state.security = s.security
     state.projects = s.projects
     state.settings = s.settings
     const hydrated = hydrateLayoutFromSettings(s.settings?.['ui.layout'])
@@ -757,6 +808,47 @@ export async function resolveApproval(
   return r
 }
 
+export async function refreshSecurity() {
+  try {
+    state.security = await api.get('security/status')
+  } catch {
+    /* ignore */
+  }
+  return state.security
+}
+
+export function isProjectTrusted(projectId?: string | null): boolean {
+  if (!projectId) return true
+  const sec = state.security
+  if (!sec || !sec.workspace_trust_enforced) return true
+  const match = sec.projects.find((p) => p.id === projectId)
+  return match ? match.trusted : true
+}
+
+export async function setWorkspaceTrust(projectId: string, trusted: boolean) {
+  state.security = await api.post('security/trust', { project_id: projectId, trusted })
+  return state.security
+}
+
+export async function setWorkspaceTrustEnforced(enforced: boolean) {
+  await saveSettings({ 'security.workspace_trust': enforced })
+  return refreshSecurity()
+}
+
+export async function runSecurityScan(projectId: string, mode: 'full' | 'secrets' | 'trust' | 'deps' = 'full', runExternal = true): Promise<SecurityScanReport> {
+  return api.post<SecurityScanReport>('security/scan', { project_id: projectId, mode, run_external: runExternal })
+}
+
+export async function approveMcpPin(server: string, sha256?: string) {
+  state.security = await api.post('security/mcp-pins/approve', sha256 ? { server, sha256 } : { server })
+  return state.security
+}
+
+export async function removeMcpPin(server: string) {
+  state.security = await api.del(`security/mcp-pins/${encodeURIComponent(server)}`)
+  return state.security
+}
+
 export async function loadThreads() {
   const list: Thread[] = await api.get('threads')
   state.threads = list.filter((t) => !hiddenThreads.has(t.id))
@@ -829,11 +921,22 @@ export async function pinProject(id: string, pinned: boolean) {
 }
 
 export async function addProject(path: string) {
-  const p: Project = await api.post('projects', { path })
+  const p: Project & { trusted?: boolean; trust_findings?: SecurityFinding[] } = await api.post('projects', { path })
   const i = state.projects.findIndex((x) => x.id === p.id)
   if (i >= 0) state.projects[i] = p
   else state.projects.unshift(p)
   state.projects.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.opened_at || 0) - (a.opened_at || 0))
+  void refreshSecurity()
+  if (p.trusted === false) {
+    const n = Array.isArray(p.trust_findings) ? p.trust_findings.length : 0
+    toast(
+      n > 0
+        ? `Added ${p.name} as untrusted (${n} config/hook alert${n === 1 ? '' : 's'} found). Run /agent-trust-audit before trusting.`
+        : `Added ${p.name} in untrusted mode — repo hooks & .mcp.json stay blocked until you trust it.`,
+      'info',
+      { duration: 4800 },
+    )
+  }
   // If user is on a blank new chat, assign this workspace cleanly without losing their draft!
   if (!state.threadId) {
     state.projectId = p.id
@@ -851,6 +954,7 @@ export async function createProject(opts: { parent: string; name: string; git_in
   if (i >= 0) state.projects[i] = p
   else state.projects.unshift(p)
   state.projects.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.opened_at || 0) - (a.opened_at || 0))
+  void refreshSecurity()
   if (!state.threadId) {
     state.projectId = p.id
     localStorage.setItem('ks.project', p.id)

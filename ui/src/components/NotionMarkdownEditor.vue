@@ -21,7 +21,7 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import DOMPurify from 'dompurify'
 import { markdownToTiptapHtml, tiptapJsonToMarkdown } from '../markdownCodec'
-import { addCodeContext, kbd, theme } from '../ui'
+import { addCodeContext, isDarkTheme, kbd } from '../ui'
 import Icon from './Icon.vue'
 
 const props = defineProps<{
@@ -257,8 +257,8 @@ async function refreshVisuals(md: string) {
     try {
       const mod = await import('mermaid')
       const mermaid = mod.default
-      const dark = theme.value === 'dark' || (theme.value === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default' })
+      const dark = isDarkTheme.value
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'neutral' })
       for (const item of mmds) {
         try {
           const { svg } = await mermaid.render(`ks-nm-${++mmdSeq}`, item.source)
@@ -358,6 +358,10 @@ watch(
   () => props.readonly,
   (ro) => editor.value?.setEditable(!ro),
 )
+
+watch(isDarkTheme, () => {
+  void refreshVisuals(props.modelValue || '')
+})
 
 onBeforeUnmount(() => {
   window.clearTimeout(syncTimer)
@@ -706,10 +710,10 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 2px;
   padding: 4px;
-  border-radius: 8px;
-  background: #17191a;
-  border: 1px solid #35393d;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  border-radius: 9px;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow);
 }
 .nmd-bubble button {
   height: 26px;
@@ -718,21 +722,22 @@ onBeforeUnmount(() => {
   border: 0;
   border-radius: 5px;
   background: transparent;
-  color: #e6e4dc;
+  color: var(--ink-2);
   font-size: 12px;
   cursor: pointer;
 }
 .nmd-bubble button:hover {
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--hover);
+  color: var(--ink);
 }
 .nmd-bubble button.on {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .nmd-bsep {
   width: 1px;
   height: 16px;
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--line);
   margin: 0 2px;
 }
 .nmd-bubble button.nmd-ask-ai {
@@ -741,12 +746,13 @@ onBeforeUnmount(() => {
   gap: 4px;
   padding: 0 8px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-weight: 600;
 }
 .nmd-bubble button.nmd-ask-ai:hover {
-  filter: brightness(1.08);
+  filter: brightness(1.06);
   background: var(--accent);
+  color: var(--on-accent);
 }
 .nmd-slash {
   position: absolute;

@@ -4,7 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import type * as M from 'monaco-editor'
 import { api, qs } from '../api'
 import { state, project, selectProject, reveal } from '../store'
-import { act, addCodeContext, confirm, confirmState, copyText, kbd, menu, onAct, openMenu, openProjectPicker, openRightTab, overlays, panels, setCodeChat, theme, toast, toggleCodeChat, toggleCodeSide, type MenuItem } from '../ui'
+import { act, addCodeContext, confirm, confirmState, copyText, isDarkTheme, kbd, menu, onAct, openMenu, openProjectPicker, openRightTab, overlays, panels, setCodeChat, toast, toggleCodeChat, toggleCodeSide, type MenuItem } from '../ui'
 import { ed, tabsOf, activeTab, modelFor, viewStates, loadMonaco, openFile, closeTab, closeMany, save, reload, syncWithDisk, restoreTabs, retarget, forget, moveTab, type Tab } from '../editor'
 import { breakpointsFor, dbg, debugAction, loadDebugConfigs, startDebug, stopDebug, toggleBreakpoint } from '../debug'
 import { extState, pluginEnabled, refreshExtensions } from '../extensions'
@@ -226,13 +226,12 @@ function sendSelectionToChat(opts?: { linesOnly?: boolean; prompt?: string; whol
     nextTick(() => act('composer:focus'))
   }
 }
-const dark = ref(false)
-const mql = window.matchMedia('(prefers-color-scheme: dark)')
+const dark = ref(isDarkTheme.value)
 function readDark() {
-  dark.value = theme.value === 'dark' || (theme.value === 'system' && mql.matches)
+  dark.value = isDarkTheme.value
   applyTheme?.(dark.value)
 }
-watch(() => theme.value, readDark)
+watch(isDarkTheme, readDark)
 
 const EDITOR_OPTIONS: M.editor.IStandaloneEditorConstructionOptions = {
   automaticLayout: true,
@@ -816,7 +815,6 @@ onMounted(() => {
   boot()
   window.addEventListener('keydown', onKey, true)
   window.addEventListener('focus', sync)
-  mql.addEventListener('change', readDark)
   timer = window.setInterval(sync, 2500)
   offs.push(
     onAct('code:open', (path: string) => open(path)),
@@ -848,7 +846,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('focus', sync)
-  mql.removeEventListener('change', readDark)
   window.clearInterval(timer)
   offs.forEach((f) => f())
   headModel?.dispose()
@@ -1367,8 +1364,8 @@ const sizeText = (n: number) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).
   font-weight: 600;
 }
 .dbg-fl-stop {
-  background: var(--bad);
-  border-color: var(--bad);
+  background: var(--danger);
+  border-color: var(--danger);
   color: #fff;
 }
 :deep(.ks-bp-glyph) {
@@ -1403,25 +1400,25 @@ const sizeText = (n: number) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).
   top: 1px;
   left: 4px;
   font-size: 11px;
-  color: #f2a600;
+  color: var(--dbg-arrow);
 }
-/* Better Comments decoration styles */
+/* Better Comments decoration styles (WCAG AA tuned per theme) */
 :deep(.ks-bc-alert) {
-  color: #ff4d4f !important;
+  color: var(--bc-alert) !important;
   font-weight: 600;
 }
 :deep(.ks-bc-query) {
-  color: #38bdf8 !important;
+  color: var(--bc-query) !important;
 }
 :deep(.ks-bc-todo) {
-  color: #ff8c00 !important;
+  color: var(--bc-todo) !important;
   font-weight: 600;
 }
 :deep(.ks-bc-star) {
-  color: #84e184 !important;
+  color: var(--bc-star) !important;
 }
 :deep(.ks-bc-strike) {
-  color: #7e8489 !important;
+  color: var(--bc-strike) !important;
   text-decoration: line-through;
 }
 .tabbar {
@@ -1509,7 +1506,7 @@ const sizeText = (n: number) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).
 }
 .sel-act.primary {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .sel-act.primary:hover {
   filter: brightness(1.06);
@@ -1520,7 +1517,7 @@ const sizeText = (n: number) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).
   opacity: 0.92;
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgba(0, 0, 0, 0.22);
+  background: color-mix(in srgb, var(--on-accent) 12%, transparent);
 }
 .sel-div {
   width: 1px;

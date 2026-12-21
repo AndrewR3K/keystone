@@ -1600,8 +1600,8 @@ defineExpose({
   height: 320px;
   border-radius: var(--r-md, 8px);
   overflow: hidden;
-  border: 1px solid var(--line);
-  background: #0d0f12;
+  border: 1px solid var(--term-line);
+  background: var(--term-bg);
 }
 @container settings (max-width: 720px) {
   .off-grid {

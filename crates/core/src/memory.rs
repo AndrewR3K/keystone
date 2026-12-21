@@ -866,14 +866,7 @@ pub fn split_handoff_memories(raw: &str, scope: &str, git_sha: &str, source_thre
 }
 
 pub fn looks_like_secret(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.contains("sk-ant-")
-        || lower.contains("sk-proj-")
-        || lower.contains("ghp_")
-        || lower.contains("github_pat_")
-        || lower.contains("-----begin private key")
-        || lower.contains("-----begin rsa private key")
-        || lower.contains("xoxb-")
+    crate::security::contains_secret(text)
 }
 
 #[cfg(test)]

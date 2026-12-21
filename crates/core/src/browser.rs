@@ -303,11 +303,12 @@ pub fn call_remote(data_dir: &Path, action: &str, params: Value) -> Result<Value
     let endpoint = format!("{}/api/browser/command", base);
     let body = json!({ "action": action, "params": params });
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(38)).build();
-    match agent
-        .post(&endpoint)
-        .set("Content-Type", "application/json")
-        .send_json(body)
-    {
+    let tok = crate::security::read_agent_token(data_dir);
+    let mut req = agent.post(&endpoint).set("Content-Type", "application/json");
+    if !tok.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", tok));
+    }
+    match req.send_json(body) {
         Ok(resp) => resp.into_json::<Value>().map_err(|e| format!("Bad response from Keystone: {}", e)),
         Err(ureq::Error::Status(_, resp)) => {
             let text = resp.into_string().unwrap_or_default();

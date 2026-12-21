@@ -1,7 +1,8 @@
 // Shared interaction layer: toasts, menus (context and dropdown), confirm dialogs, tooltips,
 // clipboard. Screens call these; the host components mounted in App.vue draw them.
 
-import { reactive, type Directive } from 'vue'
+import { computed, reactive, ref, type Directive } from 'vue'
+import { authHeaders } from './api'
 
 // ------------------------------------------------------------------------------------ toasts
 
@@ -337,6 +338,7 @@ export const overlays = reactive({
   pickerMode: 'open' as 'open' | 'create',
   imageStudio: false,
   activeModals: 0,
+  activePopovers: 0,
 })
 
 export function openProjectPicker(mode: 'open' | 'create' = 'open') {
@@ -344,13 +346,14 @@ export function openProjectPicker(mode: 'open' | 'create' = 'open') {
   overlays.picker = true
 }
 
-export type RightTabId = 'changes' | 'browser' | 'files' | 'debug' | 'extensions'
+export type RightTabId = 'changes' | 'browser' | 'files' | 'design' | 'debug' | 'extensions'
 export const ALL_RIGHT_TABS: { id: RightTabId; label: string; icon: string; desc: string }[] = [
-  { id: 'changes', label: 'Changes', icon: 'diff', desc: 'Git diff, inline review comments, commit & PR' },
+  { id: 'changes', label: 'Source Control', icon: 'branch', desc: 'Git diff, hunk staging, branches, graph, stashes & AI VCS' },
   { id: 'browser', label: 'Browser', icon: 'globe', desc: 'Live in-app browser, Comment Mode & Lighthouse' },
+  { id: 'files', label: 'Files', icon: 'folder-tree', desc: 'Browse project files and mention paths in chat' },
+  { id: 'design', label: 'Style System', icon: 'palette', desc: 'Project DESIGN.md tokens, colors, fonts & craft rules' },
   { id: 'debug', label: 'Debug', icon: 'bug', desc: 'Breakpoints, step-through, variables & call stack' },
   { id: 'extensions', label: 'Extensions', icon: 'blocks', desc: 'Vue Official, Nuxt, Azurite, Pyright & VS Code plugins' },
-  { id: 'files', label: 'Files', icon: 'folder-tree', desc: 'Browse project files and mention paths in chat' },
 ]
 
 function loadRightTabs(): RightTabId[] {
@@ -358,7 +361,8 @@ function loadRightTabs(): RightTabId[] {
     const raw = JSON.parse(localStorage.getItem('ks.right.tabs') || 'null')
     if (Array.isArray(raw)) {
       const valid = raw.filter(
-        (x): x is RightTabId => x === 'changes' || x === 'browser' || x === 'files' || x === 'debug' || x === 'extensions',
+        (x): x is RightTabId =>
+          x === 'changes' || x === 'browser' || x === 'files' || x === 'design' || x === 'debug' || x === 'extensions',
       )
       if (valid.length) return valid
     }
@@ -502,7 +506,7 @@ export function flushLayoutPersist(keepalive = false) {
   try {
     void fetch('/api/settings', {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
+      headers: authHeaders({ 'content-type': 'application/json' }),
       body,
       keepalive,
     }).catch(() => {})
@@ -551,7 +555,8 @@ export function hydrateLayoutFromSettings(raw?: string): PersistedLayoutPrefs | 
     }
     if (Array.isArray(d.rightTabs)) {
       const valid = d.rightTabs.filter(
-        (x: unknown): x is RightTabId => x === 'changes' || x === 'browser' || x === 'files' || x === 'debug' || x === 'extensions',
+        (x: unknown): x is RightTabId =>
+          x === 'changes' || x === 'browser' || x === 'files' || x === 'design' || x === 'debug' || x === 'extensions',
       )
       if (valid.length) panels.rightTabs = valid
     }
@@ -756,9 +761,31 @@ export function toggleWsChanges() {
 
 export type Theme = 'system' | 'light' | 'dark'
 export const theme = reactive({ value: (localStorage.getItem('ks.theme') as Theme) || 'system' })
+const themeMql = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null
+export const systemDark = ref(!!themeMql?.matches)
+/** Live resolved theme flag; reacts to both explicit theme choice and OS appearance changes. */
+export const isDarkTheme = computed(() => theme.value === 'dark' || (theme.value === 'system' && systemDark.value))
+
+function syncFavicon() {
+  if (typeof document === 'undefined') return
+  const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+  if (!link) return
+  link.href = systemDark.value ? '/keystone-mark-dark.svg' : '/keystone-mark-light.svg'
+}
+
+if (themeMql) {
+  const onMql = (e: MediaQueryListEvent) => {
+    systemDark.value = e.matches
+    syncFavicon()
+  }
+  themeMql.addEventListener?.('change', onMql)
+}
+syncFavicon()
+
 export function applyTheme() {
   if (theme.value === 'light' || theme.value === 'dark') document.documentElement.dataset.theme = theme.value
   else delete document.documentElement.dataset.theme
+  syncFavicon()
 }
 export function setTheme(t: Theme) {
   theme.value = t

@@ -173,7 +173,7 @@ pub fn run_audit(
     preset: &str,
     categories: &[String],
 ) -> Result<Value, String> {
-    let url = crate::browser::normalize_http_url(raw_url)?;
+    let url = crate::web::validate_browser_or_audit_url(None, api_url, raw_url)?;
     let lh_bin = match find_lighthouse(data_dir) {
         Some(p) => p,
         None => install_managed(data_dir)?,

@@ -1,34 +1,38 @@
 /* Keystone design tokens. Brand: safety orange wedge, slate + obsidian facets, warm alabaster. */
 :root {
   color-scheme: light;
-  --page: #f3f1ea;
-  --surface: #fbfaf6;
+  --page: #f5f3ee;
+  --surface: #fcfbf8;
   --raised: #ffffff;
-  --sunken: #eae7dd;
-  --ink: #1f2223;
-  --ink-2: #565b5f;
-  --ink-3: #868b8f;
-  --line: #dcd8cc;
-  --line-strong: #c4c0b2;
+  --sunken: #ebe8df;
+  --ink: #1c1f21;
+  --ink-2: #4d5256;
+  --ink-3: #5f6468;
+  --line: #ddd9cd;
+  --line-strong: #c4bfb0;
   --accent: #ff671f;
-  --accent-strong: #d9480a;
-  --accent-wash: #ffe9dc;
-  --on-accent: #1f2223;
+  --accent-strong: #b83a05;
+  --accent-wash: #fce6da;
+  --on-accent: #1c1f21;
   --good: #0f7b2a;
-  --warn: #a15c00;
-  --bad: #c0302f;
+  --warn: #965500;
+  --bad: #b82928;
+  --info: #0f5ea8;
+  --important: #7340a3;
   --warn-wash: #fdf0d2;
   --bad-wash: #fbe3e1;
   --good-wash: #dff2e2;
-  --code-bg: #efece2;
-  --shadow: 0 1px 2px rgba(31, 34, 35, 0.06), 0 8px 24px rgba(31, 34, 35, 0.08);
+  --info-wash: #e2effa;
+  --code-bg: #efece3;
+  --shadow: 0 1px 2px rgba(28, 31, 33, 0.06), 0 8px 24px rgba(28, 31, 33, 0.08);
+  --shadow-lg: 0 4px 12px rgba(28, 31, 33, 0.08), 0 20px 48px rgba(28, 31, 33, 0.14);
   /* chart roles (validated categorical slots; see dataviz palette) */
   --series-1: #257de0;
   --series-2: #f47230;
   --series-3: #00b894;
   --series-4: #f2a600;
-  --series-other: #a7adb1;
-  --grid: #e4e0d4;
+  --series-other: #8f969a;
+  --grid: #e3dfd3;
 
   --font: 'Archivo Variable', 'Segoe UI', system-ui, sans-serif;
   --mono: 'JetBrains Mono Variable', ui-monospace, 'Cascadia Code', Consolas, monospace;
@@ -37,29 +41,48 @@
   --r-lg: 12px;
 
   /* brand mark facets (light surfaces: slate + obsidian) */
-  --mark-left: #565b5f;
-  --mark-right: #1f2223;
-  --scrim: rgba(31, 34, 35, 0.42);
-  --sk-a: #e6e2d6;
-  --sk-b: #f1eee5;
-  /* row states, the surface that inverts against the page, and destructive actions */
-  --hover: #eae7dd;
-  --selected: #eae7dd;
+  --mark-left: #4d5256;
+  --mark-right: #1c1f21;
+  --scrim: rgba(28, 31, 33, 0.34);
+  --sk-a: #e7e3d8;
+  --sk-b: #f2efe7;
+  /* row states, chat bubbles, inverted tooltips/toasts, and destructive actions */
+  --hover: rgba(28, 31, 33, 0.05);
+  --selected: rgba(28, 31, 33, 0.09);
+  --user-bubble: #e8e4da;
+  --user-bubble-ink: #1c1f21;
+  --user-bubble-line: #d4cfc1;
   --inverse: #1f2223;
-  --on-inverse: #f3f1ea;
-  --danger: #c0302f;
-  /* the rail is obsidian in both themes; on dark it drops below the page so it still reads as its own strip */
-  --rail: #1f2223;
-  --rail-hover: #2b2f31;
-  --rail-on: #33383b;
-  /* top chrome bar (adapts cleanly to light and dark themes) */
-  --topbar: #eae7dd;
-  --topbar-line: #d4d0c3;
-  --topbar-hover: rgba(31, 34, 35, 0.08);
-  --topbar-on: rgba(31, 34, 35, 0.13);
-  --topbar-ink: #1f2223;
-  --topbar-muted: #565b5f;
-  --topbar-dim: #8c9195;
+  --on-inverse: #f5f3ee;
+  --danger: #b82928;
+  /* outer L-shaped chrome frame (top bar + left rail share one cohesive surface in each theme) */
+  --rail: #e7e3d8;
+  --rail-ink: #4d5256;
+  --rail-ink-on: #1c1f21;
+  --rail-dim: #5e6367;
+  --rail-line: #d1ccbe;
+  --rail-hover: rgba(28, 31, 33, 0.07);
+  --rail-on: rgba(28, 31, 33, 0.12);
+  --topbar: #e7e3d8;
+  --topbar-line: #d1ccbe;
+  --topbar-hover: rgba(28, 31, 33, 0.07);
+  --topbar-on: rgba(28, 31, 33, 0.12);
+  --topbar-ink: #1c1f21;
+  --topbar-muted: #4d5256;
+  --topbar-dim: #5e6367;
+  /* Better Comments & debugger highlights (WCAG AA tuned per theme) */
+  --bc-alert: #c02828;
+  --bc-query: #0f5ea8;
+  --bc-todo: #a84e00;
+  --bc-star: #157031;
+  --bc-strike: #666b6e;
+  --dbg-arrow: #b06b00;
+  /* embedded terminal surface */
+  --term-bg: #f1eee6;
+  --term-ink: #1c1f21;
+  --term-muted: #5f6468;
+  --term-line: #d5d0c3;
+  --term-scroll: #c4bfb0;
 
   /* motion: things enter from where they were invoked and leave faster than they arrive */
   --t-fast: 110ms;
@@ -91,11 +114,15 @@
     --good: #53c556;
     --warn: #f0b23c;
     --bad: #f07470;
+    --info: #56b6f5;
+    --important: #b993dc;
     --warn-wash: #3a2f14;
     --bad-wash: #3d1f1e;
     --good-wash: #17301b;
+    --info-wash: rgba(56, 189, 248, 0.14);
     --code-bg: #17191a;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 30px rgba(0, 0, 0, 0.45);
+    --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.45), 0 24px 64px rgba(0, 0, 0, 0.52);
     --series-1: #338ced;
     --series-2: #e76624;
     --series-3: #00a888;
@@ -111,10 +138,17 @@
        stays in the dark range: a cream block would be the brightest thing on screen. */
     --hover: rgba(243, 241, 234, 0.06);
     --selected: rgba(243, 241, 234, 0.1);
+    --user-bubble: #3a4044;
+    --user-bubble-ink: #f3f1ea;
+    --user-bubble-line: transparent;
     --inverse: #3a4044;
     --on-inverse: #f3f1ea;
     --danger: #c0302f;
     --rail: #0d0f10;
+    --rail-ink: #a7adb1;
+    --rail-ink-on: #f3f1ea;
+    --rail-dim: #7e8489;
+    --rail-line: #2e3336;
     --rail-hover: #1f2223;
     --rail-on: #2a2e30;
     --topbar: #0d0f10;
@@ -124,6 +158,17 @@
     --topbar-ink: #f3f1ea;
     --topbar-muted: #a2a8ad;
     --topbar-dim: #5d6368;
+    --bc-alert: #ff6b6d;
+    --bc-query: #56b6f5;
+    --bc-todo: #ffa040;
+    --bc-star: #84e184;
+    --bc-strike: #8a9095;
+    --dbg-arrow: #f2a600;
+    --term-bg: #17191a;
+    --term-ink: #e9e6dc;
+    --term-muted: #a7adb1;
+    --term-line: #2b2f31;
+    --term-scroll: #474d51;
   }
 }
 :root[data-theme='dark'] {
@@ -143,11 +188,15 @@
   --good: #53c556;
   --warn: #f0b23c;
   --bad: #f07470;
+  --info: #56b6f5;
+  --important: #b993dc;
   --warn-wash: #3a2f14;
   --bad-wash: #3d1f1e;
   --good-wash: #17301b;
+  --info-wash: rgba(56, 189, 248, 0.14);
   --code-bg: #17191a;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 30px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.45), 0 24px 64px rgba(0, 0, 0, 0.52);
   --series-1: #338ced;
   --series-2: #e76624;
   --series-3: #00a888;
@@ -161,10 +210,17 @@
   --sk-b: #33383b;
   --hover: rgba(243, 241, 234, 0.06);
   --selected: rgba(243, 241, 234, 0.1);
+  --user-bubble: #3a4044;
+  --user-bubble-ink: #f3f1ea;
+  --user-bubble-line: transparent;
   --inverse: #3a4044;
   --on-inverse: #f3f1ea;
   --danger: #c0302f;
   --rail: #0d0f10;
+  --rail-ink: #a7adb1;
+  --rail-ink-on: #f3f1ea;
+  --rail-dim: #7e8489;
+  --rail-line: #2e3336;
   --rail-hover: #1f2223;
   --rail-on: #2a2e30;
   --topbar: #0d0f10;
@@ -174,6 +230,17 @@
   --topbar-ink: #f3f1ea;
   --topbar-muted: #a2a8ad;
   --topbar-dim: #5d6368;
+  --bc-alert: #ff6b6d;
+  --bc-query: #56b6f5;
+  --bc-todo: #ffa040;
+  --bc-star: #84e184;
+  --bc-strike: #8a9095;
+  --dbg-arrow: #f2a600;
+  --term-bg: #17191a;
+  --term-ink: #e9e6dc;
+  --term-muted: #a7adb1;
+  --term-line: #2b2f31;
+  --term-scroll: #474d51;
 }
 
 * {

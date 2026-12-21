@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, qs } from '../api'
-import { state, project, projectById, usableSeats, seatById, selectProject, selectThread, startNewChat, pinProject, loadThreads, patchThread, hiddenThreads, reveal, go, openSettings, setting, saveSettings, EFFORT_LABEL, EFFORT_HINT, seatSupportsEffort, effortLevelsForSeat, PERMISSION_MODES, normalizePermissionMode, resolveApproval, type ApprovalRequest, type PermissionMode, type Project, type Thread } from '../store'
-import { toast, undoable, confirm, openMenu, copyText, act, onAct, overlays, openProjectPicker, kbd, layoutPrefs, panels, setCodeChat, toggleWsChanges, toggleWsSide, updateLayoutPrefs, formatCodeRef, type CodeContextClip, type MenuItem } from '../ui'
+import { state, project, projectById, usableSeats, seatById, selectProject, selectThread, startNewChat, pinProject, loadThreads, patchThread, hiddenThreads, reveal, go, openSettings, setting, saveSettings, EFFORT_LABEL, EFFORT_HINT, seatSupportsEffort, effortLevelsForSeat, PERMISSION_MODES, normalizePermissionMode, resolveApproval, isProjectTrusted, setWorkspaceTrust, type ApprovalRequest, type PermissionMode, type Project, type Thread } from '../store'
+import { toast, undoable, confirm, openMenu, copyText, act, onAct, overlays, openProjectPicker, openRightTab, kbd, isMac, MOD, layoutPrefs, panels, setCodeChat, toggleWsChanges, toggleWsSide, updateLayoutPrefs, formatCodeRef, type CodeContextClip, type MenuItem } from '../ui'
 import { activeTab } from '../editor'
 import { tokens, money, duration, ago, shortModel, TIER_LABEL, MODE_LABEL } from '../format'
 import {
@@ -32,8 +32,6 @@ import FileIcon from '../components/FileIcon.vue'
 import Markdown from '../components/Markdown.vue'
 import BudgetMeter from '../components/BudgetMeter.vue'
 import KeystoneMark from '../components/KeystoneMark.vue'
-import Modal from '../components/Modal.vue'
-import DesignSystemEditor from '../components/DesignSystemEditor.vue'
 
 const props = defineProps<{ docked?: boolean }>()
 
@@ -259,6 +257,65 @@ interface QueuedItem {
 }
 const queued = ref<QueuedItem[]>([])
 const queueing = ref(false)
+const steering = ref(false)
+const sendPopOpen = ref(false)
+let sendPopOpenTimer: ReturnType<typeof setTimeout> | null = null
+let sendPopCloseTimer: ReturnType<typeof setTimeout> | null = null
+const altKeyCap = isMac ? '⌥' : 'Alt'
+const steerMode = computed(() => thread.value?.steer_mode || '')
+const steerActionTip = computed(() =>
+  steerMode.value === 'live'
+    ? 'Steer running turn live (no interrupt)'
+    : 'Steer running turn now (pivots immediately)',
+)
+const canForkSend = computed(() => Boolean(state.threadId && thread.value && thread.value.turns > 0))
+
+function clearSendPopTimers() {
+  if (sendPopOpenTimer) {
+    clearTimeout(sendPopOpenTimer)
+    sendPopOpenTimer = null
+  }
+  if (sendPopCloseTimer) {
+    clearTimeout(sendPopCloseTimer)
+    sendPopCloseTimer = null
+  }
+}
+function openSendPopNow() {
+  clearSendPopTimers()
+  sendPopOpen.value = true
+}
+function openSendPopHover() {
+  if (sendPopCloseTimer) {
+    clearTimeout(sendPopCloseTimer)
+    sendPopCloseTimer = null
+  }
+  if (sendPopOpen.value) return
+  sendPopOpenTimer = setTimeout(() => {
+    sendPopOpen.value = true
+    sendPopOpenTimer = null
+  }, 110)
+}
+function scheduleCloseSendPop() {
+  if (sendPopOpenTimer) {
+    clearTimeout(sendPopOpenTimer)
+    sendPopOpenTimer = null
+  }
+  sendPopCloseTimer = setTimeout(() => {
+    sendPopOpen.value = false
+    sendPopCloseTimer = null
+  }, 170)
+}
+function closeSendPopNow() {
+  clearSendPopTimers()
+  sendPopOpen.value = false
+}
+function onSendWrapFocusOut(e: FocusEvent) {
+  const wrap = e.currentTarget as HTMLElement | null
+  const next = e.relatedTarget as Node | null
+  if (!wrap || !next || !wrap.contains(next)) {
+    closeSendPopNow()
+  }
+}
 type ActivityView = 'compact' | 'expanded' | 'clean'
 const savedActivityView = localStorage.getItem('ks.activity_view')
 const activityView = ref<ActivityView>(
@@ -1086,6 +1143,7 @@ onMounted(() => {
   window.addEventListener('keydown', onAskWindowKeydown, true)
 })
 onBeforeUnmount(() => {
+  clearSendPopTimers()
   window.removeEventListener('pointerdown', closePermPopoverOnOutside)
   window.removeEventListener('keydown', onAskWindowKeydown, true)
 })
@@ -1149,6 +1207,7 @@ const input = ref<HTMLTextAreaElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const dragOver = ref(false)
 const attachments = ref<Attachment[]>([])
+const codeClips = ref<CodeContextClip[]>([])
 const uploading = ref(false)
 
 async function removeQueued(qid: string) {
@@ -1158,6 +1217,25 @@ async function removeQueued(qid: string) {
     queued.value = r.items || []
   } catch (e: any) {
     toast(e.message, 'error')
+  }
+}
+
+async function steerQueued(qm: QueuedItem) {
+  if (!state.threadId || steering.value) return
+  steering.value = true
+  try {
+    const r = await api.post(`threads/${state.threadId}/steer`, { queue_id: qm.id })
+    if (Array.isArray(r.items)) queued.value = r.items
+    atBottom.value = true
+    if (r.mode === 'live') {
+      toast('Steered live — agent received your message mid-turn', 'success', { duration: 2200 })
+    } else if (r.mode === 'redirect') {
+      toast('Steered — redirecting the agent now', 'success', { duration: 2200 })
+    }
+  } catch (e: any) {
+    toast(e.message || 'Could not steer turn', 'error')
+  } finally {
+    steering.value = false
   }
 }
 
@@ -1378,6 +1456,9 @@ async function patch(body: Record<string, unknown>) {
 }
 
 const hasDraft = computed(() => !!(text.value.trim() || attachments.value.length || codeClips.value.length))
+watch(hasDraft, (v) => {
+  if (!v) closeSendPopNow()
+})
 const shortSeatName = computed(() => {
   const map: Record<string, string> = {
     claude: 'Claude',
@@ -1485,13 +1566,10 @@ function composerPlusMenu(e: MouseEvent) {
           { sep: true } as MenuItem,
           { heading: 'Keystone Craft (Style System)' } as MenuItem,
           {
-            label: 'Style System Studio (/craft edit)',
+            label: 'Style System (/craft edit)',
             icon: 'palette',
-            hint: hasDesignSystem.value ? 'DESIGN.md' : 'Editable',
-            run: () => {
-              if (!project.value && !state.projects.length) toast('Add or open a project workspace first.', 'info')
-              else designModalOpen.value = true
-            },
+            hint: hasDesignSystem.value ? 'DESIGN.md' : 'Right panel',
+            run: () => openStyleSystemPanel(),
           } as MenuItem,
           { label: 'Learn Style System (/craft learn)', icon: 'refresh', hint: 'Auto-scan', run: () => void runCraftLearnInstant() } as MenuItem,
           ...(repoSkills.length
@@ -1525,7 +1603,7 @@ function composerPlusMenu(e: MouseEvent) {
               ]
             : []),
           { sep: true } as MenuItem,
-          { label: 'Guardrails, Style System & hooks…', icon: 'shield', run: () => openSettings('guardrails') } as MenuItem,
+          { label: 'Guardrails & hooks settings…', icon: 'shield', run: () => openSettings('guardrails') } as MenuItem,
         ]
       : []),
   ]
@@ -1612,8 +1690,15 @@ interface BtwNote {
 const activeSkills = ref<SkillEntry[]>([])
 const slashCommands = ref<SlashCmd[]>([])
 const hasDesignSystem = ref(false)
-const designModalOpen = ref(false)
 const slashDismissed = ref(false)
+
+function openStyleSystemPanel() {
+  if (!project.value && !state.projects.length) {
+    toast('Add or open a project workspace first to edit its Style System.', 'info')
+    return
+  }
+  openRightTab('design')
+}
 const slashIndex = ref(0)
 const btwNotes = ref<BtwNote[]>([])
 
@@ -1639,7 +1724,17 @@ async function loadActiveSkills() {
 watch(() => state.projectId, loadActiveSkills, { immediate: true })
 watch(() => state.view, (v) => {
   if (v === 'workspace') loadActiveSkills()
-  else designModalOpen.value = false
+})
+let offDesignSaved: (() => void) | null = null
+onMounted(() => {
+  offDesignSaved = onAct('design:saved', () => {
+    hasDesignSystem.value = true
+    void loadActiveSkills()
+  })
+})
+onBeforeUnmount(() => {
+  offDesignSaved?.()
+  offDesignSaved = null
 })
 
 // Live `/` autocomplete right above the composer.
@@ -1690,7 +1785,8 @@ async function runCraftLearnInstant() {
     const cols = r.parsed?.colors?.length || 0
     const comps = r.parsed?.components?.length || 0
     toast(`Learned ${cols} colors & ${comps} components into ${r.path || 'DESIGN.md'}`, 'success', { duration: 2800 })
-    designModalOpen.value = true
+    openRightTab('design')
+    act('design:reload')
     void loadActiveSkills()
   } catch (e: any) {
     toast(e?.message || 'Could not scan project Style System', 'error')
@@ -1746,11 +1842,7 @@ function applySlashCommand(cmd: SlashCmd) {
   slashDismissed.value = true
   if (cmd.mode === 'craft_edit') {
     text.value = ''
-    if (!project.value && !state.projects.length) {
-      toast('Add or open a project workspace first to edit its Style System.', 'info')
-      return
-    }
-    designModalOpen.value = true
+    openStyleSystemPanel()
     return
   }
   if (cmd.mode === 'craft_learn') {
@@ -1787,13 +1879,10 @@ function skillsMenu(e: MouseEvent) {
     { sep: true },
     { heading: 'Keystone Craft (Style System)' },
     {
-      label: 'Style System Studio (/craft edit)',
+      label: 'Style System (/craft edit)',
       icon: 'palette',
-      hint: hasDesignSystem.value ? 'DESIGN.md' : 'Editable',
-      run: () => {
-        if (!project.value && !state.projects.length) toast('Add or open a project workspace first.', 'info')
-        else designModalOpen.value = true
-      },
+      hint: hasDesignSystem.value ? 'DESIGN.md' : 'Right panel',
+      run: () => openStyleSystemPanel(),
     },
     { label: 'Learn Style System from code (/craft learn)', icon: 'refresh', hint: 'Auto-scan', run: () => void runCraftLearnInstant() },
     { label: '/craft critique · UX & visual review', icon: 'palette', run: () => useStarter('/craft critique ') },
@@ -1804,6 +1893,13 @@ function skillsMenu(e: MouseEvent) {
     { label: '/create-rule · New path rule', icon: 'shield', run: () => useStarter('/create-rule ') },
     { label: '/create-hook · New lifecycle hook', icon: 'terminal', run: () => useStarter('/create-hook ') },
     { label: '/create-automation · New scheduled task', icon: 'schedule', run: () => useStarter('/create-automation ') },
+    { sep: true },
+    { heading: 'Security & audit' },
+    { label: '/security-audit · Full codebase security audit', icon: 'shield', hint: 'Deep', run: () => useStarter('/security-audit ') },
+    { label: '/secret-scan · Scan for leaked credentials', icon: 'lock', hint: 'Fast', run: () => useStarter('/secret-scan') },
+    { label: '/dep-audit · Supply-chain & CVE audit', icon: 'shield', hint: 'Deps + CI', run: () => useStarter('/dep-audit') },
+    { label: '/pre-merge-sec · Diff-scoped PR security gate', icon: 'diff', hint: 'Diff only', run: () => useStarter('/pre-merge-sec') },
+    { label: '/agent-trust-audit · Audit untrusted repo config', icon: 'shield-alert', hint: 'Pre-trust', run: () => useStarter('/agent-trust-audit') },
     { sep: true },
     { heading: 'Code & release skills' },
     ...activeSkills.value
@@ -1833,7 +1929,7 @@ function skillsMenu(e: MouseEvent) {
         ]
       : []),
     { sep: true },
-    { label: 'Guardrails, Style System & hooks settings', icon: 'shield', run: () => openSettings('guardrails') },
+    { label: 'Guardrails & hooks settings', icon: 'shield', run: () => openSettings('guardrails') },
   ]
   openMenu(e.currentTarget as HTMLElement, items)
 }
@@ -2003,7 +2099,6 @@ watch(text, (v) => {
 watch([composerExpanded, composerManualH], () => nextTick(autosize))
 
 // ---------------------------------------------------------------- code context clips (from Code / Markdown editor)
-const codeClips = ref<CodeContextClip[]>([])
 const activeCodeTab = computed(() => (props.docked && project.value ? activeTab(project.value.id) : null))
 const activeCodeAlreadyAttached = computed(() => {
   const t = activeCodeTab.value
@@ -2126,7 +2221,8 @@ function dockedThreadMenu(e: MouseEvent) {
 function focusComposer() {
   nextTick(() => input.value?.focus())
 }
-async function send() {
+async function send(runAction: 'steer' | 'queue' | 'fork' = 'steer') {
+  closeSendPopNow()
   const rawBody = text.value.trim()
   const clips = [...codeClips.value]
   const atts = [...attachments.value]
@@ -2175,11 +2271,10 @@ async function send() {
       newThread(project.value?.id || '')
       return
     }
-    // /craft edit | /impeccable edit | /design edit -> visual Style System Studio
+    // /craft edit | /impeccable edit | /design edit -> project-scoped Style System right panel tab
     if ((cmdWord === '/craft' || cmdWord === '/impeccable' || cmdWord === '/design') && restArgs.toLowerCase() === 'edit') {
       text.value = ''
-      if (!project.value && !state.projects.length) toast('Add or open a project workspace first to edit its Style System.', 'info')
-      else designModalOpen.value = true
+      openStyleSystemPanel()
       return
     }
     // /craft learn (with no extra prompt) -> instant Rust codebase Style System scan + open Studio
@@ -2229,21 +2324,73 @@ async function send() {
       return
     }
   }
-  // If this thread is already running, queue the follow-up message instead of blocking.
-  if (running.value && state.threadId) {
-    queueing.value = true
+  // Fork current thread and immediately send this draft in the new forked thread (Ctrl+Alt+Enter / menu click).
+  if (runAction === 'fork' && state.threadId && canForkSend.value) {
+    sending.value = true
     try {
-      const r = await api.post(`threads/${state.threadId}/queue`, { text: body, attachments: atts })
+      const fr = await api.post(`threads/${state.threadId}/fork`, { include_turn: true })
+      if (!fr?.thread?.id) throw new Error('Could not fork thread')
+      const fid: string = fr.thread.id
+      patchThread(fr.thread)
+      await loadThreads()
+      selectThread(fid)
+      await nextTick()
+      await api.post(`threads/${fid}/send`, { text: body, attachments: atts })
+      text.value = ''
+      composerExpanded.value = false
+      attachments.value = []
+      codeClips.value = []
+      route.value = null
+      atBottom.value = true
+      if (thread.value) thread.value.running = true
+      toast('Sent in a forked thread', 'success', { duration: 2200 })
+    } catch (e: any) {
+      if (!text.value) text.value = rawBody
+      if (!attachments.value.length && atts.length) attachments.value = atts
+      if (!codeClips.value.length && clips.length) codeClips.value = clips
+      toast(e?.message || 'Could not fork and send', 'error')
+    } finally {
+      sending.value = false
+    }
+    return
+  }
+  // If this thread is already running, steer immediately (Enter / Steer) or queue (Alt+Enter / Queue).
+  if (running.value && state.threadId) {
+    if (runAction === 'queue') {
+      queueing.value = true
+      try {
+        const r = await api.post(`threads/${state.threadId}/queue`, { text: body, attachments: atts })
+        if (Array.isArray(r.items)) queued.value = r.items
+        text.value = ''
+        composerExpanded.value = false
+        attachments.value = []
+        codeClips.value = []
+        toast('Follow-up queued — will send when the current turn finishes', 'success', { duration: 2200 })
+      } catch (e: any) {
+        toast(e.message, 'error')
+      } finally {
+        queueing.value = false
+      }
+      return
+    }
+    steering.value = true
+    try {
+      const r = await api.post(`threads/${state.threadId}/steer`, { text: body, attachments: atts })
       if (Array.isArray(r.items)) queued.value = r.items
       text.value = ''
       composerExpanded.value = false
       attachments.value = []
       codeClips.value = []
-      toast('Follow-up queued — will send when the current turn finishes', 'success', { duration: 2200 })
+      atBottom.value = true
+      if (r.mode === 'live') {
+        toast('Steered live — agent received your update mid-turn', 'success', { duration: 2200 })
+      } else if (r.mode === 'redirect') {
+        toast('Steered — redirecting the agent now', 'success', { duration: 2200 })
+      }
     } catch (e: any) {
-      toast(e.message, 'error')
+      toast(e.message || 'Could not steer turn', 'error')
     } finally {
-      queueing.value = false
+      steering.value = false
     }
     return
   }
@@ -2336,9 +2483,24 @@ function onKey(e: KeyboardEvent) {
       return
     }
   }
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault()
-    send()
+  if (e.key === 'Enter' && !e.shiftKey) {
+    // IME-safe check (covers Chromium isComposing + Safari WebKit keyCode 229 ordering)
+    if (e.isComposing || e.keyCode === 229) return
+    const modPressed = isMac ? e.metaKey : e.ctrlKey
+    if (modPressed && e.altKey && canForkSend.value) {
+      e.preventDefault()
+      void send('fork')
+      return
+    }
+    if (running.value && (e.altKey || modPressed)) {
+      e.preventDefault()
+      void send('queue')
+      return
+    }
+    if (!e.altKey && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault()
+      void send('steer')
+    }
   } else if (e.key === 'ArrowUp' && !text.value) {
     const last = lastUserText()
     if (last) {
@@ -3597,6 +3759,28 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
+      <div v-if="project && !isProjectTrusted(project.id)" class="trust-banner" role="status">
+        <Icon name="shield-alert" :size="14" class="trust-ic" />
+        <span class="small truncate">
+          <strong>Untrusted workspace</strong> — repo hooks, formatters, skill overrides, and <span class="mono">.mcp.json</span> are blocked.
+        </span>
+        <span class="grow"></span>
+        <button type="button" class="btn sm quiet" @click="useStarter('/agent-trust-audit')">
+          Inspect
+        </button>
+        <button
+          type="button"
+          class="btn sm primary"
+          @click="
+            setWorkspaceTrust(project.id, true)
+              .then(() => toast(`Trusted workspace ${project?.name || ''}`, 'success', { duration: 1800 }))
+              .catch((e: any) => toast(e?.message || 'Could not trust workspace', 'error'))
+          "
+        >
+          Trust workspace
+        </button>
+      </div>
+
       <div v-if="!isBlankCanvas" class="stream-wrap">
         <div ref="scroller" class="stream" @scroll.passive="onScroll">
           <div class="col">
@@ -3630,6 +3814,9 @@ onBeforeUnmount(() => {
                   <span v-if="g.item!.text">{{ g.item!.text }}</span>
                 </div>
                 <div class="user-meta small">
+                  <span v-if="g.item!.steered" class="chip accent">
+                    <Icon name="handoff" :size="11" /> {{ g.item!.steer_mode === 'live' ? 'Steered live' : 'Steered' }}
+                  </span>
                   <span v-if="g.item!.slash" class="chip slash-chip mono">
                     <Icon name="sparkles" :size="11" /> {{ g.item!.slash }}
                   </span>
@@ -3851,13 +4038,16 @@ onBeforeUnmount(() => {
 
               <!-- end of turn: what it cost -->
               <div v-else-if="g.kind === 'turn_end'" class="turn small num" :class="{ 'item-in': g.fresh }" @contextmenu="turnMenu($event, g.item!)">
-                <span>{{ shortModel(g.item!.model) }}</span>
-                <span>{{ g.item!.requests }} {{ g.item!.requests === 1 ? 'request' : 'requests' }}</span>
-                <span v-tip="'Read from cache at a fraction of the input price'">{{ tokens(g.item!.usage.cache_read) }} cached</span>
-                <span>{{ tokens(g.item!.usage.input + g.item!.usage.cache_write) }} new in</span>
-                <span>{{ tokens(g.item!.usage.output) }} out</span>
+                <span v-if="g.item!.steered" class="turn-steered"><Icon name="handoff" :size="11" /> Steered</span>
+                <span v-if="g.item!.model">{{ shortModel(g.item!.model) }}</span>
+                <span v-if="g.item!.requests">{{ g.item!.requests }} {{ g.item!.requests === 1 ? 'request' : 'requests' }}</span>
+                <template v-if="g.item!.usage">
+                  <span v-tip="'Read from cache at a fraction of the input price'">{{ tokens(g.item!.usage.cache_read || 0) }} cached</span>
+                  <span>{{ tokens((g.item!.usage.input || 0) + (g.item!.usage.cache_write || 0)) }} new in</span>
+                  <span>{{ tokens(g.item!.usage.output || 0) }} out</span>
+                </template>
                 <span v-if="g.item!.cost_usd !== undefined" v-tip="'API-equivalent value reported by the CLI. Subscription seats are not billed per token.'">{{ money(g.item!.cost_usd) }}</span>
-                <span>{{ duration(g.item!.duration_ms) }}</span>
+                <span v-if="g.item!.duration_ms !== undefined">{{ duration(g.item!.duration_ms) }}</span>
               </div>
 
               <!-- sleek Claude/Codex-style inline context compaction divider -->
@@ -4015,7 +4205,18 @@ onBeforeUnmount(() => {
             <div v-for="(qm, qi) in queued" :key="qm.id" class="q-item panel small">
               <span class="chip accent">Queued {{ qi + 1 }}</span>
               <span class="truncate grow">{{ qm.text || '(attachment)' }}</span>
-              <button v-tip="'Remove from queue'" class="icon-btn" aria-label="Remove queued message" @click="removeQueued(qm.id)"><Icon name="x" :size="13" /></button>
+              <button
+                type="button"
+                class="q-steer-btn"
+                :disabled="steering"
+                v-tip="steerActionTip"
+                aria-label="Steer running turn with this queued message"
+                @click="steerQueued(qm)"
+              >
+                <Icon name="handoff" :size="12" />
+                <span>Steer</span>
+              </button>
+              <button type="button" v-tip="'Remove from queue'" class="icon-btn" aria-label="Remove queued message" @click="removeQueued(qm.id)"><Icon name="x" :size="13" /></button>
             </div>
           </div>
 
@@ -4572,7 +4773,7 @@ onBeforeUnmount(() => {
                 ref="input"
                 v-model="text"
                 rows="1"
-                :placeholder="ghostSuffix ? '' : live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note…' : running ? 'Queue a follow-up, or /btw <question>…' : 'Ask anything, / for actions'"
+                :placeholder="ghostSuffix ? '' : live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note…' : running ? 'Steer now (Enter), queue (Alt+Enter), or /btw <question>…' : 'Ask anything, / for actions'"
                 aria-label="Message"
                 @input="autosize"
                 @keydown="onKey"
@@ -4684,47 +4885,118 @@ onBeforeUnmount(() => {
                   <span v-if="voiceState.transcribing" class="spin sm"></span>
                   <Icon v-else :name="voiceState.dictating ? 'mic-off' : 'mic'" :size="15" />
                 </button>
-                <template v-if="running">
-                  <button
-                    v-if="hasDraft"
-                    type="button"
-                    v-tip="'Queue follow-up message'"
-                    class="c-orb send"
-                    :class="{ busy: queueing }"
-                    :disabled="queueing"
-                    aria-label="Queue follow-up"
-                    @click="send"
-                  >
-                    <Icon name="arrow-up" :size="15" />
-                  </button>
-                  <button
-                    type="button"
-                    v-tip="'Stop current turn  Esc'"
-                    class="c-orb stop"
-                    :class="{ busy: stopping }"
-                    :disabled="stopping"
-                    aria-label="Stop"
-                    @click="stop"
-                  >
-                    <span v-if="stopping" class="spin sm"></span>
-                    <Icon v-else name="stop" :size="11" />
-                  </button>
-                </template>
-                <button
-                  v-else-if="hasDraft"
-                  type="button"
-                  v-tip="'Send message  Enter'"
-                  class="c-orb send"
-                  :class="{ busy: sending }"
-                  :disabled="sending || !seat"
-                  aria-label="Send message"
-                  @click="send"
+                <div
+                  v-if="hasDraft"
+                  class="send-wrap"
+                  @mouseenter="openSendPopHover"
+                  @mouseleave="scheduleCloseSendPop"
+                  @focusin="openSendPopNow"
+                  @focusout="onSendWrapFocusOut"
+                  @keydown.esc.stop="closeSendPopNow"
                 >
-                  <span v-if="sending" class="spin sm"></span>
-                  <Icon v-else name="arrow-up" :size="15" />
+                  <Transition name="rise">
+                    <div
+                      v-if="sendPopOpen"
+                      class="send-pop panel"
+                      role="menu"
+                      :aria-label="running ? 'Steer or queue options' : 'Send options'"
+                    >
+                      <template v-if="running">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="send-pop-row"
+                          :disabled="steering || queueing"
+                          @click="send('steer')"
+                        >
+                          <span>{{ steerMode === 'live' ? 'Steer live' : 'Steer now' }}</span>
+                          <span class="send-keys"><kbd class="send-kbd">↵</kbd></span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="send-pop-row"
+                          :disabled="queueing || steering"
+                          @click="send('queue')"
+                        >
+                          <span>Queue for next turn</span>
+                          <span class="send-keys">
+                            <kbd class="send-kbd">{{ altKeyCap }}</kbd>
+                            <kbd class="send-kbd">↵</kbd>
+                          </span>
+                        </button>
+                        <button
+                          v-if="canForkSend"
+                          type="button"
+                          role="menuitem"
+                          class="send-pop-row"
+                          :disabled="sending || steering || queueing"
+                          @click="send('fork')"
+                        >
+                          <span>Send in a forked thread</span>
+                          <span class="send-keys">
+                            <kbd class="send-kbd">{{ MOD }}</kbd>
+                            <kbd class="send-kbd">{{ altKeyCap }}</kbd>
+                            <kbd class="send-kbd">↵</kbd>
+                          </span>
+                        </button>
+                      </template>
+                      <template v-else>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="send-pop-row"
+                          :disabled="sending || !seat"
+                          @click="send('steer')"
+                        >
+                          <span>Send</span>
+                          <span class="send-keys"><kbd class="send-kbd">↵</kbd></span>
+                        </button>
+                        <button
+                          v-if="canForkSend"
+                          type="button"
+                          role="menuitem"
+                          class="send-pop-row"
+                          :disabled="sending || !seat"
+                          @click="send('fork')"
+                        >
+                          <span>Send in a forked thread</span>
+                          <span class="send-keys">
+                            <kbd class="send-kbd">{{ MOD }}</kbd>
+                            <kbd class="send-kbd">{{ altKeyCap }}</kbd>
+                            <kbd class="send-kbd">↵</kbd>
+                          </span>
+                        </button>
+                      </template>
+                    </div>
+                  </Transition>
+                  <button
+                    type="button"
+                    class="c-orb send"
+                    :class="{ busy: sending || steering || queueing, steer: running }"
+                    :disabled="running ? steering || queueing : sending || !seat"
+                    :aria-label="running ? 'Steer running turn' : 'Send message'"
+                    @click="send('steer')"
+                  >
+                    <span v-if="sending || steering || queueing" class="spin sm"></span>
+                    <Icon v-else name="arrow-up" :size="15" />
+                  </button>
+                </div>
+                <button
+                  v-if="running"
+                  type="button"
+                  v-tip="'Stop current turn  Esc'"
+                  class="c-orb stop"
+                  :class="{ busy: stopping }"
+                  :disabled="stopping"
+                  aria-label="Stop"
+                  @click="stop"
+                >
+                  <span v-if="stopping" class="spin sm"></span>
+                  <Icon v-else name="stop" :size="11" />
                 </button>
                 <button
-                  v-else
+                  v-else-if="!hasDraft"
                   type="button"
                   v-tip="'Live Voice  ' + kbd('alt+v')"
                   class="c-orb voice"
@@ -4755,13 +5027,6 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </section>
-
-    <!-- Keystone Craft Visual & Markdown Style System Studio Modal (`/craft edit`) -->
-    <Modal v-if="designModalOpen" title="Keystone Craft · Project Style System" :width="920" @close="designModalOpen = false">
-      <div class="ds-modal-body">
-        <DesignSystemEditor :project-id="project?.id || ''" @saved="hasDesignSystem = true; loadActiveSkills()" />
-      </div>
-    </Modal>
 
     <!-- New Git Worktree Thread native <dialog> -->
     <dialog ref="wtDlg" class="wt-dlg" closedby="any" aria-labelledby="wt-title">
@@ -5424,8 +5689,9 @@ onBeforeUnmount(() => {
 .bubble {
   padding: 9px 13px;
   border-radius: 14px 14px 4px 14px;
-  background: var(--inverse);
-  color: var(--on-inverse);
+  border: 1px solid var(--user-bubble-line);
+  background: var(--user-bubble);
+  color: var(--user-bubble-ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -6204,6 +6470,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--line-strong);
   border-radius: 18px;
   padding: 9px 10px 7px 12px;
+  box-shadow: 0 1px 2px rgba(28, 31, 33, 0.04), 0 4px 14px rgba(28, 31, 33, 0.05);
   transition:
     border-color var(--t-fast) ease,
     box-shadow var(--t-fast) ease;
@@ -6554,16 +6821,22 @@ onBeforeUnmount(() => {
 }
 .c-orb.voice.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .c-orb.send {
-  background: var(--ink);
-  color: var(--page);
+  background: var(--accent);
+  color: var(--on-accent);
+  border-radius: 10px;
 }
 .c-orb.send:hover:not(:disabled) {
-  background: var(--accent);
+  background: var(--accent-strong);
   color: #fff;
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 34%, transparent);
+}
+.c-orb.send:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .c-orb.stop {
   background: color-mix(in srgb, var(--bad) 16%, var(--surface));
@@ -6571,8 +6844,99 @@ onBeforeUnmount(() => {
   border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
 }
 .c-orb.stop:hover:not(:disabled) {
-  background: var(--bad);
+  background: var(--danger);
+  border-color: var(--danger);
   color: #fff;
+}
+.send-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.send-pop {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  right: 0;
+  left: auto;
+  min-width: 248px;
+  max-width: calc(100vw - 24px);
+  padding: 5px;
+  border-radius: 11px;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 48;
+  transform-origin: bottom right;
+}
+/* Invisible hover bridge so moving pointer from the send button up into the popup never dismisses it */
+.send-pop::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 12px;
+}
+.send-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease,
+    transform var(--t-fast) ease;
+}
+.send-pop-row:hover:not(:disabled) {
+  background: var(--hover);
+}
+.send-pop-row:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.send-pop-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--hover);
+}
+.send-pop-row:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.send-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.send-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--page) 42%, transparent);
+  color: var(--ink-muted);
+  font-family: var(--font-sans, inherit);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
 }
 @container (max-width: 360px) {
   .c-model-sub {
@@ -6852,6 +7216,49 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 5px 8px;
 }
+.q-steer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent-strong);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+  transition:
+    transform var(--t-fast) ease,
+    background-color var(--t-fast) ease,
+    border-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.q-steer-btn:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.q-steer-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+.q-steer-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.q-steer-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.turn-steered {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-strong);
+  font-weight: 600;
+}
 .user-fork-btn {
   width: 22px;
   height: 22px;
@@ -6902,7 +7309,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .dl.commentable:hover {
-  filter: brightness(1.08);
+  box-shadow: inset 0 0 0 999px var(--hover);
 }
 .dl-no {
   flex: none;
@@ -6921,7 +7328,7 @@ onBeforeUnmount(() => {
   background: var(--surface);
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
-  font-family: var(--sans);
+  font-family: var(--font);
 }
 .git-foot {
   flex: none;
@@ -6952,13 +7359,13 @@ onBeforeUnmount(() => {
   background: var(--surface);
   color: var(--ink);
   width: min(440px, 92vw);
-  box-shadow: var(--shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.45));
+  box-shadow: var(--shadow-lg);
 }
 .wt-dlg:modal {
   overscroll-behavior: contain;
 }
 .wt-dlg::backdrop {
-  background: rgba(8, 10, 14, 0.65);
+  background: var(--scrim);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -7119,8 +7526,8 @@ onBeforeUnmount(() => {
   border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
 }
 .live-end-btn {
-  background: var(--bad);
-  border-color: var(--bad);
+  background: var(--danger);
+  border-color: var(--danger);
   color: #fff;
 }
 .live-dock-err {
@@ -7401,8 +7808,8 @@ onBeforeUnmount(() => {
   max-height: min(360px, 50vh);
   overflow: hidden;
   border: 1px solid var(--line-strong, var(--line));
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
-  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  background: var(--raised);
 }
 .composer-wrap.centered .slash-pop {
   top: calc(100% + 6px);
@@ -7449,7 +7856,7 @@ onBeforeUnmount(() => {
 }
 .slash-row.active .slash-ic {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
-  color: var(--accent);
+  color: var(--accent-strong);
 }
 .slash-main {
   flex: 1;
@@ -7532,7 +7939,7 @@ onBeforeUnmount(() => {
   border-radius: 16px;
   border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--line-strong));
   background: color-mix(in srgb, var(--accent) 4%, var(--surface));
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24);
+  box-shadow: var(--shadow);
 }
 .ask-head {
   display: flex;
@@ -7840,7 +8247,7 @@ onBeforeUnmount(() => {
   margin-bottom: 8px;
   border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
   background: color-mix(in srgb, var(--warn) 7%, var(--surface));
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  box-shadow: var(--shadow);
 }
 .appr-head {
   display: flex;
@@ -7928,7 +8335,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
+  background: var(--raised);
+  box-shadow: var(--shadow-lg);
 }
 .perm-pop-head {
   padding: 5px 9px 6px;
@@ -8018,6 +8426,20 @@ onBeforeUnmount(() => {
 .perm-foot-btn:hover {
   background: var(--hover);
   color: var(--ink);
+}
+.trust-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line));
+  background: var(--warn-wash);
+  color: var(--ink);
+  flex-shrink: 0;
+}
+.trust-ic {
+  color: var(--warn);
+  flex-shrink: 0;
 }
 @container ws-center (inline-size < 540px) {
   .bar {

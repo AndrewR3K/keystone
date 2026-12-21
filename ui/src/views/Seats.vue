@@ -24,6 +24,13 @@ import {
   setDefaultPermissionMode,
   addPermissionRule,
   deletePermissionRule,
+  refreshSecurity,
+  setWorkspaceTrust,
+  setWorkspaceTrustEnforced,
+  runSecurityScan,
+  approveMcpPin,
+  removeMcpPin,
+  type SecurityScanReport,
   type PermissionMode,
   seatNeed,
   setting,
@@ -53,7 +60,6 @@ import Icon from '../components/Icon.vue'
 import Picker from '../components/Picker.vue'
 import SeatSetup from '../components/SeatSetup.vue'
 import WorkstationPanels from '../components/WorkstationPanels.vue'
-import DesignSystemEditor from '../components/DesignSystemEditor.vue'
 import ExtensionsPanel from '../components/ExtensionsPanel.vue'
 
 // ------------------------------------------------------------------ navigation & tablist
@@ -1160,7 +1166,86 @@ const permRuleForm = reactive({
   pattern: '',
 })
 const permRuleBusy = ref(false)
-onMounted(() => void refreshPermissions())
+onMounted(() => {
+  void refreshPermissions()
+  void refreshSecurity()
+})
+
+// ---- Security Center, Workspace Trust & MCP Schema Pins ----------------------------------
+const secScanBusy = ref<Record<string, boolean>>({})
+const secScanReports = reactive<Record<string, SecurityScanReport>>({})
+const secTrustBusy = ref<Record<string, boolean>>({})
+const secPinBusy = ref<Record<string, boolean>>({})
+
+async function toggleTrustEnforcement(enforced: boolean) {
+  try {
+    await setWorkspaceTrustEnforced(enforced)
+    toast(enforced ? 'Workspace Trust enforcement enabled' : 'Workspace Trust enforcement disabled', 'success', { duration: 1800 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not update Workspace Trust setting', 'error')
+  }
+}
+
+async function toggleProjectTrust(projectId: string, name: string, trusted: boolean) {
+  if (secTrustBusy.value[projectId]) return
+  secTrustBusy.value[projectId] = true
+  try {
+    await setWorkspaceTrust(projectId, trusted)
+    toast(trusted ? `Trusted workspace "${name}"` : `Marked "${name}" as untrusted`, 'success', { duration: 1800 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not update workspace trust', 'error')
+  } finally {
+    secTrustBusy.value[projectId] = false
+  }
+}
+
+async function auditProjectSecurity(projectId: string, name: string) {
+  if (secScanBusy.value[projectId]) return
+  secScanBusy.value[projectId] = true
+  try {
+    const rep = await runSecurityScan(projectId, 'full', true)
+    secScanReports[projectId] = rep
+    const crit = rep.summary.critical
+    const high = rep.summary.high
+    if (crit > 0 || high > 0) {
+      toast(`${name}: ${crit} critical, ${high} high finding${crit + high === 1 ? '' : 's'}`, 'error', { duration: 3600 })
+    } else if (rep.summary.total > 0) {
+      toast(`${name}: ${rep.summary.total} medium/low finding${rep.summary.total === 1 ? '' : 's'}`, 'info', { duration: 2800 })
+    } else {
+      toast(`${name}: clean scan (${rep.files_scanned} files checked)`, 'success', { duration: 2200 })
+    }
+  } catch (e: any) {
+    toast(e?.message || 'Security scan failed', 'error')
+  } finally {
+    secScanBusy.value[projectId] = false
+  }
+}
+
+async function reapprovePin(server: string, pendingSha?: string) {
+  if (secPinBusy.value[server]) return
+  secPinBusy.value[server] = true
+  try {
+    await approveMcpPin(server, pendingSha || undefined)
+    toast(`Approved updated MCP schema for ${server}`, 'success', { duration: 2000 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not approve MCP pin', 'error')
+  } finally {
+    secPinBusy.value[server] = false
+  }
+}
+
+async function resetPin(server: string) {
+  if (secPinBusy.value[server]) return
+  secPinBusy.value[server] = true
+  try {
+    await removeMcpPin(server)
+    toast(`Reset MCP schema pin for ${server}`, 'success', { duration: 1800 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not remove MCP pin', 'error')
+  } finally {
+    secPinBusy.value[server] = false
+  }
+}
 
 async function pickDefaultPermMode(mode: PermissionMode) {
   try {
@@ -2836,6 +2921,143 @@ function openDockedBrowser() {
                 <span v-if="guardScope && guardData.has_db_wrapper" class="chip good">DB target wrapper detected (raw prisma migrate guarded)</span>
               </div>
 
+              <section v-if="state.security" class="s-group">
+                <div class="s-group-head">
+                  <div>
+                    <h3>Security Center &amp; Workspace Trust</h3>
+                    <p class="small muted">Defense-in-depth protections for local API access, secret storage, untrusted repositories, Computer Use, and MCP tool definitions.</p>
+                  </div>
+                  <button type="button" class="btn sm quiet" @click="refreshSecurity()">
+                    <Icon name="refresh" :size="12" /> Refresh
+                  </button>
+                </div>
+
+                <div class="guard-meta small muted" style="margin-bottom: 10px">
+                  <span class="chip good"><Icon name="lock" :size="11" /> Split-Token API Auth</span>
+                  <span v-if="state.security.dpapi_active" class="chip good"><Icon name="shield" :size="11" /> Windows DPAPI Secret Vault</span>
+                  <span class="chip good"><Icon name="shield" :size="11" /> SSRF + DNS Pinning</span>
+                  <span class="chip"><Icon name="bolt" :size="11" /> Kill Switch: {{ state.security.kill_switch_hotkey }}</span>
+                </div>
+
+                <div class="panel s-surface">
+                  <div class="s-row s-row-switch">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Enforce Workspace Trust for newly added folders</span>
+                      <p class="small muted">Untrusted repositories cannot run project hooks (<span class="mono">.keystone/hooks.json</span>), auto-formatters, repo skill overrides, or project <span class="mono">.mcp.json</span> servers until you review and trust them.</p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input
+                        class="switch"
+                        type="checkbox"
+                        role="switch"
+                        aria-label="Enforce Workspace Trust"
+                        :checked="state.security.workspace_trust_enforced"
+                        @change="toggleTrustEnforcement(($event.target as HTMLInputElement).checked)"
+                      />
+                    </div>
+                  </div>
+
+                  <div v-for="proj in state.security.projects" :key="proj.id" class="s-row s-row-stack">
+                    <div class="s-row-inline">
+                      <div class="s-row-info">
+                        <div class="guard-title">
+                          <strong class="s-row-title">{{ proj.name }}</strong>
+                          <span class="chip" :class="proj.trusted ? 'good' : 'sec-warn'">
+                            {{ proj.trusted ? 'Trusted' : 'Untrusted' }}
+                          </span>
+                          <span v-if="secScanReports[proj.id]" class="chip" :class="(secScanReports[proj.id].summary.critical + secScanReports[proj.id].summary.high) > 0 ? 'sec-crit' : 'good'">
+                            {{ secScanReports[proj.id].summary.total === 0 ? 'Clean' : `${secScanReports[proj.id].summary.critical}C / ${secScanReports[proj.id].summary.high}H / ${secScanReports[proj.id].summary.medium}M` }}
+                          </span>
+                        </div>
+                        <p class="small faint mono truncate">{{ proj.path }}</p>
+                      </div>
+                      <div class="s-row-ctrl">
+                        <button
+                          type="button"
+                          class="btn sm quiet"
+                          :disabled="secScanBusy[proj.id]"
+                          @click="auditProjectSecurity(proj.id, proj.name)"
+                        >
+                          <Icon name="shield" :size="12" /> {{ secScanBusy[proj.id] ? 'Scanning…' : 'Audit' }}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn sm"
+                          :class="proj.trusted ? 'quiet' : 'primary'"
+                          :disabled="secTrustBusy[proj.id]"
+                          @click="toggleProjectTrust(proj.id, proj.name, !proj.trusted)"
+                        >
+                          {{ proj.trusted ? 'Untrust' : 'Trust' }}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div v-if="secScanReports[proj.id]" class="sec-report">
+                      <div class="sec-report-head small muted">
+                        <span>Scanned {{ secScanReports[proj.id].files_scanned }} files{{ secScanReports[proj.id].external_tools_run.length ? ' · External: ' + secScanReports[proj.id].external_tools_run.join(', ') : '' }}</span>
+                        <button type="button" class="btn sm quiet" @click="delete secScanReports[proj.id]">Dismiss</button>
+                      </div>
+                      <div v-if="secScanReports[proj.id].findings.length" class="sec-findings">
+                        <div v-for="f in secScanReports[proj.id].findings.slice(0, 12)" :key="f.id + f.file + f.line" class="sec-finding-row">
+                          <span class="chip" :class="f.severity === 'critical' || f.severity === 'high' ? 'sec-crit' : f.severity === 'medium' ? 'sec-warn' : ''">{{ f.severity }}</span>
+                          <div class="sec-finding-body">
+                            <div class="small">
+                              <strong>{{ f.title }}</strong>
+                              <span class="mono faint" style="margin-left: 6px">{{ f.file }}{{ f.line > 0 ? ':' + f.line : '' }}</span>
+                            </div>
+                            <div class="small muted">{{ f.detail }}</div>
+                            <div v-if="f.remediation" class="small faint">Fix: {{ f.remediation }}</div>
+                          </div>
+                        </div>
+                        <p v-if="secScanReports[proj.id].findings.length > 12" class="small faint" style="margin: 4px 0 0">
+                          +{{ secScanReports[proj.id].findings.length - 12 }} more findings — run <span class="mono">/security-audit</span> in chat for a full prioritized review.
+                        </p>
+                      </div>
+                      <p v-else class="small muted" style="margin: 4px 0 0">No leaked secrets, SAST hazards, or repo-trust issues detected.</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="state.security.mcp_pins.length" class="panel s-surface" style="margin-top: 10px">
+                  <div class="s-row">
+                    <div class="s-row-info">
+                      <span class="s-row-title">MCP Tool Schema Pins (Rug-Pull Protection)</span>
+                      <p class="small muted">Keystone hashes every managed MCP server's tool definitions on first sight. If a remote or npm MCP server silently alters its tool descriptions, auto-allow is suspended until you review and re-approve.</p>
+                    </div>
+                  </div>
+                  <div v-for="pin in state.security.mcp_pins" :key="pin.server" class="s-row">
+                    <div class="s-row-info">
+                      <div class="guard-title">
+                        <strong class="mono s-row-title">{{ pin.server }}</strong>
+                        <span class="chip">{{ pin.tool_count }} tools</span>
+                        <span class="chip mono">{{ pin.sha256.slice(0, 12) }}</span>
+                        <span v-if="pin.drifted" class="chip sec-crit">Schema changed — review required</span>
+                        <span v-else class="chip good">Pinned</span>
+                      </div>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <button
+                        v-if="pin.drifted"
+                        type="button"
+                        class="btn sm primary"
+                        :disabled="secPinBusy[pin.server]"
+                        @click="reapprovePin(pin.server, pin.pending_sha256)"
+                      >
+                        Re-approve
+                      </button>
+                      <button
+                        type="button"
+                        class="btn sm quiet"
+                        :disabled="secPinBusy[pin.server]"
+                        @click="resetPin(pin.server)"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
               <section class="s-group">
                 <div class="s-group-head">
                   <div>
@@ -3017,8 +3239,6 @@ function openDockedBrowser() {
                   </div>
                 </div>
               </section>
-
-              <DesignSystemEditor :project-id="guardScope || state.projectId" />
 
               <WorkstationPanels section="assets" :scope-project-id="guardScope" @counts="onAssetsCounts" />
             </div>
@@ -4753,15 +4973,22 @@ function openDockedBrowser() {
   border-radius: 3px;
   background: var(--accent);
 }
+.theme-preview.light .tp-rail {
+  background: #e7e3d8;
+  border-right: 1px solid #d1ccbe;
+}
 .theme-preview.light .tp-canvas {
-  background: #f3f1ea;
+  background: #f5f3ee;
 }
 .theme-preview.light .tp-bar {
-  background: #c4c0b2;
+  background: #c4bfb0;
 }
 .theme-preview.light .tp-card {
   background: #ffffff;
-  border: 1px solid #dcd8cc;
+  border: 1px solid #ddd9cd;
+}
+.theme-preview.dark .tp-rail {
+  background: #0d0f10;
 }
 .theme-preview.dark .tp-canvas {
   background: #151718;
@@ -4773,8 +5000,11 @@ function openDockedBrowser() {
   background: #1f2223;
   border: 1px solid #33383b;
 }
+.theme-preview.system .tp-rail {
+  background: linear-gradient(to bottom, #e7e3d8 50%, #0d0f10 50%);
+}
 .theme-preview.system .tp-canvas {
-  background: linear-gradient(to right, #f3f1ea 50%, #151718 50%);
+  background: linear-gradient(to right, #f5f3ee 50%, #151718 50%);
 }
 .theme-preview.system .tp-bar {
   background: linear-gradient(to right, #c4c0b2 50%, #3a4044 50%);
@@ -5160,6 +5390,51 @@ function openDockedBrowser() {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.chip.sec-warn {
+  background: var(--warn-wash);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn);
+}
+.chip.sec-crit {
+  background: var(--bad-wash);
+  border-color: color-mix(in srgb, var(--bad) 42%, transparent);
+  color: var(--bad);
+}
+.sec-report {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm, 6px);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+}
+.sec-report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.sec-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sec-finding-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.sec-finding-row:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.sec-finding-body {
+  min-width: 0;
+  flex: 1;
 }
 
 @keyframes seats-spin {
