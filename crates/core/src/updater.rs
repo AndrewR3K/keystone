@@ -782,12 +782,40 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
+fn gh_cli_token() -> String {
+    let Some(gh) = crate::util::find_tool("gh") else {
+        return String::new();
+    };
+    crate::util::run_capture(&gh, &["auth", "token"], None, Duration::from_secs(5))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+        .unwrap_or_default()
+}
+
+fn is_auth_or_not_found_err(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("status code 404")
+        || m.contains("status code 401")
+        || m.contains("status code 403")
+        || m.contains(" 404")
+        || m.contains(" 401")
+        || m.contains(" 403")
+}
+
+fn private_repo_hint(repo: &str, err: &str) -> String {
+    if is_auth_or_not_found_err(err) {
+        format!(
+            "Couldn't access {} (private repo or missing permission). Sign in with GitHub CLI (`gh auth login`) on this computer, or add a read-only GitHub token in Settings → General → Updates → Advanced. ({})",
+            repo, err
+        )
+    } else {
+        err.to_string()
+    }
+}
+
 fn is_github_https_url(url: &str) -> bool {
     let l = url.trim().to_ascii_lowercase();
-    l.starts_with("https://github.com/")
-        || l.starts_with("https://api.github.com/")
-        || l.starts_with("https://objects.githubusercontent.com/")
-        || l.starts_with("https://release-assets.githubusercontent.com/")
+    l.starts_with("https://github.com/") || l.starts_with("https://api.github.com/")
 }
 
 fn apply_github_headers(mut req: ureq::Request, url: &str, token: &str, accept: &str) -> ureq::Request {
@@ -935,7 +963,7 @@ pub fn check_now(eng: &Arc<Engine>) -> Result<UpdateSnapshot, String> {
     let _guard = Reset(&eng.updater.busy_check);
 
     let cfg = read_config(&eng.store);
-    let token = read_github_token(&eng.store);
+    let explicit_token = read_github_token(&eng.store);
     if !cfg.configured {
         eng.updater.update_inner(|st| {
             st.state = "idle".into();
@@ -950,7 +978,26 @@ pub fn check_now(eng: &Arc<Engine>) -> Result<UpdateSnapshot, String> {
         st.error = String::new();
     });
 
-    match fetch_latest_release_info(&cfg, &token) {
+    let mut result = fetch_latest_release_info(&cfg, &explicit_token);
+    // Private repos return 404/401/403 when unauthenticated; automatically fall back to `gh auth token`.
+    if let Err(ref e) = result {
+        if explicit_token.is_empty() && cfg.manifest_url.is_empty() && is_auth_or_not_found_err(e) {
+            let gh_tok = gh_cli_token();
+            if !gh_tok.is_empty() {
+                result = fetch_latest_release_info(&cfg, &gh_tok);
+            }
+        }
+    }
+    if let Err(e) = result {
+        let msg = if cfg.manifest_url.is_empty() && !cfg.repo.is_empty() {
+            private_repo_hint(&cfg.repo, &e)
+        } else {
+            e
+        };
+        result = Err(msg);
+    }
+
+    match result {
         Ok(info) => {
             let newer = is_newer_version(&info.version, crate::VERSION, &cfg.channel);
             eng.updater.update_inner(|st| {
@@ -1095,7 +1142,10 @@ pub fn download_blocking(eng: &Arc<Engine>) -> Result<UpdateSnapshot, String> {
         return Err("No release metadata available. Check for updates first.".into());
     };
     let cfg = read_config(&eng.store);
-    let token = read_github_token(&eng.store);
+    let mut token = read_github_token(&eng.store);
+    if token.is_empty() && rel.is_api_asset {
+        token = gh_cli_token();
+    }
 
     if !is_newer_version(&rel.version, crate::VERSION, &cfg.channel) {
         return Err(format!("Already running v{} (latest is v{})", crate::VERSION, rel.version));
@@ -1123,7 +1173,7 @@ pub fn download_blocking(eng: &Arc<Engine>) -> Result<UpdateSnapshot, String> {
     });
 
     let hub_ref = eng.clone();
-    let res = download_verified_file(
+    let res = match download_verified_file(
         &rel.asset_url,
         &dest,
         &token,
@@ -1144,7 +1194,39 @@ pub fn download_blocking(eng: &Arc<Engine>) -> Result<UpdateSnapshot, String> {
                 st.percent = pct;
             });
         },
-    );
+    ) {
+        Err(e) if token.is_empty() && is_github_https_url(&rel.asset_url) && is_auth_or_not_found_err(&e) => {
+            let gh_tok = gh_cli_token();
+            if gh_tok.is_empty() {
+                Err(private_repo_hint(&cfg.repo, &e))
+            } else {
+                token = gh_tok;
+                download_verified_file(
+                    &rel.asset_url,
+                    &dest,
+                    &token,
+                    rel.is_api_asset,
+                    &rel.sha256,
+                    &rel.signature,
+                    &cfg.public_key,
+                    |got, total| {
+                        let eff_total = if total > 0 { total } else { rel.size };
+                        let pct = if eff_total > 0 {
+                            ((got.saturating_mul(100)) / eff_total).min(100) as u8
+                        } else {
+                            0
+                        };
+                        hub_ref.updater.update_inner(|st| {
+                            st.downloaded_bytes = got;
+                            st.total_bytes = eff_total;
+                            st.percent = pct;
+                        });
+                    },
+                )
+            }
+        }
+        other => other,
+    };
 
     let (v_sha, v_sig) = match res {
         Ok(flags) => flags,
@@ -1637,5 +1719,17 @@ mod tests {
         spki.extend_from_slice(kp.public_key().as_ref());
         let spki_b64 = encode_base64(&spki);
         assert!(verify_ed25519(payload, &sig_b64, &spki_b64).is_ok());
+    }
+
+    #[test]
+    fn private_repo_errors_give_actionable_hint_and_guard_token_origin() {
+        assert!(is_github_https_url("https://api.github.com/repos/AndrewR3K/keystone/releases"));
+        assert!(is_github_https_url("https://github.com/AndrewR3K/keystone/releases/download/v1/app"));
+        assert!(!is_github_https_url("https://objects.githubusercontent.com/signed-asset"));
+        assert!(!is_github_https_url("https://evil.example/api.github.com"));
+        assert!(is_auth_or_not_found_err("Request failed: status code 404"));
+        let msg = private_repo_hint("AndrewR3K/keystone", "status code 404");
+        assert!(msg.contains("gh auth login"));
+        assert!(msg.contains("AndrewR3K/keystone"));
     }
 }

@@ -3997,7 +3997,7 @@ function openDockedBrowser() {
                       <div class="s-row-info">
                         <label class="s-row-title" for="upd-token">Private repo GitHub token (optional)</label>
                         <p class="small muted">
-                          Stored locally in Keystone's private settings store (never returned over HTTP).
+                          Leave blank to reuse your local GitHub CLI (<span class="mono">gh auth login</span>) session automatically, or store a read-only token locally (never returned over HTTP).
                           <span v-if="state.updates?.config?.has_github_token" class="chip good" style="margin-left: 6px">Token configured</span>
                         </p>
                       </div>
