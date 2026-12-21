@@ -59,7 +59,7 @@ pub struct ReleaseInfo {
     pub html_url: String,
     pub asset_url: String,
     pub asset_name: String,
-    pub asset_kind: String, // "portable" | "nsis"
+    pub asset_kind: String, // "portable" | "nsis" | "dmg" | "deb" | "appimage"
     pub sha256: String,
     pub signature: String,
     pub size: u64,
@@ -548,6 +548,12 @@ pub fn parse_manifest_json(
             k
         } else if asset_name.to_ascii_lowercase().contains("setup") || asset_name.to_ascii_lowercase().ends_with(".msi") {
             "nsis".into()
+        } else if asset_name.to_ascii_lowercase().ends_with(".dmg") {
+            "dmg".into()
+        } else if asset_name.to_ascii_lowercase().ends_with(".deb") {
+            "deb".into()
+        } else if asset_name.to_ascii_lowercase().ends_with(".appimage") {
+            "appimage".into()
         } else {
             "portable".into()
         }
@@ -599,8 +605,22 @@ fn asset_matches_platform(name_lc: &str, platform: &str) -> bool {
                 && !name_lc.contains("aarch64")
         }
         "windows-aarch64" => (name_lc.contains("windows") || name_lc.ends_with(".exe")) && (name_lc.contains("arm64") || name_lc.contains("aarch64")),
-        "darwin-aarch64" => (name_lc.contains("darwin") || name_lc.contains("macos")) && (name_lc.contains("arm64") || name_lc.contains("aarch64") || name_lc.contains("universal")),
-        "darwin-x86_64" => (name_lc.contains("darwin") || name_lc.contains("macos")) && (name_lc.contains("x86_64") || name_lc.contains("x64") || name_lc.contains("amd64") || name_lc.contains("universal")),
+        "darwin-aarch64" => {
+            (name_lc.contains("darwin") || name_lc.contains("macos"))
+                && (name_lc.contains("arm64")
+                    || name_lc.contains("aarch64")
+                    || name_lc.contains("universal")
+                    || (name_lc.ends_with(".dmg") && !name_lc.contains("x86_64") && !name_lc.contains("x64") && !name_lc.contains("intel")))
+        }
+        "darwin-x86_64" => {
+            (name_lc.contains("darwin") || name_lc.contains("macos"))
+                && (name_lc.contains("x86_64")
+                    || name_lc.contains("x64")
+                    || name_lc.contains("amd64")
+                    || name_lc.contains("intel")
+                    || name_lc.contains("universal")
+                    || (name_lc.ends_with(".dmg") && !name_lc.contains("arm64") && !name_lc.contains("aarch64")))
+        }
         "linux-x86_64" => name_lc.contains("linux") && (name_lc.contains("x86_64") || name_lc.contains("x64") || name_lc.contains("amd64")),
         "linux-aarch64" => name_lc.contains("linux") && (name_lc.contains("arm64") || name_lc.contains("aarch64")),
         _ => false,
@@ -672,8 +692,19 @@ pub fn parse_github_release(
         if !asset_matches_platform(&lc, platform) {
             continue;
         }
-        if lc.contains("desktop") || lc.contains("setup") || lc.ends_with(".msi") {
-            if lc.contains("setup") || lc.ends_with(".msi") {
+        if lc.contains("desktop")
+            || lc.contains("setup")
+            || lc.ends_with(".msi")
+            || lc.ends_with(".dmg")
+            || lc.ends_with(".deb")
+            || lc.ends_with(".appimage")
+        {
+            if lc.contains("setup")
+                || lc.ends_with(".msi")
+                || lc.ends_with(".dmg")
+                || lc.ends_with(".deb")
+                || lc.ends_with(".appimage")
+            {
                 desktop_installer = Some(a);
             } else {
                 desktop_portable = Some(a);
@@ -684,17 +715,24 @@ pub fn parse_github_release(
     }
 
     let chosen = if prefer_desktop {
-        desktop_portable.or(desktop_installer).or(cli_asset)
+        desktop_installer.or(desktop_portable).or(cli_asset)
     } else {
-        cli_asset.or(desktop_portable).or(desktop_installer)
+        cli_asset.or(desktop_installer).or(desktop_portable)
     }
     .ok_or_else(|| format!("No compatible release binary found for '{}' in {}", platform, tag))?;
 
     let asset_name = str_field(chosen, "name");
     let asset_url = pick_url(chosen);
     let size = chosen.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-    let asset_kind = if asset_name.to_ascii_lowercase().contains("setup") || asset_name.to_ascii_lowercase().ends_with(".msi") {
+    let name_lc = asset_name.to_ascii_lowercase();
+    let asset_kind = if name_lc.contains("setup") || name_lc.ends_with(".msi") {
         "nsis".into()
+    } else if name_lc.ends_with(".dmg") {
+        "dmg".into()
+    } else if name_lc.ends_with(".deb") {
+        "deb".into()
+    } else if name_lc.ends_with(".appimage") {
+        "appimage".into()
     } else {
         "portable".into()
     };
@@ -1301,9 +1339,85 @@ Start-Process -FilePath $CurrentExe -WorkingDirectory $workDir
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+        let staged_lc = staged.to_string_lossy().to_ascii_lowercase();
+        let is_dmg = rel.asset_kind == "dmg" || staged_lc.ends_with(".dmg");
+        let is_deb = rel.asset_kind == "deb" || staged_lc.ends_with(".deb");
         let script_path = eng.data_dir.join("updates").join("apply-update.sh");
-        let script = r#"#!/usr/bin/env sh
+
+        if is_dmg {
+            let script = r#"#!/usr/bin/env sh
+set -eu
+PID="$1"
+DST="$2"
+DMG="$3"
+i=0
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 120 ]; do
+  sleep 0.25
+  i=$((i + 1))
+done
+case "$DST" in
+  *.app/Contents/MacOS/*)
+    APP_BUNDLE="${DST%/Contents/MacOS/*}"
+    ;;
+  *)
+    open "$DMG" >/dev/null 2>&1 || true
+    exit 0
+    ;;
+esac
+MNT="$(mktemp -d /tmp/ks-dmg.XXXXXX)"
+cleanup() {
+  hdiutil detach "$MNT" -quiet 2>/dev/null || true
+  rmdir "$MNT" 2>/dev/null || true
+}
+trap cleanup EXIT
+hdiutil attach "$DMG" -nobrowse -quiet -mountpoint "$MNT"
+APP_SRC="$(find "$MNT" -maxdepth 1 -name '*.app' -print -quit)"
+if [ -z "$APP_SRC" ]; then
+  open "$DMG" >/dev/null 2>&1 || true
+  exit 1
+fi
+PARENT="$(dirname "$APP_BUNDLE")"
+if [ ! -w "$PARENT" ]; then
+  open "$DMG" >/dev/null 2>&1 || true
+  exit 0
+fi
+BAK="${APP_BUNDLE}.bak"
+rm -rf "$BAK" 2>/dev/null || true
+mv "$APP_BUNDLE" "$BAK" 2>/dev/null || true
+if ditto "$APP_SRC" "$APP_BUNDLE"; then
+  xattr -dr com.apple.quarantine "$APP_BUNDLE" 2>/dev/null || true
+  rm -rf "$BAK" 2>/dev/null || true
+else
+  rm -rf "$APP_BUNDLE" 2>/dev/null || true
+  mv "$BAK" "$APP_BUNDLE" 2>/dev/null || true
+  open "$DMG" >/dev/null 2>&1 || true
+  exit 1
+fi
+open -n "$APP_BUNDLE" >/dev/null 2>&1 || true
+"#;
+            std::fs::write(&script_path, script).map_err(|e| format!("Could not write updater script: {}", e))?;
+            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755));
+            std::process::Command::new("sh")
+                .arg(&script_path)
+                .arg(current_pid.to_string())
+                .arg(&current_exe)
+                .arg(&staged)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not start macOS updater script: {}", e))?;
+        } else if is_deb {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&staged)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not open .deb package installer: {}", e))?;
+        } else {
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+            let script = r#"#!/usr/bin/env sh
 set -eu
 PID="$1"
 DST="$2"
@@ -1344,24 +1458,25 @@ else
   nohup "$DST" >/dev/null 2>&1 &
 fi
 "#;
-        std::fs::write(&script_path, script).map_err(|e| format!("Could not write updater script: {}", e))?;
-        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755));
+            std::fs::write(&script_path, script).map_err(|e| format!("Could not write updater script: {}", e))?;
+            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755));
 
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg(&script_path)
-            .arg(current_pid.to_string())
-            .arg(&current_exe)
-            .arg(&staged);
-        if !snap.staged_cli_path.is_empty() {
-            if let Some(sib) = sibling_cli_path() {
-                cmd.arg(sib).arg(&snap.staged_cli_path);
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg(&script_path)
+                .arg(current_pid.to_string())
+                .arg(&current_exe)
+                .arg(&staged);
+            if !snap.staged_cli_path.is_empty() {
+                if let Some(sib) = sibling_cli_path() {
+                    cmd.arg(sib).arg(&snap.staged_cli_path);
+                }
             }
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not start updater script: {}", e))?;
         }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Could not start updater script: {}", e))?;
     }
 
     eng.updater.update_inner(|st| {

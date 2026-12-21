@@ -114,27 +114,18 @@ jobs:
           - os: windows-latest
             platform: windows-x86_64
             target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
             ext: ".exe"
-            build_desktop: true
-            bundle_tauri: true
           - os: macos-latest
-            platform: darwin-aarch64
-            target: aarch64-apple-darwin
+            platform: macos-universal
+            target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             ext: ""
-            build_desktop: true
-            bundle_tauri: true
-          - os: macos-latest
-            platform: darwin-x86_64
-            target: x86_64-apple-darwin
-            ext: ""
-            build_desktop: true
-            bundle_tauri: true
           - os: ubuntu-latest
             platform: linux-x86_64
             target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
             ext: ""
-            build_desktop: true
-            bundle_tauri: false
 
     runs-on: ${{ matrix.os }}
     environment: release
@@ -164,7 +155,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -177,7 +168,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - name: Sync release version into Cargo.toml and tauri.conf.json
+      - name: Sync release version into Cargo.toml, tauri.conf.json, and ui/package.json
         run: node scripts/generate-update-manifest.mjs --sync-version "${{ needs.prepare.outputs.version }}"
 
       - name: Build embedded UI bundle
@@ -188,17 +179,32 @@ jobs:
           npm run build
 
       - name: Run core unit tests
-        if: matrix.platform != 'darwin-x86_64'
         run: cargo test -p keystone-core
 
-      - name: Build release binaries
+      - name: Build release binaries & stage bundled CLI sidecar
         shell: bash
         run: |
-          if [ "${{ matrix.build_desktop }}" = "true" ]; then
-            cargo build --release --target "${{ matrix.target }}" -p keystone -p keystone-desktop
+          mkdir -p desktop/src-tauri/binaries
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cargo build --release --target aarch64-apple-darwin -p keystone -p keystone-desktop
+            cargo build --release --target x86_64-apple-darwin -p keystone -p keystone-desktop
+            mkdir -p target/universal-apple-darwin/release
+            lipo -create \
+              target/aarch64-apple-darwin/release/keystone-desktop \
+              target/x86_64-apple-darwin/release/keystone-desktop \
+              -output target/universal-apple-darwin/release/keystone-desktop
+            lipo -create \
+              target/aarch64-apple-darwin/release/keystone \
+              target/x86_64-apple-darwin/release/keystone \
+              -output desktop/src-tauri/binaries/keystone-universal-apple-darwin
+            chmod +x target/universal-apple-darwin/release/keystone-desktop desktop/src-tauri/binaries/keystone-universal-apple-darwin
           else
-            cargo build --release --target "${{ matrix.target }}" -p keystone
+            cargo build --release --target "${{ matrix.target }}" -p keystone -p keystone-desktop
+            cp "target/${{ matrix.target }}/release/keystone${{ matrix.ext }}" \
+               "desktop/src-tauri/binaries/keystone-${{ matrix.target }}${{ matrix.ext }}"
+            chmod +x "desktop/src-tauri/binaries/keystone-${{ matrix.target }}${{ matrix.ext }}" 2>/dev/null || true
           fi
+          printf '{"bundle":{"externalBin":["binaries/keystone"]}}\n' > "${RUNNER_TEMP}/keystone-sidecar.json"
 
       - name: Check Windows Microsoft Artifact Signing readiness
         id: win_sign
@@ -217,7 +223,7 @@ jobs:
             ![string]::IsNullOrWhiteSpace($env:SIGNING_PUBLISHER)
           )
           if (!$ready -and '${{ vars.WINDOWS_SIGNING_ENABLED }}' -eq 'false') {
-            Write-Warning 'Windows Authenticode signing is explicitly disabled (WINDOWS_SIGNING_ENABLED=false). Building unsigned installer/binaries.'
+            Write-Warning 'Windows Authenticode signing is explicitly disabled (WINDOWS_SIGNING_ENABLED=false). Building unsigned installer.'
           }
           echo "enabled=$($ready.ToString().ToLower())" >> "$env:GITHUB_OUTPUT"
 
@@ -235,11 +241,17 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Build Windows NSIS installer (with Microsoft Artifact Signing when enabled)
-        if: runner.os == 'Windows' && matrix.bundle_tauri == true
+      - name: Sign bundled Windows CLI sidecar before packaging
+        if: runner.os == 'Windows' && steps.win_sign.outputs.enabled == 'true'
         shell: pwsh
         run: |
-          $bundleArgs = @('@tauri-apps/cli@2', 'bundle', '--bundles', 'nsis', '--target', '${{ matrix.target }}')
+          & "$env:RUNNER_TEMP/keystone-signing/sign-file.ps1" -Files @("desktop/src-tauri/binaries/keystone-${{ matrix.target }}.exe")
+
+      - name: Build Windows NSIS installer (with Microsoft Artifact Signing when enabled)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundleArgs = @('@tauri-apps/cli@2', 'bundle', '--bundles', 'nsis', '--target', '${{ matrix.target }}', '--config', "$env:RUNNER_TEMP/keystone-sidecar.json")
           if ('${{ steps.win_sign.outputs.enabled }}' -eq 'true') {
             $bundleArgs += @('--config', "$env:RUNNER_TEMP/keystone-signing/sign.json")
           }
@@ -251,19 +263,16 @@ jobs:
             Pop-Location
           }
 
-      - name: Sign standalone Windows binaries & verify Authenticode publisher
+      - name: Verify Windows Authenticode publisher on installer
         if: runner.os == 'Windows' && steps.win_sign.outputs.enabled == 'true'
         shell: pwsh
         run: |
-          $cli = "target/${{ matrix.target }}/release/keystone.exe"
-          $desk = "target/${{ matrix.target }}/release/keystone-desktop.exe"
-          & "$env:RUNNER_TEMP/keystone-signing/sign-file.ps1" -Files @($cli, $desk)
-          $nsis = @(Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle/nsis" -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
-          $toCheck = @($cli, $desk) + $nsis
-          ./scripts/release/check-publisher.ps1 -Paths $toCheck -Publisher $env:SIGNING_PUBLISHER
+          $nsis = @(Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle/nsis" -Filter '*.exe' -File -ErrorAction Stop | Select-Object -ExpandProperty FullName)
+          if ($nsis.Count -eq 0) { throw 'No NSIS installer found.' }
+          ./scripts/release/check-publisher.ps1 -Paths $nsis -Publisher $env:SIGNING_PUBLISHER
 
-      - name: Build macOS .app and .dmg bundles
-        if: runner.os == 'macOS' && matrix.bundle_tauri == true
+      - name: Build Universal macOS .dmg installer (Apple Silicon & Intel)
+        if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -279,30 +288,34 @@ jobs:
             fi
           done
           cd desktop/src-tauri
-          npx --yes @tauri-apps/cli@2 bundle --bundles dmg,app --target "${{ matrix.target }}"
+          npx --yes @tauri-apps/cli@2 bundle --bundles dmg,app --target "${{ matrix.target }}" --config "${RUNNER_TEMP}/keystone-sidecar.json"
 
-      - name: Stage normalized platform artifacts
+      - name: Build Linux .deb installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cd desktop/src-tauri
+          npx --yes @tauri-apps/cli@2 bundle --bundles deb --target "${{ matrix.target }}" --config "${RUNNER_TEMP}/keystone-sidecar.json"
+
+      - name: Stage installer artifact
         shell: bash
         run: |
           mkdir -p dist-stage
           REL="target/${{ matrix.target }}/release"
-          cp "${REL}/keystone${{ matrix.ext }}" "dist-stage/keystone-${{ matrix.platform }}${{ matrix.ext }}"
-          if [ "${{ matrix.build_desktop }}" = "true" ] && [ -f "${REL}/keystone-desktop${{ matrix.ext }}" ]; then
-            cp "${REL}/keystone-desktop${{ matrix.ext }}" "dist-stage/keystone-desktop-${{ matrix.platform }}${{ matrix.ext }}"
-          fi
+          VER="${{ needs.prepare.outputs.version }}"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            for f in "${REL}"/bundle/nsis/*.exe; do
-              [ -f "$f" ] && cp "$f" "dist-stage/Keystone-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}-setup.exe"
-            done
-          fi
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            for f in "${REL}"/bundle/dmg/*.dmg; do
-              [ -f "$f" ] && cp "$f" "dist-stage/Keystone-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.dmg"
-            done
+            f=$(ls "${REL}"/bundle/nsis/*.exe | head -n 1)
+            cp "$f" "dist-stage/Keystone-${VER}-Windows-Setup.exe"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            f=$(ls "${REL}"/bundle/dmg/*.dmg | head -n 1)
+            cp "$f" "dist-stage/Keystone-${VER}-macOS.dmg"
+          else
+            f=$(ls "${REL}"/bundle/deb/*.deb | head -n 1)
+            cp "$f" "dist-stage/Keystone-${VER}-Linux-x64.deb"
           fi
           ls -lh dist-stage
 
-      - name: Upload platform artifacts
+      - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: keystone-${{ matrix.platform }}
@@ -323,7 +336,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Download all platform artifacts
+      - name: Download all installer artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
@@ -332,25 +345,38 @@ jobs:
       - name: Generate release notes
         shell: bash
         run: |
+          VER="${{ needs.prepare.outputs.version }}"
           TAG="${{ needs.prepare.outputs.tag }}"
+          DL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
           PREV_TAG="${{ needs.prepare.outputs.prev_tag }}"
           if [ -z "$PREV_TAG" ]; then
             PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)
           fi
           {
-            echo "## Keystone ${TAG}"
+            echo "## Download Keystone ${TAG}"
+            echo ""
+            echo "Each installer bundles both the **Keystone desktop app** and the \`keystone\` CLI."
+            echo ""
+            echo "| Platform | Installer | Install |"
+            echo "| --- | --- | --- |"
+            echo "| **macOS** (Apple Silicon & Intel) | [Keystone-${VER}-macOS.dmg](${DL}/Keystone-${VER}-macOS.dmg) | Open DMG and drag **Keystone** to **Applications** |"
+            echo "| **Windows** (x64) | [Keystone-${VER}-Windows-Setup.exe](${DL}/Keystone-${VER}-Windows-Setup.exe) | Run the setup wizard |"
+            echo "| **Linux** (x64, Debian/Ubuntu) | [Keystone-${VER}-Linux-x64.deb](${DL}/Keystone-${VER}-Linux-x64.deb) | \`sudo apt install ./Keystone-${VER}-Linux-x64.deb\` |"
+            echo ""
+            echo "_(\`latest.json\` and \`SHA256SUMS.txt\` are used automatically by Keystone's built-in updater.)_"
             echo ""
             if [ -n "$PREV_TAG" ]; then
               echo "### Changes since ${PREV_TAG}"
               git log "${PREV_TAG}..${GITHUB_SHA}" --pretty=format:"- %s (%h)" --no-merges || true
             else
+              echo "### What's included"
               git log "${GITHUB_SHA}" -n 25 --pretty=format:"- %s (%h)" --no-merges || true
             fi
             echo ""
           } > RELEASE_NOTES.md
           cat RELEASE_NOTES.md
 
-      - name: Generate latest.json, SHA256SUMS.txt, and Ed25519 signatures
+      - name: Generate latest.json and SHA256SUMS.txt
         env:
           KEYSTONE_SIGNING_PRIVATE_KEY: ${{ secrets.KEYSTONE_SIGNING_PRIVATE_KEY }}
         run: |

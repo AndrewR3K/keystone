@@ -2,7 +2,11 @@
 
 ## 0. Automatic Releases on `main`
 
-Every push to `main` triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), builds Windows (`x86_64`), macOS (`aarch64` and `x86_64`), and Linux (`x86_64`), and publishes a GitHub Release tagged `v<version>` targeting that exact commit (without pushing bot commits back to `main`).
+Every push to `main` triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), builds three all-in-one installers (each bundling both the desktop app and the `keystone` CLI sidecar), and publishes a GitHub Release tagged `v<version>` targeting that exact commit (without pushing bot commits back to `main`):
+- `Keystone-<version>-macOS.dmg` (Universal Apple Silicon + Intel)
+- `Keystone-<version>-Windows-Setup.exe` (Windows x64 NSIS installer)
+- `Keystone-<version>-Linux-x64.deb` (Debian/Ubuntu installer)
+- Plus `latest.json` (with embedded SHA-256 + Ed25519 signatures) and `SHA256SUMS.txt` — no loose executables or `.sig` clutter.
 
 Version resolution (`scripts/generate-update-manifest.mjs --next-version`):
 - **First release (no `v*` tags):** `0.1.0-rc.1`

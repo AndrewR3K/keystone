@@ -59,6 +59,7 @@ Manifest options:
   --notes <text>               Inline release notes
   --notes-file <path>          Read release notes from markdown file
   --html-url <url>             Release page URL
+  --write-sig-files            Also emit standalone .sig files (signatures are always embedded in latest.json)
 
 Environment:
   KEYSTONE_SIGNING_PRIVATE_KEY Optional Ed25519 private key (PEM or base64 PKCS#8 DER)
@@ -322,15 +323,28 @@ function loadPrivateKey() {
 
 const privateKey = loadPrivateKey();
 
-function detectPlatform(filename) {
+const writeSigFiles = hasFlag('--write-sig-files');
+
+function detectPlatforms(filename) {
   const lc = filename.toLowerCase();
-  if (lc.includes('windows-x86_64') || lc.includes('win64')) return 'windows-x86_64';
-  if (lc.includes('windows-aarch64') || lc.includes('windows-arm64')) return 'windows-aarch64';
-  if (lc.includes('darwin-aarch64') || lc.includes('macos-arm64') || lc.includes('macos-aarch64')) return 'darwin-aarch64';
-  if (lc.includes('darwin-x86_64') || lc.includes('macos-x64') || lc.includes('macos-x86_64')) return 'darwin-x86_64';
-  if (lc.includes('linux-x86_64') || lc.includes('linux-x64')) return 'linux-x86_64';
-  if (lc.includes('linux-aarch64') || lc.includes('linux-arm64')) return 'linux-aarch64';
-  return null;
+  if (lc.includes('windows-x86_64') || lc.includes('win64') || (lc.includes('windows') && lc.endsWith('-setup.exe'))) {
+    return ['windows-x86_64'];
+  }
+  if (lc.includes('windows-aarch64') || lc.includes('windows-arm64')) return ['windows-aarch64'];
+  if (lc.includes('darwin-aarch64') || lc.includes('macos-arm64') || lc.includes('macos-aarch64')) {
+    return ['darwin-aarch64'];
+  }
+  if (lc.includes('darwin-x86_64') || lc.includes('macos-x64') || lc.includes('macos-x86_64') || lc.includes('macos-intel')) {
+    return ['darwin-x86_64'];
+  }
+  if (lc.includes('universal') || (lc.includes('macos') && lc.endsWith('.dmg'))) {
+    return ['darwin-aarch64', 'darwin-x86_64'];
+  }
+  if (lc.includes('linux-x86_64') || lc.includes('linux-x64') || (lc.includes('linux') && (lc.endsWith('.deb') || lc.endsWith('.appimage')))) {
+    return ['linux-x86_64'];
+  }
+  if (lc.includes('linux-aarch64') || lc.includes('linux-arm64')) return ['linux-aarch64'];
+  return [];
 }
 
 const entries = fs.readdirSync(artifactsDir, { withFileTypes: true });
@@ -360,40 +374,59 @@ for (const name of files) {
   let signature = '';
   if (privateKey) {
     signature = crypto.sign(null, bytes, privateKey).toString('base64');
-    fs.writeFileSync(path.join(outDir, `${name}.sig`), signature + '\n', 'utf8');
+    if (writeSigFiles) {
+      fs.writeFileSync(path.join(outDir, `${name}.sig`), signature + '\n', 'utf8');
+    }
   }
 
-  const platform = detectPlatform(name);
-  if (!platform) continue;
+  const matchedPlatforms = detectPlatforms(name);
+  if (matchedPlatforms.length === 0) continue;
 
-  if (!platforms[platform]) platforms[platform] = {};
   const lc = name.toLowerCase();
   const url = `${baseUrl}/${encodeURIComponent(name)}`;
 
-  if (lc.includes('desktop') || lc.includes('setup') || lc.endsWith('.msi')) {
-    const kind = lc.includes('setup') || lc.endsWith('.msi') ? 'nsis' : 'portable';
-    // Prefer portable exe as primary live self-update target if both exist.
-    if (!platforms[platform].url || kind === 'portable') {
-      platforms[platform].name = name;
-      platforms[platform].url = url;
-      platforms[platform].sha256 = sha256;
-      platforms[platform].size = bytes.length;
-      platforms[platform].kind = kind;
-      if (signature) platforms[platform].signature = signature;
+  for (const platform of matchedPlatforms) {
+    if (!platforms[platform]) platforms[platform] = {};
+    if (
+      lc.includes('desktop') ||
+      lc.includes('setup') ||
+      lc.endsWith('.msi') ||
+      lc.endsWith('.dmg') ||
+      lc.endsWith('.deb') ||
+      lc.endsWith('.appimage')
+    ) {
+      const kind = lc.includes('setup') || lc.endsWith('.msi')
+        ? 'nsis'
+        : lc.endsWith('.dmg')
+          ? 'dmg'
+          : lc.endsWith('.deb')
+            ? 'deb'
+            : lc.endsWith('.appimage')
+              ? 'appimage'
+              : 'portable';
+      // Prefer proper installers when present, falling back to portable binaries.
+      if (!platforms[platform].url || (kind !== 'portable' && platforms[platform].kind === 'portable')) {
+        platforms[platform].name = name;
+        platforms[platform].url = url;
+        platforms[platform].sha256 = sha256;
+        platforms[platform].size = bytes.length;
+        platforms[platform].kind = kind;
+        if (signature) platforms[platform].signature = signature;
+      }
+    } else if (
+      lc.startsWith('keystone') &&
+      !lc.endsWith('.dmg') &&
+      !lc.endsWith('.app') &&
+      !lc.endsWith('.zip') &&
+      !lc.endsWith('.tar.gz') &&
+      !lc.endsWith('.deb') &&
+      !lc.endsWith('.rpm') &&
+      !lc.endsWith('.appimage')
+    ) {
+      platforms[platform].cli_url = url;
+      platforms[platform].cli_sha256 = sha256;
+      if (signature) platforms[platform].cli_signature = signature;
     }
-  } else if (
-    lc.startsWith('keystone') &&
-    !lc.endsWith('.dmg') &&
-    !lc.endsWith('.app') &&
-    !lc.endsWith('.zip') &&
-    !lc.endsWith('.tar.gz') &&
-    !lc.endsWith('.deb') &&
-    !lc.endsWith('.rpm') &&
-    !lc.endsWith('.appimage')
-  ) {
-    platforms[platform].cli_url = url;
-    platforms[platform].cli_sha256 = sha256;
-    if (signature) platforms[platform].cli_signature = signature;
   }
 }
 
