@@ -1178,9 +1178,44 @@ pub fn run_turn(
                 .unwrap_or("")
                 .to_string();
             on_event(TurnEvent::ToolStart { id: &ui_id, name: &name, summary: &sum, input: Some(&parsed_args) });
-            let (ok, output, img) = execute_tool(eng, project, &thread.mode, bundle, &name, &parsed_args, &mut out.edited_files);
+            let kind = if name == "run_command" {
+                "command"
+            } else if crate::approvals::is_file_edit_tool(&name) {
+                "file_change"
+            } else {
+                "tool"
+            };
+            let cmd_str = parsed_args.get("command").and_then(|x| x.as_str()).unwrap_or("");
+            let dec = crate::approvals::check_or_prompt(
+                eng,
+                &thread.id,
+                &project.id,
+                "openrouter",
+                &thread.mode,
+                kind,
+                &name,
+                cmd_str,
+                &project.path,
+                "",
+                parsed_args.clone(),
+                false,
+                Some(&live.cancelled),
+            );
+            let (ok, output, img) = if dec.is_allowed() {
+                execute_tool(eng, project, &thread.mode, bundle, &name, &parsed_args, &mut out.edited_files)
+            } else {
+                let msg = if !dec.reason.is_empty() {
+                    format!("Denied by user: {}", dec.reason)
+                } else {
+                    "Denied by user in Keystone.".into()
+                };
+                (false, msg, None)
+            };
             on_event(TurnEvent::ToolEnd { id: &ui_id, ok, output: &output });
             tool_results.push((call_id, output, img));
+            if dec.action == "cancel" {
+                break;
+            }
         }
 
         messages.push(json!({

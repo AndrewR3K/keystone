@@ -95,6 +95,94 @@ export interface UpdateSnapshot {
   verified_signature: boolean
 }
 
+export type PermissionMode = 'plan' | 'review' | 'auto' | 'turbo'
+
+export function normalizePermissionMode(raw?: string | null): PermissionMode {
+  switch ((raw || '').trim().toLowerCase()) {
+    case 'plan':
+    case 'readonly':
+    case 'read-only':
+      return 'plan'
+    case 'review':
+    case 'request_review':
+    case 'ask':
+    case 'manual':
+      return 'review'
+    case 'turbo':
+    case 'full':
+    case 'yolo':
+    case 'bypass':
+      return 'turbo'
+    default:
+      return 'auto'
+  }
+}
+
+export const PERMISSION_MODES: {
+  id: PermissionMode
+  label: string
+  icon: string
+  desc: string
+  risky?: boolean
+}[] = [
+  {
+    id: 'review',
+    label: 'Request Review',
+    icon: 'lock',
+    desc: 'Run in sandbox; ask interactively before commands & sensitive operations.',
+  },
+  {
+    id: 'auto',
+    label: 'Auto',
+    icon: 'shield',
+    desc: 'Automatically decide if commands run; ask before risky or escalated actions.',
+  },
+  {
+    id: 'turbo',
+    label: 'Turbo',
+    icon: 'shield-alert',
+    desc: 'Run all commands and edits without restrictions.',
+    risky: true,
+  },
+  {
+    id: 'plan',
+    label: 'Plan only',
+    icon: 'show',
+    desc: 'Read files and propose plans; no edits or shell commands.',
+  },
+]
+
+export interface AllowRule {
+  id: string
+  kind: 'command' | 'tool' | string
+  pattern: string
+  scope: string
+  created_at: number
+}
+
+export interface PermissionsState {
+  default_mode: PermissionMode
+  rules: AllowRule[]
+}
+
+export interface ApprovalRequest {
+  id: string
+  thread_id: string
+  project_id: string
+  seat: string
+  kind: 'command' | 'file_change' | 'permissions' | 'tool' | 'user_input' | string
+  title: string
+  command: string
+  command_prefix: string
+  cwd: string
+  tool_name: string
+  reason: string
+  risk: 'safe' | 'moderate' | 'high' | string
+  details: any
+  created_at: number
+  status: string
+}
+
 export const EFFORT_LABEL: Record<string, string> = {
   '': 'Default',
   default: 'Default',
@@ -268,9 +356,9 @@ export const SETTINGS_TABS: SettingsTabMeta[] = [
     id: 'guardrails',
     group: 'Workflow & Tools',
     label: 'Guardrails & skills',
-    subtitle: 'Toggle runtime safety guardrails, built-in skills, and custom global or project-scoped rules.',
+    subtitle: 'Configure Local Permissions (Request Review / Auto / Turbo), always-allow rules, safety guardrails, and skills.',
     icon: 'shield',
-    words: 'guardrails safety hooks rules skills deslop reviewer changelog formatters custom skill.md path',
+    words: 'permissions approval approvals local request review auto turbo plan allowlist allow rules sandbox guardrails safety hooks rules skills deslop reviewer changelog formatters custom skill.md path',
   },
   {
     id: 'integrations',
@@ -404,6 +492,8 @@ export const state = reactive({
   computer: null as ComputerStatus | null,
   openrouter: null as OpenRouterStatus | null,
   updates: null as UpdateSnapshot | null,
+  permissions: { default_mode: 'auto', rules: [] } as PermissionsState,
+  approvals: [] as ApprovalRequest[],
   projects: [] as Project[],
   settings: {} as Record<string, string>,
   view: 'workspace' as View,
@@ -460,6 +550,8 @@ export async function boot() {
     if (s.computer) state.computer = s.computer
     if (s.openrouter) state.openrouter = s.openrouter
     if (s.updates) state.updates = s.updates
+    if (s.permissions) state.permissions = { default_mode: normalizePermissionMode(s.permissions.default_mode), rules: s.permissions.rules || [] }
+    if (Array.isArray(s.approvals)) state.approvals = s.approvals
     state.projects = s.projects
     state.settings = s.settings
     state.threadsLoading = true
@@ -616,6 +708,48 @@ export async function applyUpdateNow() {
     toast(e.message || 'Could not apply update', 'error')
     return null
   }
+}
+
+export async function refreshPermissions() {
+  try {
+    const r = await api.get('permissions')
+    state.permissions = { default_mode: normalizePermissionMode(r.default_mode), rules: r.rules || [] }
+  } catch {
+    /* ignore */
+  }
+  return state.permissions
+}
+
+export async function setDefaultPermissionMode(mode: PermissionMode) {
+  const r = await api.put('permissions/default', { mode })
+  state.permissions = { default_mode: normalizePermissionMode(r.default_mode), rules: r.rules || [] }
+  return state.permissions
+}
+
+export async function addPermissionRule(kind: 'command' | 'tool', pattern: string, scope = 'global') {
+  const r = await api.post('permissions/rules', { kind, pattern, scope })
+  if (r.permissions) {
+    state.permissions = { default_mode: normalizePermissionMode(r.permissions.default_mode), rules: r.permissions.rules || [] }
+  }
+  return r
+}
+
+export async function deletePermissionRule(id: string) {
+  const r = await api.del(`permissions/rules/${id}`)
+  state.permissions = { default_mode: normalizePermissionMode(r.default_mode), rules: r.rules || [] }
+  return state.permissions
+}
+
+export async function resolveApproval(
+  id: string,
+  decision: { action: 'allow_once' | 'allow_prefix' | 'allow_thread' | 'deny' | 'cancel'; pattern?: string; scope?: string; reason?: string; answers?: any },
+) {
+  const r = await api.post(`approvals/${id}/resolve`, decision)
+  state.approvals = state.approvals.filter((a) => a.id !== id)
+  if (r.rule) {
+    void refreshPermissions()
+  }
+  return r
 }
 
 export async function loadThreads() {

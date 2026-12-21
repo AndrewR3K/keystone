@@ -91,6 +91,10 @@ impl Live {
         seq
     }
 
+    pub fn set_phase(&self, store: &Store, thread_id: &str, label: &str, detail: &str) {
+        self.emit_phase(store, thread_id, label, detail);
+    }
+
     fn emit_phase(&self, store: &Store, thread_id: &str, label: &str, detail: &str) {
         let mut eph = lock(&self.ephemeral);
         eph.retain(|e| e.kind != "phase");
@@ -153,6 +157,10 @@ impl Hub {
 
     pub fn is_running(&self, thread_id: &str) -> bool {
         lock(&self.map).get(thread_id).map(|l| l.running.load(Ordering::SeqCst)).unwrap_or(false)
+    }
+
+    pub fn is_cancelled(&self, thread_id: &str) -> bool {
+        lock(&self.map).get(thread_id).map(|l| l.cancelled.load(Ordering::SeqCst)).unwrap_or(false)
     }
 
     pub fn running_ids(&self) -> Vec<String> {
@@ -595,9 +603,10 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
     if let Some(eff) = claude_effort {
         cmd.args(["--effort", eff]);
     }
-    let pm = match thread.mode.as_str() {
+    let norm_mode = crate::approvals::normalize_mode(&thread.mode);
+    let pm = match norm_mode {
         "plan" => "plan",
-        "full" => "bypassPermissions",
+        "turbo" => "bypassPermissions",
         _ => "acceptEdits",
     };
     cmd.args(["--permission-mode", pm]);
@@ -630,6 +639,10 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
         cmd.arg("--mcp-config").arg(mcp_cfg);
     }
     cmd.env("KEYSTONE_API_URL", sink.eng.api_url());
+    cmd.env("KEYSTONE_THREAD_ID", &thread.id);
+    cmd.env("KEYSTONE_PROJECT_ID", &project.id);
+    cmd.env("KEYSTONE_MODE", norm_mode);
+    cmd.env("KEYSTONE_SEAT", "claude");
     cmd.current_dir(&project.path);
     scrub_env(&mut cmd);
 
@@ -841,12 +854,698 @@ fn clean_shell(cmd: &str) -> String {
 }
 
 fn run_codex(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, model: &str, effort: &str, prompt: &str, bundle: &RuntimeBundle, attachments: &[Value]) -> Result<ProcResult, String> {
+    // Prefer Codex's first-party bidirectional JSON-RPC `app-server --stdio` protocol so
+    // interactive approvals (commands, dev servers, file changes, sandbox escalations) work natively.
+    // Fall back to `codex exec` only if the local Codex binary cannot complete the `app-server` handshake.
+    match run_codex_app_server(sink, seat, thread, project, model, effort, prompt, bundle, attachments) {
+        Ok(res) => Ok(res),
+        Err(err) if err.starts_with("APP_SERVER_UNAVAILABLE:") => {
+            run_codex_exec(sink, seat, thread, project, model, effort, prompt, bundle, attachments)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_rpc_line(stdin: &mut std::process::ChildStdin, v: &Value) -> Result<(), String> {
+    let line = serde_json::to_string(v).map_err(|e| format!("RPC serialize error: {}", e))?;
+    stdin
+        .write_all(line.as_bytes())
+        .and_then(|_| stdin.write_all(b"\n"))
+        .and_then(|_| stdin.flush())
+        .map_err(|e| format!("Codex app-server pipe closed: {}", e))
+}
+
+fn codex_file_change_kind(c: &Value) -> String {
+    if let Some(k) = c.get("kind").and_then(|x| x.as_str()) {
+        return k.to_string();
+    }
+    c.pointer("/kind/type").and_then(|x| x.as_str()).unwrap_or("update").to_string()
+}
+
+fn codex_command_string(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    String::new()
+}
+
+fn run_codex_app_server(
+    sink: &mut Sink,
+    seat: &Seat,
+    thread: &Thread,
+    project: &Project,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+    bundle: &RuntimeBundle,
+    attachments: &[Value],
+) -> Result<ProcResult, String> {
     let (program, pre) = resolve_program(&seat.path);
     let mut cmd = command(&program);
     cmd.args(pre);
-    let sandbox = match thread.mode.as_str() {
+    cmd.args(["app-server", "--stdio"]);
+
+    let norm_mode = crate::approvals::normalize_mode(&thread.mode);
+    let (sandbox, approval_policy) = match norm_mode {
+        "plan" => ("read-only", "never"),
+        "turbo" => ("danger-full-access", "never"),
+        _ => ("workspace-write", "on-request"),
+    };
+
+    let api_url = sink.eng.api_url();
+    if bundle.policy.in_app_browser || bundle.policy.computer_use {
+        if let Some(cli) = guardrails::keystone_cli_path() {
+            let cli_toml = serde_json::to_string(&cli.to_string_lossy()).unwrap_or_default();
+            let url_toml = serde_json::to_string(&api_url).unwrap_or_default();
+            cmd.args(["-c", &format!("mcp_servers.keystone.command={}", cli_toml)]);
+            cmd.args(["-c", "mcp_servers.keystone.args=[\"mcp\"]"]);
+            cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
+        }
+    }
+    if bundle.policy.computer_use {
+        cmd.args(["-c", "features.computer_use=true"]);
+    }
+    let (mcp_args, mcp_envs) = crate::workstation::codex_mcp_args_and_env(&sink.eng.store);
+    cmd.args(&mcp_args);
+    for (k, v) in mcp_envs {
+        cmd.env(k, v);
+    }
+    let codex_effort = match effort {
+        "none" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    };
+    if let Some(eff) = codex_effort {
+        cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", eff)]);
+    }
+    if effort != "none" {
+        cmd.args(["-c", "model_reasoning_summary=\"detailed\""]);
+    }
+    cmd.env("KEYSTONE_API_URL", &api_url);
+    cmd.current_dir(&project.path);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("APP_SERVER_UNAVAILABLE: Couldn't start Codex app-server: {}", e))?;
+    let live = sink.live;
+    *lock(&live.pid) = Some(child.id());
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "APP_SERVER_UNAVAILABLE: no stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "APP_SERVER_UNAVAILABLE: no stdout".to_string())?;
+    let mut stderr = child.stderr.take();
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let mut bytes = vec![];
+            let _ = e.read_to_end(&mut bytes);
+            buf = String::from_utf8_lossy(&bytes).to_string();
+        }
+        buf
+    });
+
+    let mut reader = BufReader::with_capacity(1 << 16, stdout);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut stray = String::new();
+
+    sink.phase("Connecting to Codex", model);
+
+    // 1. Initialize JSON-RPC session
+    if let Err(e) = write_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "keystone",
+                    "title": "Keystone",
+                    "version": crate::VERSION
+                }
+            }
+        }),
+    ) {
+        kill_tree(child.id());
+        let _ = child.wait();
+        return Err(format!("APP_SERVER_UNAVAILABLE: {}", e));
+    }
+
+    let mut init_ok = false;
+    loop {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&line_buf);
+        let t = text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(t) else {
+            if stray.len() < 4000 {
+                stray.push_str(t);
+                stray.push('\n');
+            }
+            continue;
+        };
+        if v.get("id").and_then(|x| x.as_i64()) == Some(1) {
+            if v.get("error").is_some() {
+                kill_tree(child.id());
+                let _ = child.wait();
+                return Err(format!("APP_SERVER_UNAVAILABLE: {}", v["error"]));
+            }
+            init_ok = true;
+            break;
+        }
+    }
+    if !init_ok {
+        kill_tree(child.id());
+        let _ = child.wait();
+        return Err("APP_SERVER_UNAVAILABLE: Codex app-server closed before initialize response".into());
+    }
+    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "method": "initialized" }));
+
+    // 2. Start or resume Codex thread
+    let resuming = !thread.cli_session.is_empty();
+    let mut thread_params = serde_json::Map::new();
+    thread_params.insert("cwd".into(), json!(project.path));
+    thread_params.insert("sandbox".into(), json!(sandbox));
+    thread_params.insert("approvalPolicy".into(), json!(approval_policy));
+    thread_params.insert("approvalsReviewer".into(), json!("user"));
+    if !model.is_empty() && model != "default" {
+        thread_params.insert("model".into(), json!(model));
+    }
+    if resuming {
+        thread_params.insert("threadId".into(), json!(thread.cli_session));
+    }
+    let start_method = if resuming { "thread/resume" } else { "thread/start" };
+    write_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": start_method, "params": Value::Object(thread_params.clone()) }),
+    )?;
+
+    let mut codex_tid = String::new();
+    let mut waiting_id: i64 = 2;
+    loop {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&line_buf);
+        let t = text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(t) else { continue };
+        if v.get("id").and_then(|x| x.as_i64()) == Some(waiting_id) {
+            if let Some(err) = v.get("error") {
+                if resuming && waiting_id == 2 {
+                    // Stale Codex session id: transparently start a fresh Codex thread.
+                    thread_params.remove("threadId");
+                    waiting_id = 3;
+                    write_rpc_line(
+                        &mut stdin,
+                        &json!({ "jsonrpc": "2.0", "id": 3, "method": "thread/start", "params": Value::Object(thread_params.clone()) }),
+                    )?;
+                    continue;
+                }
+                let msg = err.get("message").and_then(|x| x.as_str()).unwrap_or("Codex thread start failed");
+                kill_tree(child.id());
+                let _ = child.wait();
+                return Err(msg.to_string());
+            }
+            codex_tid = v
+                .pointer("/result/thread/id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(m) = v.pointer("/result/model").and_then(|x| x.as_str()).filter(|x| !x.is_empty()) {
+                sink.out.model = Some(m.to_string());
+            }
+            break;
+        }
+    }
+    if codex_tid.is_empty() {
+        kill_tree(child.id());
+        let _ = child.wait();
+        return Err("Codex app-server did not return a thread id.".into());
+    }
+    sink.out.session = Some(codex_tid.clone());
+
+    // 3. Start turn
+    let mut input_items: Vec<Value> = vec![json!({ "type": "text", "text": prompt })];
+    for att in attachments {
+        if s(att, "kind") == "image" {
+            let p = s(att, "path");
+            if !p.is_empty() && Path::new(&p).is_file() {
+                input_items.push(json!({ "type": "localImage", "path": p }));
+            }
+        }
+    }
+    let mut turn_params = serde_json::Map::new();
+    turn_params.insert("threadId".into(), json!(codex_tid));
+    turn_params.insert("input".into(), Value::Array(input_items));
+    turn_params.insert("cwd".into(), json!(project.path));
+    turn_params.insert("approvalPolicy".into(), json!(approval_policy));
+    turn_params.insert("approvalsReviewer".into(), json!("user"));
+    if !model.is_empty() && model != "default" {
+        turn_params.insert("model".into(), json!(model));
+    }
+    if let Some(eff) = codex_effort {
+        turn_params.insert("effort".into(), json!(eff));
+    }
+    if effort != "none" {
+        turn_params.insert("summary".into(), json!("detailed"));
+    }
+    write_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "turn/start", "params": Value::Object(turn_params) }),
+    )?;
+
+    // 4. Stream events & handle interactive server approval requests until `turn/completed`.
+    let turn = sink.turn;
+    let mut tool_calls = 0i64;
+    let mut seen_len: HashMap<String, usize> = HashMap::new();
+    let mut done_turn = false;
+
+    while !done_turn {
+        if live.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&line_buf);
+        let t = text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(t) else {
+            if stray.len() < 4000 {
+                stray.push_str(t);
+                stray.push('\n');
+            }
+            continue;
+        };
+
+        // Check response to `turn/start` (id: 4) for immediate errors
+        if v.get("id").and_then(|x| x.as_i64()) == Some(4) && v.get("method").is_none() {
+            if let Some(err) = v.get("error") {
+                sink.out.saw_result = true;
+                sink.out.ok = false;
+                sink.out.error = Some(err.get("message").and_then(|x| x.as_str()).unwrap_or("Codex turn/start failed").to_string());
+                break;
+            }
+            continue;
+        }
+
+        let method = s(&v, "method");
+        if method.is_empty() {
+            continue;
+        }
+        let params = v.get("params").unwrap_or(&Value::Null);
+
+        // --- Server Request (has both `method` and `id`) -> Interactive Approval! ---
+        if let Some(req_id) = v.get("id").cloned() {
+            match method {
+                "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                    let raw_cmd = codex_command_string(&params["command"]);
+                    let clean_cmd = clean_shell(&raw_cmd);
+                    let cwd_s = s(params, "cwd");
+                    let cwd_eff = if cwd_s.is_empty() { project.path.as_str() } else { cwd_s };
+                    let reason_s = s(params, "reason");
+                    // Enforce Keystone deterministic guardrails even on Codex commands!
+                    let guardrail_err = guardrails::check_bash_command(&clean_cmd, Some(Path::new(cwd_eff)), &bundle.policy).err();
+                    let codex_dec = if let Some(block_msg) = guardrail_err {
+                        sink.status(&block_msg);
+                        json!("decline")
+                    } else {
+                        let dec = crate::approvals::check_or_prompt(
+                            sink.eng,
+                            &thread.id,
+                            &project.id,
+                            "codex",
+                            &thread.mode,
+                            "command",
+                            "Bash",
+                            &clean_cmd,
+                            cwd_eff,
+                            reason_s,
+                            params.clone(),
+                            true,
+                            Some(&live.cancelled),
+                        );
+                        match dec.action.as_str() {
+                            "allow_prefix" => {
+                                if let Some(prop) = params.get("proposedExecpolicyAmendment").and_then(|x| x.as_array()).filter(|a| !a.is_empty()) {
+                                    json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": prop } })
+                                } else {
+                                    json!("accept")
+                                }
+                            }
+                            "allow_thread" => json!("acceptForSession"),
+                            "allow_once" => json!("accept"),
+                            "cancel" => json!("cancel"),
+                            _ => json!("decline"),
+                        }
+                    };
+                    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": codex_dec } }));
+                }
+                "item/fileChange/requestApproval" | "applyPatchApproval" => {
+                    let reason_s = s(params, "reason");
+                    let dec = crate::approvals::check_or_prompt(
+                        sink.eng,
+                        &thread.id,
+                        &project.id,
+                        "codex",
+                        &thread.mode,
+                        "file_change",
+                        "file_change",
+                        "",
+                        &project.path,
+                        reason_s,
+                        params.clone(),
+                        true,
+                        Some(&live.cancelled),
+                    );
+                    let codex_dec = match dec.action.as_str() {
+                        "allow_thread" => "acceptForSession",
+                        "allow_once" | "allow_prefix" => "accept",
+                        "cancel" => "cancel",
+                        _ => "decline",
+                    };
+                    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "decision": codex_dec } }));
+                }
+                "item/permissions/requestApproval" => {
+                    let reason_s = s(params, "reason");
+                    let cwd_s = s(params, "cwd");
+                    let dec = crate::approvals::check_or_prompt(
+                        sink.eng,
+                        &thread.id,
+                        &project.id,
+                        "codex",
+                        &thread.mode,
+                        "permissions",
+                        "permissions",
+                        "",
+                        if cwd_s.is_empty() { &project.path } else { cwd_s },
+                        reason_s,
+                        params.clone(),
+                        true,
+                        Some(&live.cancelled),
+                    );
+                    let res_body = if dec.is_allowed() {
+                        json!({
+                            "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                            "scope": if dec.action == "allow_thread" { "session" } else { "turn" }
+                        })
+                    } else {
+                        json!({ "permissions": {} })
+                    };
+                    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": res_body }));
+                }
+                "item/tool/requestUserInput" => {
+                    let dec = crate::approvals::check_or_prompt(
+                        sink.eng,
+                        &thread.id,
+                        &project.id,
+                        "codex",
+                        &thread.mode,
+                        "user_input",
+                        "request_user_input",
+                        "",
+                        &project.path,
+                        "Codex needs your answer to continue.",
+                        params.clone(),
+                        false,
+                        Some(&live.cancelled),
+                    );
+                    let mut ans_map = serde_json::Map::new();
+                    if let Some(obj) = dec.answers.as_object() {
+                        for (k, val) in obj {
+                            let arr: Vec<Value> = if let Some(a) = val.as_array() {
+                                a.clone()
+                            } else if let Some(st) = val.as_str() {
+                                vec![json!(st)]
+                            } else {
+                                vec![]
+                            };
+                            ans_map.insert(k.clone(), json!({ "answers": arr }));
+                        }
+                    }
+                    let _ = write_rpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": req_id, "result": { "answers": Value::Object(ans_map) } }));
+                }
+                _ => {
+                    let _ = write_rpc_line(
+                        &mut stdin,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32601, "message": format!("Unsupported server request: {}", method) } }),
+                    );
+                }
+            }
+            continue;
+        }
+
+        // --- Server Notifications ---
+        match method {
+            "turn/started" => {
+                sink.phase("Thinking", "");
+            }
+            "item/agentMessage/delta" => {
+                let id = format!("{}:{}", turn, s(params, "itemId"));
+                let chunk = s(params, "delta");
+                if !chunk.is_empty() {
+                    sink.delta(&id, "text", chunk);
+                }
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let id = format!("{}:r{}", turn, s(params, "itemId"));
+                let chunk = s(params, "delta");
+                if !chunk.is_empty() {
+                    sink.delta(&id, "thinking", chunk);
+                }
+            }
+            "item/started" | "item/completed" => {
+                let done = method == "item/completed";
+                let it = &params["item"];
+                let raw_id = s(it, "id");
+                let id = format!("{}:{}", turn, raw_id);
+                match s(it, "type") {
+                    "agentMessage" | "agent_message" => {
+                        let txt = s(it, "text");
+                        if done && !txt.is_empty() {
+                            seen_len.remove(&id);
+                            sink.text(&id, txt);
+                        }
+                    }
+                    "reasoning" => {
+                        let mut parts: Vec<String> = vec![];
+                        if let Some(arr) = it.get("summary").and_then(|x| x.as_array()) {
+                            for p in arr {
+                                if let Some(st) = p.as_str() {
+                                    if !st.trim().is_empty() {
+                                        parts.push(st.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if parts.is_empty() {
+                            if let Some(arr) = it.get("content").and_then(|x| x.as_array()) {
+                                for p in arr {
+                                    if let Some(st) = p.as_str() {
+                                        if !st.trim().is_empty() {
+                                            parts.push(st.trim().to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let txt = parts.join("\n\n");
+                        let rid = format!("{}:r{}", turn, raw_id);
+                        if done && !txt.is_empty() {
+                            sink.thinking(&rid, &txt);
+                        } else if !done {
+                            sink.phase("Thinking", "");
+                        }
+                    }
+                    "commandExecution" | "command_execution" => {
+                        let cmd_clean = clean_shell(&codex_command_string(&it["command"]));
+                        if !done {
+                            if !sink.tools.contains_key(&id) {
+                                tool_calls += 1;
+                                sink.phase("Running shell", &cmd_clean);
+                                sink.tool_start(&id, "shell", &cmd_clean, None, false);
+                            }
+                        } else {
+                            if !sink.tools.contains_key(&id) {
+                                tool_calls += 1;
+                                sink.tool_start(&id, "shell", &cmd_clean, None, false);
+                            }
+                            let ok = it.get("exitCode").or_else(|| it.get("exit_code")).and_then(|x| x.as_i64()).unwrap_or(1) == 0
+                                && s(it, "status") != "declined"
+                                && s(it, "status") != "failed";
+                            let out = {
+                                let a = s(it, "aggregatedOutput");
+                                if !a.is_empty() { a } else { s(it, "aggregated_output") }
+                            };
+                            sink.tool_end(&id, ok, out);
+                        }
+                    }
+                    "fileChange" | "file_change" => {
+                        if done {
+                            let mut paths = vec![];
+                            if let Some(ch) = it.get("changes").and_then(|x| x.as_array()) {
+                                for c in ch {
+                                    let kind = codex_file_change_kind(c);
+                                    let path = s(c, "path");
+                                    paths.push(format!("{} {}", kind, path));
+                                    if kind != "delete" && !path.is_empty() {
+                                        sink.edited_files.push(path.to_string());
+                                    }
+                                }
+                            }
+                            tool_calls += 1;
+                            sink.tool_start(&id, "edit", &paths.join(", "), None, false);
+                            sink.tool_end(&id, !matches!(s(it, "status"), "failed" | "declined"), &paths.join("\n"));
+                        }
+                    }
+                    "mcpToolCall" | "mcp_tool_call" => {
+                        let name = format!("{}.{}", s(it, "server"), s(it, "tool"));
+                        if !sink.tools.contains_key(&id) {
+                            tool_calls += 1;
+                            sink.tool_start(&id, &name, &it.get("arguments").map(tool_summary).unwrap_or_default(), None, false);
+                        }
+                        if done {
+                            let out = it.get("result").map(|r| r.to_string()).unwrap_or_else(|| it.get("error").map(|e| e.to_string()).unwrap_or_default());
+                            sink.tool_end(&id, s(it, "status") != "failed", &out);
+                        }
+                    }
+                    "webSearch" | "web_search" => {
+                        if done {
+                            tool_calls += 1;
+                            sink.tool_start(&id, "web_search", s(it, "query"), None, false);
+                            sink.tool_end(&id, true, "");
+                        }
+                    }
+                    "plan" => {
+                        if done && !s(it, "text").is_empty() {
+                            sink.tool_start(&id, "plan", "Plan updated", None, false);
+                            sink.tool_end(&id, true, s(it, "text"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                let tu = &params["tokenUsage"];
+                let last = &tu["last"];
+                if last.is_object() {
+                    let cached = n(last, "cachedInputTokens");
+                    let cw = n(last, "cacheWriteInputTokens");
+                    let inp = (n(last, "inputTokens") - cached - cw).max(0);
+                    let out_t = n(last, "outputTokens");
+                    sink.out.usage = Usage {
+                        input: inp,
+                        cache_read: cached,
+                        cache_write: cw,
+                        output: out_t,
+                    };
+                    sink.out.ctx_tokens = n(last, "inputTokens") + out_t;
+                }
+                let win = n(tu, "modelContextWindow");
+                if win > 0 {
+                    sink.out.ctx_window = win;
+                }
+            }
+            "account/rateLimits/updated" => {
+                if let Some(rl) = params.get("rateLimits").filter(|x| x.is_object()) {
+                    let _ = sink.eng.store.set_setting("limits.codex", &json!({ "at": now_ms(), "info": rl }).to_string());
+                }
+            }
+            "error" => {
+                let msg = s(params, "message");
+                if !msg.is_empty() && !params.get("willRetry").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    sink.error(msg);
+                }
+            }
+            "turn/completed" => {
+                done_turn = true;
+                sink.out.saw_result = true;
+                let st = s(&params["turn"], "status");
+                sink.out.ok = st == "completed";
+                if st != "completed" {
+                    let err_msg = s(&params["turn"]["error"], "message");
+                    if !err_msg.is_empty() {
+                        sink.out.error = Some(err_msg.to_string());
+                    } else if st == "interrupted" {
+                        sink.out.error = Some("Stopped.".into());
+                    } else {
+                        sink.out.error = Some(format!("Codex turn ended with status '{}'", st));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    drop(stdin);
+    kill_tree(child.id());
+    let _ = child.kill();
+    let status = child.wait().ok();
+    *lock(&live.pid) = None;
+    let stderr_all = err_thread.join().unwrap_or_default();
+    let mut ts = stderr_all.len().saturating_sub(2500);
+    while ts < stderr_all.len() && !stderr_all.is_char_boundary(ts) {
+        ts += 1;
+    }
+
+    sink.out.requests = tool_calls + 1;
+    if sink.out.model.is_none() {
+        sink.out.model = Some(model.to_string());
+    }
+    if sink.out.ctx_tokens == 0 {
+        if let Some((ctx, window, limits)) = codex_context(&codex_tid) {
+            sink.out.ctx_tokens = ctx;
+            sink.out.ctx_window = window;
+            if let Some(l) = limits {
+                let _ = sink.eng.store.set_setting("limits.codex", &json!({ "at": now_ms(), "info": l }).to_string());
+            }
+        }
+    }
+
+    Ok(ProcResult {
+        exit_ok: sink.out.ok || status.map(|s| s.success()).unwrap_or(false),
+        stderr_tail: stderr_all[ts..].trim().to_string(),
+        stray,
+    })
+}
+
+fn run_codex_exec(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, model: &str, effort: &str, prompt: &str, bundle: &RuntimeBundle, attachments: &[Value]) -> Result<ProcResult, String> {
+    let (program, pre) = resolve_program(&seat.path);
+    let mut cmd = command(&program);
+    cmd.args(pre);
+    let sandbox = match crate::approvals::normalize_mode(&thread.mode) {
         "plan" => "read-only",
-        "full" => "danger-full-access",
+        "turbo" => "danger-full-access",
         _ => "workspace-write",
     };
     cmd.arg("exec");
@@ -1136,11 +1835,14 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
     if !model.is_empty() && model != "default" {
         cmd.args(["-m", model]);
     }
-    match thread.mode.as_str() {
+    match crate::approvals::normalize_mode(&thread.mode) {
         "plan" => {
             cmd.args(["--approval-mode", "plan"]);
         }
-        "full" => {
+        "review" => {
+            cmd.args(["--approval-mode", "default"]);
+        }
+        "turbo" => {
             cmd.args(["--approval-mode", "yolo"]);
         }
         _ => {
@@ -1298,12 +2000,12 @@ fn antigravity_args(mode: &str, model: &str, effort: &str, session: &str, prompt
         a.push("--effort".into());
         a.push(effort.to_string());
     }
-    match mode {
+    match crate::approvals::normalize_mode(mode) {
         "plan" => {
             a.push("--mode".into());
             a.push("plan".into());
         }
-        "full" => {
+        "turbo" => {
             a.push("--dangerously-skip-permissions".into());
         }
         _ => {
@@ -1631,10 +2333,10 @@ fn copilot_args(mode: &str, model: &str, effort: &str, session: &str, resuming: 
     if let Some(eff) = cop_effort {
         a.push(format!("--effort={}", eff));
     }
-    match mode {
+    match crate::approvals::normalize_mode(mode) {
         // Read-only: deny rules win over every allow rule in this CLI.
         "plan" => a.extend(["--deny-tool=write".into(), "--deny-tool=shell".into()]),
-        "full" => a.push("--allow-all".into()),
+        "turbo" => a.push("--allow-all".into()),
         // Edits and commands inside the project folder, without prompts.
         _ => a.extend(["--allow-tool=write".into(), "--allow-tool=shell".into(), "--allow-tool=keystone".into()]),
     }
@@ -2054,6 +2756,12 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
     if user_text.is_empty() && attachments.is_empty() {
         return Err("Write a message or attach a file first.".into());
     }
+    let slash_exp = if handoff {
+        None
+    } else {
+        let proj_opt = if project.id.is_empty() { None } else { Some(&project) };
+        crate::slash::expand_for_send(&eng.data_dir, &eng.store, proj_opt, &user_text)
+    };
     let live = eng.hub.live(&eng.store, thread_id);
     if live.running.swap(true, Ordering::SeqCst) {
         return Err("This thread is still working. Stop it or wait for it to finish.".into());
@@ -2074,7 +2782,16 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
         let m = if thread.last_model.is_empty() { tiering::model_for(&eng.store, &seat, "standard").unwrap_or_default() } else { thread.last_model.clone() };
         (m, "low".to_string(), None)
     } else if thread.model == "auto" || thread.model.is_empty() {
-        let r = tiering::route(&eng.store, &seat, &user_text, &thread.last_model, thread.ctx_tokens);
+        let mut r = tiering::route(&eng.store, &seat, &user_text, &thread.last_model, thread.ctx_tokens);
+        if let Some(forced) = slash_exp.as_ref().and_then(|e| e.force_tier) {
+            if let Some(fm) = tiering::model_for(&eng.store, &seat, forced) {
+                r.tier = forced.to_string();
+                r.model = fm;
+                r.effort = tiering::effort_for(&eng.store, &seat, forced);
+                r.held = false;
+                r.reasons.insert(0, format!("{} workflow", slash_exp.as_ref().unwrap().badge));
+            }
+        }
         (r.model.clone(), r.effort.clone(), Some(r))
     } else {
         let eff = tiering::normalize_effort(&thread.effort);
@@ -2140,7 +2857,11 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
             prompt.push_str("\n</attached-files>\n\n");
         }
     }
-    prompt.push_str(&user_text);
+    if let Some(ref exp) = slash_exp {
+        prompt.push_str(&exp.prompt);
+    } else {
+        prompt.push_str(&user_text);
+    }
 
     if first_turn && thread.title.is_empty() {
         let line = user_text
@@ -2176,6 +2897,9 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
     }
     if let Some(r) = &route {
         ev["route"] = json!({ "tier": r.tier, "model": r.model, "effort": r.effort, "reasons": r.reasons, "held": r.held, "note": r.note });
+    }
+    if let Some(ref exp) = slash_exp {
+        ev["slash"] = json!(exp.badge);
     }
     let turn_seq = live.emit(&eng.store, thread_id, "user", ev, true);
 
@@ -2318,6 +3042,8 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
             end["cost_usd"] = json!(c);
         }
         live.emit(&eng2.store, &tid, "turn_end", end, true);
+        let hook_root = if project.id.is_empty() { None } else { Some(Path::new(project.path.as_str())) };
+        guardrails::run_after_turn_hooks(&eng2.data_dir, hook_root, &tid, out.ok, &sink.edited_files);
 
         if handoff && out.ok && !out.final_text.trim().is_empty() {
             let title = format!("{} (continued)", t.title.trim_end_matches(" (continued)"));
@@ -2468,9 +3194,11 @@ pub fn fork_thread(eng: &Engine, thread_id: &str, up_to_seq: i64, include_turn: 
 pub fn cancel(eng: &Engine, thread_id: &str) -> bool {
     let live = eng.hub.live(&eng.store, thread_id);
     if !live.running.load(Ordering::SeqCst) {
+        eng.approvals.cancel_for_thread(eng, thread_id);
         return false;
     }
     live.cancelled.store(true, Ordering::SeqCst);
+    eng.approvals.cancel_for_thread(eng, thread_id);
     if let Some(pid) = *lock(&live.pid) {
         kill_tree(pid);
     }
@@ -2522,19 +3250,122 @@ pub fn run_oneshot_text(eng: &Arc<Engine>, seat: &Seat, model: &str, project_pat
         "claude" => run_claude(&mut sink, seat, &thread, &project, model, "low", prompt, &bundle).map(|_| ()),
         "codex" => run_codex(&mut sink, seat, &thread, &project, model, "low", prompt, &bundle, &[]).map(|_| ()),
         "gemini" => run_gemini(&mut sink, seat, &thread, &project, model, prompt, &bundle).map(|_| ()),
+        "antigravity" => run_antigravity(&mut sink, seat, &thread, &project, model, "low", prompt, &bundle).map(|_| ()),
         "copilot" => run_copilot(&mut sink, seat, &thread, &project, model, "low", prompt, &bundle).map(|_| ()),
         "openrouter" => run_openrouter(&mut sink, &thread, &project, model, "low", prompt, &bundle, &[]),
         "ollama" => run_ollama(&mut sink, &thread, model, prompt, &bundle, &[]),
-        other => Err(format!("Reflection does not support seat '{}'", other)),
+        other => Err(format!("One-shot completion does not support seat '{}'", other)),
     };
     res?;
     if !sink.out.ok {
-        return Err(sink.out.error.unwrap_or_else(|| "Reflection call returned no output".into()));
+        return Err(sink.out.error.unwrap_or_else(|| "Completion call returned no output".into()));
     }
     if sink.out.final_text.trim().is_empty() {
-        return Err("Reflection call returned empty text".into());
+        return Err("Completion call returned empty text".into());
     }
     Ok(sink.out.final_text)
+}
+
+/// Answer an ephemeral `/btw` side-question without modifying files, blocking an active turn,
+/// touching `cli_session`, or polluting the thread's context window.
+pub fn run_btw(
+    eng: &Arc<Engine>,
+    thread_id: Option<&str>,
+    project_id: Option<&str>,
+    seat_override: Option<&str>,
+    question: &str,
+) -> Result<Value, String> {
+    let q = question.trim();
+    if q.is_empty() {
+        return Err("Ask a question after /btw (e.g. /btw what port does Vite run on?).".into());
+    }
+    let started = Instant::now();
+    let thread = thread_id.filter(|s| !s.is_empty()).and_then(|id| eng.store.get_thread(id));
+    let eff_pid = thread
+        .as_ref()
+        .map(|t| t.project_id.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| project_id.map(str::to_string).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let proj_path = if let Some(ref t) = thread {
+        if !t.worktree_path.is_empty() && Path::new(&t.worktree_path).is_dir() {
+            t.worktree_path.clone()
+        } else if !eff_pid.is_empty() {
+            eng.store.get_project(&eff_pid).map(|p| p.path).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else if !eff_pid.is_empty() {
+        eng.store.get_project(&eff_pid).map(|p| p.path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let wanted_seat = seat_override
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| thread.as_ref().map(|t| t.seat.clone()).filter(|s| !s.is_empty()));
+    let seats = eng.seats(false);
+    let seat = wanted_seat
+        .as_deref()
+        .and_then(|id| seats.iter().find(|s| s.id == id && s.installed && s.kind != "tool"))
+        .or_else(|| seats.iter().find(|s| s.installed && s.kind == "agent"))
+        .or_else(|| seats.iter().find(|s| s.installed && s.kind != "tool"))
+        .cloned()
+        .ok_or("No installed agent seat available to answer /btw.")?;
+
+    let model = if seat.kind == "chat" {
+        seat.models.first().map(|m| m.id.clone()).unwrap_or_default()
+    } else {
+        tiering::model_for(&eng.store, &seat, "light")
+            .or_else(|| tiering::model_for(&eng.store, &seat, "standard"))
+            .unwrap_or_else(|| "auto".into())
+    };
+
+    // Build a bounded digest of the thread's recent turns so /btw has context without mutating the thread.
+    let mut ctx_digest = String::new();
+    if let Some(ref t) = thread {
+        let mut pairs: Vec<String> = vec![];
+        for ev in eng.store.events_after(&t.id, 0) {
+            match ev.kind.as_str() {
+                "user" => {
+                    let txt = ev.data.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    if !txt.is_empty() {
+                        pairs.push(format!("User: {}", truncate(txt, 500)));
+                    }
+                }
+                "text" => {
+                    let txt = ev.data.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    if !txt.is_empty() {
+                        pairs.push(format!("Assistant: {}", truncate(txt, 700)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let recent: Vec<String> = pairs.into_iter().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+        if !recent.is_empty() {
+            ctx_digest = format!(
+                "<thread-context note=\"Recent turns from the active thread for background only. This is a read-only /btw side-question and will NOT be appended to the main thread.\">\n{}\n</thread-context>\n\n",
+                truncate(&recent.join("\n\n"), 3600)
+            );
+        }
+    }
+
+    let prompt = format!(
+        "{}You are answering a quick `/btw` side-question in read-only mode. Give a concise, direct, accurate answer grounded in the thread context and workspace if needed. Do NOT edit files or run destructive commands.\n\nSide question: {}",
+        ctx_digest, q
+    );
+
+    let answer = run_oneshot_text(eng, &seat, &model, &proj_path, &prompt)?;
+    Ok(json!({
+        "question": q,
+        "answer": answer,
+        "seat": seat.id,
+        "seat_name": seat.name,
+        "model": model,
+        "duration_ms": started.elapsed().as_millis() as i64,
+    }))
 }
 
 #[cfg(test)]

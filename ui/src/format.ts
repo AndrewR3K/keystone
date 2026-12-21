@@ -45,4 +45,11 @@ export function shortModel(m: string | undefined | null): string {
 }
 
 export const TIER_LABEL: Record<string, string> = { light: 'Light', standard: 'Standard', deep: 'Deep' }
-export const MODE_LABEL: Record<string, string> = { plan: 'Plan only', edit: 'Edit files', full: 'Full access' }
+export const MODE_LABEL: Record<string, string> = {
+  plan: 'Plan only',
+  review: 'Request Review',
+  auto: 'Auto',
+  turbo: 'Turbo',
+  edit: 'Auto',
+  full: 'Turbo',
+}

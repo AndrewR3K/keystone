@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, qs } from '../api'
-import { state, project, projectById, usableSeats, seatById, selectProject, selectThread, startNewChat, pinProject, loadThreads, patchThread, hiddenThreads, reveal, go, openSettings, setting, saveSettings, EFFORT_LABEL, EFFORT_HINT, seatSupportsEffort, effortLevelsForSeat, type Project, type Thread } from '../store'
+import { state, project, projectById, usableSeats, seatById, selectProject, selectThread, startNewChat, pinProject, loadThreads, patchThread, hiddenThreads, reveal, go, openSettings, setting, saveSettings, EFFORT_LABEL, EFFORT_HINT, seatSupportsEffort, effortLevelsForSeat, PERMISSION_MODES, normalizePermissionMode, resolveApproval, type ApprovalRequest, type PermissionMode, type Project, type Thread } from '../store'
 import { toast, undoable, confirm, openMenu, copyText, act, onAct, overlays, openProjectPicker, kbd, panels, setCodeChat, toggleWsChanges, toggleWsSide, formatCodeRef, type CodeContextClip, type MenuItem } from '../ui'
 import { activeTab } from '../editor'
 import { tokens, money, duration, ago, shortModel, TIER_LABEL, MODE_LABEL } from '../format'
@@ -32,6 +32,8 @@ import FileIcon from '../components/FileIcon.vue'
 import Markdown from '../components/Markdown.vue'
 import BudgetMeter from '../components/BudgetMeter.vue'
 import KeystoneMark from '../components/KeystoneMark.vue'
+import Modal from '../components/Modal.vue'
+import DesignSystemEditor from '../components/DesignSystemEditor.vue'
 
 const props = defineProps<{ docked?: boolean }>()
 
@@ -249,6 +251,20 @@ function apply(events: any[], fresh: boolean) {
       case 'queue':
         queued.value = Array.isArray(d.items) ? d.items : []
         break
+      case 'approval_request': {
+        const req = d as ApprovalRequest
+        if (req?.id && !pendingApprovals.value.some((a) => a.id === req.id)) {
+          pendingApprovals.value = [...pendingApprovals.value, req]
+        }
+        break
+      }
+      case 'approval_resolved': {
+        const rid = String(d.id || '')
+        if (rid) {
+          pendingApprovals.value = pendingApprovals.value.filter((a) => a.id !== rid)
+        }
+        break
+      }
       default:
         items.value.push(reactive({ kind: ev.kind, seq: ev.seq, ts: ev.ts, fresh, ...d }) as Item)
         if (fresh && (ev.kind === 'status' || ev.kind === 'error') && d.text) {
@@ -294,6 +310,9 @@ async function openThread(id: string) {
   atBottom.value = true
   stopping.value = false
   livePhase.value = null
+  pendingApprovals.value = []
+  apprDenyNote.value = ''
+  apprShowDenyNote.value = false
   loadingThread.value = !!id
   if (!id) return
   const mine = new AbortController()
@@ -314,6 +333,7 @@ async function openThread(id: string) {
       }
       thread.value = r.thread
       if (Array.isArray(r.queue)) queued.value = r.queue
+      if (Array.isArray(r.approvals)) pendingApprovals.value = r.approvals
       patchThread(r.thread)
       apply(r.events, !first)
       if (first) {
@@ -452,8 +472,68 @@ const draft = reactive({
   seat: localStorage.getItem('ks.seat') || '',
   model: localStorage.getItem('ks.model') || 'auto',
   effort: localStorage.getItem('ks.effort') || '',
-  mode: localStorage.getItem('ks.mode') || 'edit',
+  mode: localStorage.getItem('ks.mode') ? normalizePermissionMode(localStorage.getItem('ks.mode')) : ('' as string),
 })
+// Interactive pending approval requests for the active thread.
+const pendingApprovals = ref<ApprovalRequest[]>([])
+const activeApproval = computed<ApprovalRequest | null>(() => pendingApprovals.value[0] || null)
+const apprBusy = ref(false)
+const apprShowDenyNote = ref(false)
+const apprDenyNote = ref('')
+const apprAnswers = reactive<Record<string, string>>({})
+const permPopoverOpen = ref(false)
+
+function closePermPopoverOnOutside(e: MouseEvent) {
+  if (!permPopoverOpen.value) return
+  const el = e.target as HTMLElement | null
+  if (!el?.closest('.perm-wrap')) permPopoverOpen.value = false
+}
+onMounted(() => window.addEventListener('pointerdown', closePermPopoverOnOutside))
+onBeforeUnmount(() => window.removeEventListener('pointerdown', closePermPopoverOnOutside))
+
+async function answerApproval(action: 'allow_once' | 'allow_prefix' | 'allow_thread' | 'deny' | 'cancel', scope: 'global' | 'project' = 'global') {
+  const req = activeApproval.value
+  if (!req || apprBusy.value) return
+  apprBusy.value = true
+  try {
+    const answers: Record<string, string> = {}
+    if (req.kind === 'user_input' && Array.isArray(req.details?.questions)) {
+      for (const q of req.details.questions) {
+        answers[q.id] = apprAnswers[q.id] || q.options?.[0]?.label || ''
+      }
+    }
+    await resolveApproval(req.id, {
+      action,
+      pattern: action === 'allow_prefix' ? req.command_prefix || req.tool_name : '',
+      scope,
+      reason: action === 'deny' ? apprDenyNote.value.trim() : '',
+      answers: req.kind === 'user_input' ? answers : undefined,
+    })
+    pendingApprovals.value = pendingApprovals.value.filter((a) => a.id !== req.id)
+    apprDenyNote.value = ''
+    apprShowDenyNote.value = false
+    for (const k of Object.keys(apprAnswers)) delete apprAnswers[k]
+    if (action === 'allow_prefix') {
+      const pat = req.command_prefix || req.tool_name
+      toast(pat ? `Always allowing "${pat}"` : 'Allow rule saved', 'success', { duration: 2200 })
+    } else if (action === 'allow_thread') {
+      toast('Approved remaining actions for this thread', 'success', { duration: 2000 })
+    }
+  } catch (e: any) {
+    toast(e?.message || 'Could not resolve approval', 'error')
+  } finally {
+    apprBusy.value = false
+  }
+}
+
+function approvalFileSummary(req: ApprovalRequest): string[] {
+  const ch = req.details?.fileChanges
+  if (ch && typeof ch === 'object') return Object.keys(ch).slice(0, 8)
+  if (req.details?.tool_input?.file_path) return [String(req.details.tool_input.file_path)]
+  if (req.details?.tool_input?.path) return [String(req.details.tool_input.path)]
+  if (req.details?.grantRoot) return [String(req.details.grantRoot)]
+  return []
+}
 const text = ref('')
 const sending = ref(false)
 const input = ref<HTMLTextAreaElement | null>(null)
@@ -600,7 +680,8 @@ const seatId = computed(() => thread.value?.seat || draft.seat || usableSeats.va
 const seat = computed(() => seatById(seatId.value))
 const model = computed(() => thread.value?.model || draft.model)
 const effort = computed(() => (thread.value ? (thread.value.effort ?? '') : draft.effort))
-const mode = computed(() => thread.value?.mode || draft.mode)
+const mode = computed<PermissionMode>(() => normalizePermissionMode(thread.value?.mode || draft.mode || state.permissions.default_mode))
+const modeMeta = computed(() => PERMISSION_MODES.find((m) => m.id === mode.value) || PERMISSION_MODES[1])
 const seatLocked = computed(() => running.value)
 const isAgent = computed(() => seat.value?.kind === 'agent')
 const isSmartTier = computed(() => isAgent.value && model.value === 'auto')
@@ -723,15 +804,15 @@ function effortMenu(e: MouseEvent) {
     { label: 'Configure Smart Tier effort…', icon: 'bolt', run: () => openSettings('models') },
   ])
 }
-const MODE_HINT: Record<string, string> = { plan: 'Reads and proposes', edit: 'Can change files', full: 'Runs anything, no prompts' }
-function modeMenu(e: MouseEvent) {
-  openMenu(e.currentTarget as HTMLElement, [
-    { heading: 'Permissions' },
-    ...Object.entries(MODE_LABEL).map(([id, label]): MenuItem => ({ label, hint: MODE_HINT[id], checked: mode.value === id, run: () => setMode(id) })),
-  ])
+function togglePermPopover() {
+  permPopoverOpen.value = !permPopoverOpen.value
+}
+async function pickPermissionMode(id: PermissionMode) {
+  permPopoverOpen.value = false
+  await setMode(id)
 }
 
-// Default skills & reviewers enabled for the active project (repo skills override built-ins).
+// Default skills, slash commands & editable Style System for the active project.
 interface SkillEntry {
   id: string
   title: string
@@ -740,7 +821,36 @@ interface SkillEntry {
   repo_override: string | null
   quick_prompt: string | null
 }
+interface SlashCmd {
+  name: string
+  insert: string
+  args: string
+  category: string
+  description: string
+  icon: string
+  mode: string
+  aliases: string[]
+  source: string
+}
+interface BtwNote {
+  id: string
+  question: string
+  answer: string
+  loading: boolean
+  error: string
+  model: string
+  seatName: string
+  durationMs: number
+  collapsed: boolean
+}
 const activeSkills = ref<SkillEntry[]>([])
+const slashCommands = ref<SlashCmd[]>([])
+const hasDesignSystem = ref(false)
+const designModalOpen = ref(false)
+const slashDismissed = ref(false)
+const slashIndex = ref(0)
+const btwNotes = ref<BtwNote[]>([])
+
 const SKILL_ACTION_LABEL: Record<string, string> = {
   deslop: 'Deslop local diff',
   diff_reviewer: 'Review diff (read-only)',
@@ -748,36 +858,216 @@ const SKILL_ACTION_LABEL: Record<string, string> = {
   release_changelog: 'Write release changelog',
 }
 async function loadActiveSkills() {
-  if (!project.value) {
-    activeSkills.value = []
-    return
-  }
   try {
-    const r = await api.get('guardrails' + qs({ project: project.value.id }))
-    activeSkills.value = (r.items || []).filter((x: any) => x.kind === 'skill' && x.effective && x.quick_prompt)
+    const [g, sc] = await Promise.all([
+      project.value ? api.get('guardrails' + qs({ project: project.value.id })).catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
+      api.get('slash/commands' + qs({ project: project.value?.id || undefined })).catch(() => ({ commands: [] })),
+    ])
+    activeSkills.value = (g.items || []).filter((x: any) => x.kind === 'skill' && x.effective && x.quick_prompt)
+    slashCommands.value = sc.commands || []
+    hasDesignSystem.value = !!sc.has_design_system
   } catch {
     activeSkills.value = []
   }
 }
 watch(() => state.projectId, loadActiveSkills, { immediate: true })
-watch(() => state.view, (v) => v === 'workspace' && loadActiveSkills())
+watch(() => state.view, (v) => {
+  if (v === 'workspace') loadActiveSkills()
+  else designModalOpen.value = false
+})
+
+// Live `/` autocomplete right above the composer.
+const slashQuery = computed(() => {
+  const raw = text.value
+  if (!raw.startsWith('/') || raw.includes('\n')) return null
+  // Close autocomplete once the user moves past the command word (unless typing `/craft <sub>`).
+  const sp = raw.indexOf(' ')
+  if (sp >= 0) {
+    const first = raw.slice(0, sp).toLowerCase()
+    if (first === '/craft' || first === '/impeccable' || first === '/design') {
+      const rest = raw.slice(sp + 1)
+      if (!rest.includes(' ')) return raw.toLowerCase()
+    }
+    return null
+  }
+  return raw.toLowerCase()
+})
+
+const slashFiltered = computed<SlashCmd[]>(() => {
+  const q = slashQuery.value
+  if (q === null) return []
+  if (q === '/') return slashCommands.value
+  const needle = q.slice(1)
+  return slashCommands.value.filter((c) => {
+    const name = c.name.toLowerCase().replace(/^\//, '')
+    const hay = [name, ...c.aliases.map((a) => a.toLowerCase().replace(/^\//, '')), c.category.toLowerCase(), c.description.toLowerCase()].join(' ')
+    return hay.includes(needle)
+  })
+})
+
+const slashOpen = computed(() => !slashDismissed.value && slashQuery.value !== null && slashFiltered.value.length > 0)
+
+watch(text, () => {
+  slashDismissed.value = false
+  slashIndex.value = 0
+})
+
+async function runCraftLearnInstant() {
+  if (!project.value) {
+    toast('Choose a project workspace first to learn its Style System.', 'info')
+    return
+  }
+  toast(`Learning Style System from ${project.value.name}…`, 'info', { duration: 2000 })
+  try {
+    const r = await api.post('design-system/scan', { project_id: project.value.id, save: true })
+    hasDesignSystem.value = true
+    const cols = r.parsed?.colors?.length || 0
+    const comps = r.parsed?.components?.length || 0
+    toast(`Learned ${cols} colors & ${comps} components into ${r.path || 'DESIGN.md'}`, 'success', { duration: 2800 })
+    designModalOpen.value = true
+    void loadActiveSkills()
+  } catch (e: any) {
+    toast(e?.message || 'Could not scan project Style System', 'error')
+  }
+}
+
+async function runBtw(question: string) {
+  const q = question.trim()
+  if (!q) {
+    toast('Type a question after /btw (e.g. /btw what port does the server run on?)', 'info')
+    return
+  }
+  const id = 'btw_' + Date.now()
+  const note = reactive<BtwNote>({
+    id,
+    question: q,
+    answer: '',
+    loading: true,
+    error: '',
+    model: '',
+    seatName: seat.value?.name || '',
+    durationMs: 0,
+    collapsed: false,
+  })
+  btwNotes.value = [note, ...btwNotes.value].slice(0, 3)
+  try {
+    const r = state.threadId
+      ? await api.post(`threads/${state.threadId}/btw`, { question: q, seat: seatId.value })
+      : await api.post('btw', { project_id: project.value?.id || '', seat: seatId.value, question: q })
+    note.answer = r.answer || ''
+    note.model = r.model || ''
+    note.seatName = r.seat_name || note.seatName
+    note.durationMs = r.duration_ms || 0
+  } catch (e: any) {
+    note.error = e?.message || 'Could not answer /btw side question'
+  } finally {
+    note.loading = false
+  }
+}
+
+function dismissBtw(id: string) {
+  btwNotes.value = btwNotes.value.filter((b) => b.id !== id)
+}
+
+function insertBtwIntoComposer(b: BtwNote) {
+  const snippet = b.answer.trim()
+  if (!snippet) return
+  text.value = text.value ? `${text.value}\n\n${snippet}` : snippet
+  focusComposer()
+}
+
+function applySlashCommand(cmd: SlashCmd) {
+  slashDismissed.value = true
+  if (cmd.mode === 'craft_edit') {
+    text.value = ''
+    if (!project.value && !state.projects.length) {
+      toast('Add or open a project workspace first to edit its Style System.', 'info')
+      return
+    }
+    designModalOpen.value = true
+    return
+  }
+  if (cmd.mode === 'craft_learn') {
+    text.value = ''
+    void runCraftLearnInstant()
+    return
+  }
+  if (cmd.mode === 'action') {
+    text.value = ''
+    if (cmd.name === '/handoff') {
+      if (thread.value && !thread.value.running) void handoff(thread.value)
+      else toast('Open an idle thread first to create a handoff brief.', 'info')
+    } else if (cmd.name === '/memory') {
+      go('memory')
+    } else if (cmd.name === '/clear') {
+      newThread(project.value?.id || '')
+    }
+    return
+  }
+  text.value = cmd.insert
+  focusComposer()
+}
 
 function skillsMenu(e: MouseEvent) {
+  const customCmds = slashCommands.value.filter((c) => c.category === 'Custom Skills')
   const items: (MenuItem | false | null)[] = [
-    { heading: 'Skills & workflows' },
-    ...activeSkills.value.map(
-      (s): MenuItem => ({
-        label: SKILL_ACTION_LABEL[s.id] || s.title,
-        icon: s.id === 'diff_reviewer' ? 'diff' : 'sparkles',
-        hint: s.repo_override ? 'Repo skill' : 'Built-in',
-        run: () => {
-          if (s.quick_prompt) useStarter(s.quick_prompt)
-        },
-      }),
-    ),
-    !activeSkills.value.length && { label: 'All default skills are turned off', disabled: true, run: () => {} },
+    { heading: 'Workflows & slash commands' },
+    { label: '/btw · Quick side-question', icon: 'chats', hint: 'No context bloat', run: () => useStarter('/btw ') },
+    { label: '/goal · Autonomous Goal Mode', icon: 'bolt', hint: 'Deep + verify', run: () => useStarter('/goal ') },
+    { label: '/grill-me · Architecture interview', icon: 'brain', hint: 'Spec first', run: () => useStarter('/grill-me ') },
+    { label: '/learn · Persist lesson / setup', icon: 'memory', hint: 'Memory/Rule/Skill', run: () => useStarter('/learn ') },
+    { label: '/babysit · Keep PR merge-ready', icon: 'pr', hint: 'CI + comments', run: () => useStarter('/babysit') },
+    { label: '/schedule · Recurring background task', icon: 'schedule', hint: 'Scheduler', run: () => useStarter('/schedule 1h ') },
     { sep: true },
-    { label: 'Guardrails & skills settings', icon: 'shield', run: () => openSettings('guardrails') },
+    { heading: 'Keystone Craft (Style System)' },
+    {
+      label: 'Style System Studio (/craft edit)',
+      icon: 'palette',
+      hint: hasDesignSystem.value ? 'DESIGN.md' : 'Editable',
+      run: () => {
+        if (!project.value && !state.projects.length) toast('Add or open a project workspace first.', 'info')
+        else designModalOpen.value = true
+      },
+    },
+    { label: 'Learn Style System from code (/craft learn)', icon: 'refresh', hint: 'Auto-scan', run: () => void runCraftLearnInstant() },
+    { label: '/craft critique · UX & visual review', icon: 'palette', run: () => useStarter('/craft critique ') },
+    { label: '/craft polish · Pre-ship craft pass', icon: 'sparkles', run: () => useStarter('/craft polish ') },
+    { sep: true },
+    { heading: 'Create customizations' },
+    { label: '/create-skill · New Agent Skill', icon: 'sparkles', run: () => useStarter('/create-skill ') },
+    { label: '/create-rule · New path rule', icon: 'shield', run: () => useStarter('/create-rule ') },
+    { label: '/create-hook · New lifecycle hook', icon: 'terminal', run: () => useStarter('/create-hook ') },
+    { label: '/create-automation · New scheduled task', icon: 'schedule', run: () => useStarter('/create-automation ') },
+    { sep: true },
+    { heading: 'Code & release skills' },
+    ...activeSkills.value
+      .filter((s) => ['deslop', 'diff_reviewer', 'dev_testing_guide', 'release_changelog'].includes(s.id))
+      .map(
+        (s): MenuItem => ({
+          label: SKILL_ACTION_LABEL[s.id] || s.title,
+          icon: s.id === 'diff_reviewer' ? 'diff' : 'sparkles',
+          hint: s.repo_override ? 'Repo skill' : 'Built-in',
+          run: () => {
+            if (s.quick_prompt) useStarter(s.quick_prompt)
+          },
+        }),
+      ),
+    ...(customCmds.length
+      ? [
+          { sep: true } as MenuItem,
+          { heading: 'Custom skills' } as MenuItem,
+          ...customCmds.map(
+            (c): MenuItem => ({
+              label: c.name,
+              icon: 'sparkles',
+              hint: c.source,
+              run: () => useStarter(c.insert),
+            }),
+          ),
+        ]
+      : []),
+    { sep: true },
+    { label: 'Guardrails, Style System & hooks settings', icon: 'shield', run: () => openSettings('guardrails') },
   ]
   openMenu(e.currentTarget as HTMLElement, items)
 }
@@ -951,6 +1241,79 @@ async function send() {
   const clips = [...codeClips.value]
   const atts = [...attachments.value]
   if ((!rawBody && !atts.length && !clips.length) || sending.value) return
+  slashDismissed.value = true
+
+  // --- Client-handled instant slash commands (never block or pollute thread context!) ---
+  if (rawBody.startsWith('/')) {
+    const sp = rawBody.search(/\s/)
+    const cmdWord = (sp >= 0 ? rawBody.slice(0, sp) : rawBody).toLowerCase()
+    const restArgs = sp >= 0 ? rawBody.slice(sp + 1).trim() : ''
+
+    // /btw <question>: non-blocking read-only side-question (works even while the main agent is busy!)
+    if (cmdWord === '/btw') {
+      text.value = ''
+      void runBtw(restArgs)
+      return
+    }
+    // Instant local UI actions
+    if (cmdWord === '/handoff' || cmdWord === '/compact') {
+      text.value = ''
+      if (thread.value && !thread.value.running) void handoff(thread.value)
+      else toast('Open an idle thread to create a handoff brief.', 'info')
+      return
+    }
+    if (cmdWord === '/memory') {
+      text.value = ''
+      go('memory')
+      return
+    }
+    if (cmdWord === '/clear') {
+      text.value = ''
+      newThread(project.value?.id || '')
+      return
+    }
+    // /craft edit | /impeccable edit | /design edit -> visual Style System Studio
+    if ((cmdWord === '/craft' || cmdWord === '/impeccable' || cmdWord === '/design') && restArgs.toLowerCase() === 'edit') {
+      text.value = ''
+      if (!project.value && !state.projects.length) toast('Add or open a project workspace first to edit its Style System.', 'info')
+      else designModalOpen.value = true
+      return
+    }
+    // /craft learn (with no extra prompt) -> instant Rust codebase Style System scan + open Studio
+    if (
+      (cmdWord === '/craft' || cmdWord === '/impeccable' || cmdWord === '/design') &&
+      (restArgs.toLowerCase() === 'learn' || restArgs.toLowerCase() === 'scan')
+    ) {
+      text.value = ''
+      void runCraftLearnInstant()
+      return
+    }
+    // /schedule <cadence> <prompt> (or /loop) -> instant native scheduler registration when concrete cadence + prompt are given
+    if ((cmdWord === '/schedule' || cmdWord === '/loop') && restArgs) {
+      try {
+        const sr = await api.post('slash/schedule', {
+          args: restArgs,
+          project_id: project.value?.id || '',
+          seat: seatId.value,
+        })
+        if (sr.parsed && sr.automation) {
+          text.value = ''
+          toast(`Scheduled "${sr.automation.name}" (${sr.cadence})`, 'success', {
+            duration: 3800,
+            action: {
+              label: 'Automations',
+              run: () => openSettings('automations'),
+            },
+          })
+          return
+        }
+      } catch (e: any) {
+        toast(e?.message || 'Could not create schedule', 'error')
+        return
+      }
+    }
+  }
+
   const body = composeOutgoingText(rawBody, clips)
   // When Gemini 4 Live or OpenAI Realtime is active in this thread, typed text goes straight into the live audio session.
   if (!atts.length && (live.activeMode === 'gemini' || live.activeMode === 'openai') && voiceState.liveActive) {
@@ -1013,6 +1376,41 @@ function lastUserText(): string {
   return ''
 }
 function onKey(e: KeyboardEvent) {
+  if (slashOpen.value) {
+    const list = slashFiltered.value
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      slashIndex.value = (slashIndex.value + 1) % list.length
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      slashIndex.value = (slashIndex.value - 1 + list.length) % list.length
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      slashDismissed.value = true
+      return
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      const chosen = list[slashIndex.value] || list[0]
+      if (chosen) applySlashCommand(chosen)
+      return
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      const chosen = list[slashIndex.value] || list[0]
+      const raw = text.value.trim().toLowerCase()
+      // If user typed an exact command (like `/babysit` or `/craft learn`), let Enter submit/run it directly;
+      // otherwise complete the highlighted prefix first!
+      if (chosen && chosen.name.toLowerCase() !== raw && !chosen.aliases.some((a) => a.toLowerCase() === raw)) {
+        e.preventDefault()
+        applySlashCommand(chosen)
+        return
+      }
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     send()
@@ -2229,6 +2627,9 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
                   <span v-if="g.item!.text">{{ g.item!.text }}</span>
                 </div>
                 <div class="user-meta small">
+                  <span v-if="g.item!.slash" class="chip slash-chip mono">
+                    <Icon name="sparkles" :size="11" /> {{ g.item!.slash }}
+                  </span>
                   <span v-if="g.item!.route" v-tip="(g.item!.route.reasons || []).join(', ')" class="chip accent">
                     <Icon name="bolt" :size="12" /> Smart Tier: {{ TIER_LABEL[g.item!.route.tier] }} on {{ shortModel(g.item!.route.model) }}<template v-if="g.item!.route.effort"> · {{ EFFORT_LABEL[g.item!.route.effort] || g.item!.route.effort }}</template>
                   </span>
@@ -2446,7 +2847,197 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
             </div>
           </div>
 
+          <!-- Ephemeral /btw side-question cards (non-blocking, zero thread context pollution) -->
+          <div v-if="btwNotes.length" class="btw-stack" aria-live="polite">
+            <article v-for="b in btwNotes" :key="b.id" class="btw-card panel">
+              <header class="btw-head">
+                <span class="chip accent mono">/btw</span>
+                <span class="small muted truncate grow">{{ b.question }}</span>
+                <span v-if="b.loading" class="small faint">Answering…</span>
+                <span v-else-if="b.model" class="small faint num">{{ shortModel(b.model) }} · {{ duration(b.durationMs) }}</span>
+                <button
+                  v-if="!b.loading && b.answer"
+                  type="button"
+                  class="icon-btn"
+                  v-tip="'Copy side answer'"
+                  aria-label="Copy side answer"
+                  @click="copyText(b.answer, 'Side answer copied')"
+                >
+                  <Icon name="copy" :size="12" />
+                </button>
+                <button
+                  v-if="!b.loading && b.answer"
+                  type="button"
+                  class="icon-btn"
+                  v-tip="'Insert into composer'"
+                  aria-label="Insert into composer"
+                  @click="insertBtwIntoComposer(b)"
+                >
+                  <Icon name="plus" :size="12" />
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  :aria-label="b.collapsed ? 'Expand side note' : 'Collapse side note'"
+                  @click="b.collapsed = !b.collapsed"
+                >
+                  <Icon name="chevron" :size="12" class="twist" :class="{ open: !b.collapsed }" />
+                </button>
+                <button type="button" class="icon-btn" v-tip="'Dismiss (not saved to thread)'" aria-label="Dismiss side note" @click="dismissBtw(b.id)">
+                  <Icon name="x" :size="12" />
+                </button>
+              </header>
+              <div v-if="!b.collapsed" class="btw-body">
+                <div v-if="b.loading" class="btw-loading small muted">
+                  <span class="spin sm"></span>
+                  <span>Answering in parallel on {{ b.seatName || 'fast model' }} without touching thread context…</span>
+                </div>
+                <p v-else-if="b.error" class="small btw-err">{{ b.error }}</p>
+                <Markdown v-else :text="b.answer" :project-id="project?.id || ''" />
+              </div>
+            </article>
+          </div>
+
           <div class="composer-stack">
+          <!-- Live `/` Slash Command Autocomplete Popover -->
+          <div v-if="slashOpen" class="slash-pop panel" role="listbox" aria-label="Slash commands">
+            <div class="slash-pop-list">
+              <button
+                v-for="(cmd, idx) in slashFiltered"
+                :key="cmd.name"
+                type="button"
+                role="option"
+                class="slash-row"
+                :class="{ active: idx === slashIndex }"
+                :aria-selected="idx === slashIndex"
+                @mousedown.prevent="applySlashCommand(cmd)"
+                @mouseenter="slashIndex = idx"
+              >
+                <span class="slash-ic"><Icon :name="cmd.icon || 'sparkles'" :size="13" /></span>
+                <span class="slash-main">
+                  <span class="slash-top">
+                    <strong class="mono">{{ cmd.name }}</strong>
+                    <span v-if="cmd.args" class="slash-args mono faint">{{ cmd.args }}</span>
+                    <span class="grow"></span>
+                    <span class="chip slash-cat">{{ cmd.category }}</span>
+                    <span v-if="cmd.source && cmd.source !== 'Built-in'" class="chip">{{ cmd.source }}</span>
+                  </span>
+                  <span class="slash-desc small muted truncate">{{ cmd.description }}</span>
+                </span>
+              </button>
+            </div>
+            <div class="slash-foot small faint">
+              <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+              <span><kbd>Tab</kbd> / <kbd>Enter</kbd> select</span>
+              <span><kbd>Esc</kbd> close</span>
+              <span class="grow"></span>
+              <span>Type <span class="mono">/btw</span> anytime · even mid-turn</span>
+            </div>
+          </div>
+          <div v-if="activeApproval" class="appr-card panel" role="alertdialog" aria-label="Approval required">
+            <div class="appr-head">
+              <span class="dot live appr-dot" aria-hidden="true"></span>
+              <Icon :name="activeApproval.kind === 'command' ? 'terminal' : activeApproval.kind === 'file_change' ? 'edit' : activeApproval.kind === 'user_input' ? 'chat' : 'lock'" :size="14" />
+              <strong class="appr-title truncate">{{ activeApproval.title }}</strong>
+              <span class="chip">{{ seatById(activeApproval.seat)?.name || activeApproval.seat }}</span>
+              <span v-if="activeApproval.risk === 'high'" class="chip warn">High risk</span>
+              <span v-if="pendingApprovals.length > 1" class="chip accent num">1 of {{ pendingApprovals.length }}</span>
+              <span class="grow"></span>
+              <span class="small faint mono truncate appr-cwd" v-if="activeApproval.cwd">{{ activeApproval.cwd }}</span>
+            </div>
+
+            <pre v-if="activeApproval.command" class="appr-cmd mono">$ {{ activeApproval.command }}</pre>
+
+            <div v-else-if="approvalFileSummary(activeApproval).length" class="appr-files small mono">
+              <span v-for="fp in approvalFileSummary(activeApproval)" :key="fp" class="chip">{{ fp }}</span>
+            </div>
+
+            <div v-else-if="activeApproval.kind === 'user_input' && Array.isArray(activeApproval.details?.questions)" class="appr-qs">
+              <div v-for="q in activeApproval.details.questions" :key="q.id" class="appr-q">
+                <p class="small"><strong>{{ q.header || 'Question' }}:</strong> {{ q.question }}</p>
+                <div v-if="Array.isArray(q.options) && q.options.length" class="appr-opts">
+                  <button
+                    v-for="opt in q.options"
+                    :key="opt.label"
+                    type="button"
+                    class="pill sm-pill"
+                    :class="{ smart: apprAnswers[q.id] === opt.label }"
+                    @click="apprAnswers[q.id] = opt.label"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+                <input
+                  v-model="apprAnswers[q.id]"
+                  type="text"
+                  class="field appr-q-input"
+                  placeholder="Or type your answer…"
+                />
+              </div>
+            </div>
+
+            <p v-if="activeApproval.reason" class="appr-reason small muted">{{ activeApproval.reason }}</p>
+
+            <div v-if="apprShowDenyNote" class="appr-deny-box">
+              <input
+                v-model="apprDenyNote"
+                type="text"
+                class="field"
+                placeholder="Optional note to agent (e.g. 'Use port 5174 instead')…"
+                @keydown.enter.prevent="answerApproval('deny')"
+              />
+            </div>
+
+            <div class="appr-acts">
+              <template v-if="activeApproval.kind === 'user_input'">
+                <button type="button" class="btn sm primary" :disabled="apprBusy" @click="answerApproval('allow_once')">
+                  <Icon name="send" :size="12" /> Submit answer
+                </button>
+                <button type="button" class="btn sm quiet danger" :disabled="apprBusy" @click="answerApproval('deny')">
+                  Skip
+                </button>
+              </template>
+              <template v-else>
+                <button type="button" class="btn sm primary" :disabled="apprBusy" @click="answerApproval('allow_once')">
+                  <Icon name="check" :size="12" /> Allow once
+                </button>
+                <button
+                  v-if="activeApproval.command_prefix || activeApproval.tool_name"
+                  type="button"
+                  class="btn sm"
+                  :disabled="apprBusy"
+                  v-tip="'Save a persistent rule so future matching actions run automatically'"
+                  @click="answerApproval('allow_prefix', 'global')"
+                >
+                  <Icon name="shield" :size="12" />
+                  Always allow <span class="mono">{{ activeApproval.command_prefix || activeApproval.tool_name }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn sm quiet"
+                  :disabled="apprBusy"
+                  v-tip="'Approve all remaining actions in this thread'"
+                  @click="answerApproval('allow_thread')"
+                >
+                  Allow for thread
+                </button>
+                <span class="grow"></span>
+                <button
+                  v-if="!apprShowDenyNote"
+                  type="button"
+                  class="btn sm quiet"
+                  :disabled="apprBusy"
+                  @click="apprShowDenyNote = true"
+                >
+                  Deny with note…
+                </button>
+                <button type="button" class="btn sm quiet danger" :disabled="apprBusy" @click="answerApproval('deny')">
+                  <Icon name="x" :size="12" /> Deny
+                </button>
+              </template>
+            </div>
+          </div>
+
           <!-- Attached workspace strip (Codex-style: instant assign / switch workspace on start) -->
           <div v-if="isBlankCanvas || !project" class="ws-dock">
             <button
@@ -2642,7 +3233,7 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
               ref="input"
               v-model="text"
               rows="1"
-              :placeholder="live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note / code snippet into this live voice session…' : running ? 'Write a follow-up message to queue while the agent works' : thread?.turns ? 'Reply (paste or drop images/files)' : project ? 'Describe the task or ask a question…' : 'Ask anything, brainstorm, or choose a workspace above…'"
+              :placeholder="live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note / code snippet into this live voice session…' : running ? 'Queue a follow-up, or type /btw <question> for an instant side-answer…' : thread?.turns ? 'Reply or type / for commands (/btw, /goal, /grill-me, /craft, /schedule…)' : project ? 'Describe a task, or type / for skills (/craft, /goal, /grill-me, /babysit, /schedule)…' : 'Ask anything, type / for commands, or choose a workspace above…'"
               aria-label="Message"
               @keydown="onKey"
               @paste="onPaste"
@@ -2678,11 +3269,57 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
                 <span class="truncate">{{ effort ? effortLabel : 'Effort' }}</span>
                 <Icon name="down" :size="13" />
               </button>
-              <button v-if="isAgent" class="pill" :class="{ risky: mode === 'full' }" aria-haspopup="menu" @click="modeMenu">
-                <span class="truncate">{{ MODE_LABEL[mode] }}</span>
-                <Icon name="down" :size="13" />
-              </button>
-              <button v-if="isAgent && project" v-tip="'Insert a default skill workflow (deslop, diff review, testing guide, changelog)'" class="pill" aria-haspopup="menu" @click="skillsMenu">
+              <div v-if="isAgent" class="perm-wrap">
+                <button
+                  type="button"
+                  class="pill"
+                  :class="{ risky: mode === 'turbo', smart: mode === 'review' }"
+                  aria-haspopup="menu"
+                  :aria-expanded="permPopoverOpen"
+                  v-tip="'Local Permissions — control when agents ask for approval'"
+                  @click="togglePermPopover"
+                >
+                  <Icon :name="modeMeta.icon" :size="13" />
+                  <span class="truncate">{{ modeMeta.label }}</span>
+                  <Icon name="down" :size="13" />
+                </button>
+                <Transition name="rise">
+                  <div v-if="permPopoverOpen" class="perm-pop panel" role="menu" aria-label="Local Permissions">
+                    <div class="perm-pop-head small muted">Local Permissions</div>
+                    <button
+                      v-for="opt in PERMISSION_MODES"
+                      :key="opt.id"
+                      type="button"
+                      role="menuitemradio"
+                      class="perm-opt"
+                      :class="{ on: mode === opt.id, risky: opt.risky }"
+                      :aria-checked="mode === opt.id"
+                      @click="pickPermissionMode(opt.id)"
+                    >
+                      <Icon :name="opt.icon" :size="15" class="perm-opt-ico" />
+                      <span class="perm-opt-body">
+                        <span class="perm-opt-top">
+                          <strong>{{ opt.label }}</strong>
+                          <span v-if="opt.id === state.permissions.default_mode" class="perm-from-badge">From settings</span>
+                        </span>
+                        <span class="perm-opt-desc small muted">{{ opt.desc }}</span>
+                      </span>
+                      <Icon v-if="mode === opt.id" name="check" :size="14" class="perm-opt-chk" />
+                    </button>
+                    <div class="perm-pop-foot">
+                      <button
+                        type="button"
+                        class="perm-foot-btn small muted"
+                        @click="permPopoverOpen = false; openSettings('guardrails')"
+                      >
+                        <Icon name="sliders" :size="12" />
+                        Default policy &amp; allowlist ({{ state.permissions.rules.length }})…
+                      </button>
+                    </div>
+                  </div>
+                </Transition>
+              </div>
+              <button v-if="isAgent" v-tip="'Slash commands, workflows, Style System (/craft) & custom skills (or type /)'" class="pill" aria-haspopup="menu" @click="skillsMenu">
                 <Icon name="sparkles" :size="13" />
                 <span class="truncate">Skills</span>
                 <Icon name="down" :size="13" />
@@ -2739,10 +3376,17 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
           <p v-if="!usableSeats.length" class="small warn-text">
             No agent CLI was found on this machine. <a href="#settings/seats" @click.prevent="openSettings('seats')">Check seats</a>
           </p>
-          <p v-else-if="mode === 'full' && isAgent" class="small warn-text">Full access lets the agent run any command without asking. Use it only in folders you can restore.</p>
+          <p v-else-if="mode === 'turbo' && isAgent" class="small warn-text">Turbo lets the agent run any command without asking. Use it only in folders you can restore.</p>
         </div>
       </footer>
     </section>
+
+    <!-- Keystone Craft Visual & Markdown Style System Studio Modal (`/craft edit`) -->
+    <Modal v-if="designModalOpen" title="Keystone Craft · Project Style System" :width="920" @close="designModalOpen = false">
+      <div class="ds-modal-body">
+        <DesignSystemEditor :project-id="project?.id || ''" @saved="hasDesignSystem = true; loadActiveSkills()" />
+      </div>
+    </Modal>
 
     <!-- New Git Worktree Thread native <dialog> -->
     <dialog ref="wtDlg" class="wt-dlg" closedby="any" aria-labelledby="wt-title">
@@ -3828,7 +4472,8 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
 
 .composer-wrap {
   padding: 6px 20px 16px;
-  overflow: hidden;
+  overflow: visible;
+  min-width: 0;
   scrollbar-gutter: stable;
 }
 .composer-wrap.centered {
@@ -4761,6 +5406,333 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   color: var(--ink);
   border-color: var(--accent);
   background: var(--hover);
+}
+.slash-chip {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+  color: var(--accent-strong, var(--accent));
+}
+.composer-stack {
+  position: relative;
+}
+.slash-pop {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  max-height: min(360px, 50vh);
+  overflow: hidden;
+  border: 1px solid var(--line-strong, var(--line));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+  background: var(--surface);
+}
+.composer-wrap.centered .slash-pop {
+  top: calc(100% + 6px);
+  bottom: auto;
+  max-height: min(268px, 33vh);
+}
+.slash-pop-list {
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.slash-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--t-fast) ease;
+}
+.slash-row:hover,
+.slash-row.active {
+  background: color-mix(in srgb, var(--accent) 13%, var(--hover));
+}
+.slash-ic {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--sunken);
+  color: var(--ink-2);
+  flex: none;
+  margin-top: 1px;
+}
+.slash-row.active .slash-ic {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+.slash-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.slash-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.slash-args {
+  font-size: 11px;
+}
+.slash-cat {
+  font-size: 10.5px;
+}
+.slash-desc {
+  display: block;
+  font-size: 11.5px;
+}
+.slash-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--sunken) 55%, var(--surface));
+  font-size: 11px;
+}
+.btw-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.btw-card {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  overflow: hidden;
+}
+.btw-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--sunken) 45%, var(--surface));
+}
+.btw-body {
+  padding: 9px 12px;
+  max-height: 220px;
+  overflow-y: auto;
+  font-size: 13px;
+}
+.btw-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.btw-err {
+  color: var(--bad, #dc2626);
+}
+.ds-modal-body {
+  max-height: 76vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+/* Interactive Approval Card */
+.appr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  margin-bottom: 8px;
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+.appr-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.appr-dot {
+  background: var(--warn);
+}
+.appr-title {
+  font-size: 13px;
+}
+.appr-cwd {
+  max-width: 240px;
+}
+.appr-cmd {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--code-bg, var(--sunken));
+  border: 1px solid var(--line);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 120px;
+  overflow-y: auto;
+}
+.appr-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.appr-reason {
+  margin: 0;
+}
+.appr-qs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.appr-q {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.appr-q p {
+  margin: 0;
+}
+.appr-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.appr-q-input {
+  width: 100%;
+}
+.appr-deny-box {
+  display: flex;
+}
+.appr-deny-box .field {
+  flex: 1;
+}
+.appr-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Local Permissions Popover (Antigravity / Codex style) */
+.perm-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.perm-pop {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  padding: 6px;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
+}
+.perm-pop-head {
+  padding: 5px 9px 6px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.perm-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--t-fast) ease, border-color var(--t-fast) ease;
+}
+.perm-opt:hover {
+  background: var(--hover);
+}
+.perm-opt.on {
+  background: var(--selected);
+  border-color: var(--line-strong);
+}
+.perm-opt.risky.on {
+  border-color: color-mix(in srgb, var(--bad) 45%, var(--line));
+}
+.perm-opt-ico {
+  margin-top: 2px;
+  color: var(--ink-2);
+}
+.perm-opt.risky .perm-opt-ico {
+  color: var(--warn);
+}
+.perm-opt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.perm-opt-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.perm-from-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+}
+.perm-opt-desc {
+  line-height: 1.35;
+}
+.perm-opt-chk {
+  margin-top: 2px;
+  color: var(--ink);
+  flex: none;
+}
+.perm-pop-foot {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.perm-foot-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+.perm-foot-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
 }
 @container ws-center (inline-size < 540px) {
   .bar {

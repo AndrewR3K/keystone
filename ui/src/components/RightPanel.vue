@@ -24,6 +24,7 @@ import ExtensionsPanel from './ExtensionsPanel.vue'
 import FileTree from './FileTree.vue'
 import Icon from './Icon.vue'
 
+const dockEl = ref<HTMLElement | null>(null)
 const isFullBrowser = computed(() => state.view === 'browser')
 const isExpanded = computed(() => isFullBrowser.value || (panels.rightOpen && panels.rightTabs.length > 0))
 
@@ -74,27 +75,45 @@ onBeforeUnmount(() => {
 })
 
 function startResize(e: PointerEvent) {
+  const target = e.currentTarget as HTMLElement | null
+  try {
+    target?.setPointerCapture(e.pointerId)
+  } catch {
+    /* ignore */
+  }
   const startX = e.clientX
-  const startW = panels.rightWidth
+  const renderedW = dockEl.value?.getBoundingClientRect().width
+  const startW = renderedW && renderedW > 0 ? Math.round(renderedW) : panels.rightWidth
+  const parentW = dockEl.value?.parentElement?.getBoundingClientRect().width || window.innerWidth
+  const maxW = Math.max(320, Math.round(parentW - 220))
   panels.rightDragging = true
   panels.browserDragging = true
   const move = (ev: PointerEvent) => {
-    setRightWidth(startW + (startX - ev.clientX))
+    setRightWidth(startW + (startX - ev.clientX), maxW)
   }
   const up = () => {
+    try {
+      if (target?.hasPointerCapture(e.pointerId)) target.releasePointerCapture(e.pointerId)
+    } catch {
+      /* ignore */
+    }
     panels.rightDragging = false
     panels.browserDragging = false
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', up)
+    window.removeEventListener('pointercancel', up)
     void syncNativeBrowser()
   }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', up)
 }
 function resizeKey(e: KeyboardEvent) {
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
   e.preventDefault()
-  setRightWidth(panels.rightWidth + (e.key === 'ArrowLeft' ? 28 : -28))
+  const parentW = dockEl.value?.parentElement?.getBoundingClientRect().width || window.innerWidth
+  const maxW = Math.max(320, Math.round(parentW - 220))
+  setRightWidth(panels.rightWidth + (e.key === 'ArrowLeft' ? 28 : -28), maxW)
 }
 function resetWidth() {
   setRightWidth(Math.round(window.innerWidth * 0.44))
@@ -139,6 +158,7 @@ const dockStyle = computed(() => {
 
 <template>
   <aside
+    ref="dockEl"
     class="right-dock"
     :class="{
       open: isExpanded,
@@ -273,22 +293,20 @@ const dockStyle = computed(() => {
 <style scoped>
 .right-dock {
   position: relative;
+  display: flex;
+  flex-direction: row;
   flex: none;
   width: 0;
-  max-width: min(68%, calc(100% - 300px));
+  max-width: calc(100% - 220px);
   min-width: 0;
   min-height: 0;
   height: 100%;
-  border-left: 1px solid transparent;
   background: var(--page);
   overflow: hidden;
-  transition:
-    width var(--panel-dur) var(--panel-ease),
-    border-left-color var(--panel-dur) var(--panel-ease);
+  transition: width var(--panel-dur) var(--panel-ease);
 }
 .right-dock.open {
-  width: min(var(--rp-w, 520px), 48cqi);
-  border-left-color: var(--line);
+  width: var(--rp-w, 520px);
 }
 .right-dock.dragging {
   transition: none;
@@ -298,17 +316,15 @@ const dockStyle = computed(() => {
   width: auto !important;
   min-width: 0;
   max-width: none;
-  border-left-color: transparent;
   transition: none;
 }
 .rp-inner {
   display: flex;
   flex-direction: column;
-  width: min(var(--rp-w, 520px), 48cqi);
+  flex: 1 1 0;
   height: 100%;
   min-width: 0;
   min-height: 0;
-  max-width: 100%;
   opacity: 0;
   transform: translateX(10px);
   transition:
@@ -324,22 +340,36 @@ const dockStyle = computed(() => {
 .right-dock.full .rp-inner {
   transition: none;
 }
-.right-dock.full .rp-inner {
-  width: 100%;
-}
+/* Dedicated full-height flex sash column so the native WebView2 child window never overlaps or clips it. */
 .rp-resize {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 100%;
+  background: var(--page);
+  z-index: 25;
+  cursor: col-resize;
+  touch-action: none;
+}
+.rp-resize::before {
+  content: '';
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -3px;
-  width: 7px;
-  z-index: 25;
-  cursor: col-resize;
+  left: 0;
+  width: 1px;
+  background: var(--line);
+  transition:
+    width var(--t-fast) ease,
+    background-color var(--t-fast) ease;
 }
-.rp-resize:hover,
-.rp-resize:focus-visible,
-.right-dock.dragging .rp-resize {
-  background: color-mix(in srgb, var(--accent) 45%, transparent);
+.rp-resize:hover::before,
+.rp-resize:focus-visible::before,
+.right-dock.dragging .rp-resize::before {
+  width: 4px;
+  background: color-mix(in srgb, var(--accent) 82%, transparent);
+}
+.rp-resize:focus-visible {
   outline: 0;
 }
 .rp-bar {

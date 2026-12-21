@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-use crate::{browser, computer, git, lighthouse, media, memory, outline, Engine};
+use crate::{browser, computer, design_system, git, lighthouse, media, memory, outline, workstation, Engine};
 use crate::store::MemoryInput;
 use crate::util::now_ms;
 
@@ -558,6 +558,103 @@ fn core_tools() -> Value {
                 },
                 "required": ["id"]
             }
+        },
+        {
+            "name": "design_system_get",
+            "description": "Read the current project's editable Style System (DESIGN.md) and parsed colors, typography, radii, motion, stack, components, principles, and bans.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "design_system_scan",
+            "description": "Scan the current project codebase to auto-learn its CSS variables, light/dark colors, Tailwind theme, fonts, radii, shadows, motion curves, stack, and reusable components. Set save=true to write/merge into editable DESIGN.md (preserving custom notes/principles/bans).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "save": { "type": "boolean", "description": "Persist the learned Style System into DESIGN.md (default false)" },
+                    "path": { "type": "string", "description": "Optional relative markdown path (default DESIGN.md)" }
+                }
+            }
+        },
+        {
+            "name": "design_system_save",
+            "description": "Save updated Markdown into the project's editable DESIGN.md Style System.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "markdown": { "type": "string", "description": "Full updated DESIGN.md content" },
+                    "path": { "type": "string", "description": "Optional relative markdown path (default existing DESIGN.md)" }
+                },
+                "required": ["markdown"]
+            }
+        },
+        {
+            "name": "skill_save",
+            "description": "Create or update a reusable Keystone Agent Skill (SKILL.md) globally or in the current project (.agents/skills/<slug>/SKILL.md + Claude shim). Immediately available as /<slug>.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "Lowercase hyphenated skill name (e.g. api-audit)" },
+                    "content": { "type": "string", "description": "Full SKILL.md markdown with YAML frontmatter" },
+                    "scope": { "type": "string", "enum": ["project", "global"], "description": "Save to current project or globally across all projects (default project)" }
+                },
+                "required": ["slug", "content"]
+            }
+        },
+        {
+            "name": "rule_save",
+            "description": "Create or update a persistent path-scoped coding rule in .claude/rules/<name>.md for the current project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Rule filename without .md (e.g. vue-conventions)" },
+                    "content": { "type": "string", "description": "Rule markdown content with optional YAML frontmatter (paths / alwaysApply)" }
+                },
+                "required": ["name", "content"]
+            }
+        },
+        {
+            "name": "hook_save",
+            "description": "Create or update an executable Keystone lifecycle hook (preToolUse, beforeShellExecution, postEdit, afterTurn) in .keystone/hooks.json (project) or global hooks.json.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["project", "global"] },
+                    "event": { "type": "string", "enum": ["beforeShellExecution", "preToolUse", "postEdit", "afterTurn"] },
+                    "name": { "type": "string" },
+                    "command": { "type": "string", "description": "Shell command or script path to execute (receives JSON on stdin; exit 2 blocks)" },
+                    "matcher": { "type": "string", "description": "Optional regex matcher on shell command or file path" },
+                    "timeout": { "type": "integer", "description": "Timeout in seconds (default 10)" },
+                    "fail_closed": { "type": "boolean", "description": "Block action if hook fails or times out (default false)" },
+                    "enabled": { "type": "boolean", "description": "Default true" }
+                },
+                "required": ["event", "command"]
+            }
+        },
+        {
+            "name": "automation_list",
+            "description": "List scheduled Keystone background automations for the current project (or all projects).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "all_projects": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "automation_create",
+            "description": "Create a recurring scheduled Keystone automation that runs automatically in the background and creates reviewable Workspace threads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short human-readable schedule name" },
+                    "prompt": { "type": "string", "description": "Self-contained prompt to run on each tick" },
+                    "interval_mins": { "type": "integer", "description": "Cadence in minutes (1..43200, e.g. 15, 30, 60, 360, 1440 daily, 10080 weekly)" },
+                    "mode": { "type": "string", "enum": ["plan", "edit", "full"], "description": "Permission mode (default plan read-only)" },
+                    "seat": { "type": "string", "description": "Optional agent seat id (claude, codex, copilot, gemini, antigravity)" },
+                    "enabled": { "type": "boolean", "description": "Whether the schedule is active immediately (default true)" }
+                },
+                "required": ["name", "prompt", "interval_mins"]
+            }
         }
     ])
 }
@@ -909,6 +1006,91 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
             let status = if sup > 0 { "superseded" } else { "archived" };
             let m = eng.store.archive_memory(id, status, sup)?;
             Ok(text_block(format!("Archived note #{} ({}).", m.id, m.title)))
+        }
+        "design_system_get" => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let proj = project_scope(eng).and_then(|id| eng.store.get_project(&id));
+            let root = proj.as_ref().map(|p| std::path::PathBuf::from(&p.path)).unwrap_or(cwd);
+            let name = proj
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| root.file_name().and_then(|x| x.to_str()).unwrap_or("Project").to_string());
+            Ok(json_block(&design_system::inspect_project(&root, &name)))
+        }
+        "design_system_scan" => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let proj = project_scope(eng).and_then(|id| eng.store.get_project(&id));
+            let root = proj.as_ref().map(|p| std::path::PathBuf::from(&p.path)).unwrap_or(cwd);
+            let name = proj
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| root.file_name().and_then(|x| x.to_str()).unwrap_or("Project").to_string());
+            let save = args.get("save").and_then(|x| x.as_bool()).unwrap_or(false);
+            let path = args.get("path").and_then(|x| x.as_str());
+            Ok(json_block(&design_system::scan_and_optionally_save(&root, &name, save, path)?))
+        }
+        "design_system_save" => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let proj = project_scope(eng).and_then(|id| eng.store.get_project(&id));
+            let root = proj.as_ref().map(|p| std::path::PathBuf::from(&p.path)).unwrap_or(cwd);
+            let name = proj
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| root.file_name().and_then(|x| x.to_str()).unwrap_or("Project").to_string());
+            let md = s("markdown");
+            let path = args.get("path").and_then(|x| x.as_str());
+            Ok(json_block(&design_system::save_project(&root, &name, Some(&md), None, path)?))
+        }
+        "skill_save" => {
+            let scope_arg = s("scope");
+            let proj = project_scope(eng).and_then(|id| eng.store.get_project(&id));
+            let scope = if scope_arg == "global" || proj.is_none() {
+                "global".to_string()
+            } else {
+                proj.as_ref().unwrap().id.clone()
+            };
+            Ok(json_block(&workstation::save_custom_skill(&eng.data_dir, proj.as_ref(), &scope, &s("slug"), &s("content"))?))
+        }
+        "rule_save" => {
+            let proj = project_scope(eng)
+                .and_then(|id| eng.store.get_project(&id))
+                .ok_or("No Keystone project matched the current directory.")?;
+            Ok(json_block(&workstation::save_project_rule(&proj, &s("name"), &s("content"))?))
+        }
+        "hook_save" => {
+            let scope_arg = s("scope");
+            let proj = project_scope(eng).and_then(|id| eng.store.get_project(&id));
+            let mut body = args.clone();
+            if let Some(obj) = body.as_object_mut() {
+                let eff_scope = if scope_arg == "global" || proj.is_none() {
+                    "global".to_string()
+                } else {
+                    proj.as_ref().unwrap().id.clone()
+                };
+                obj.insert("scope".into(), Value::String(eff_scope));
+            }
+            let h = workstation::save_custom_hook(&eng.data_dir, proj.as_ref(), &body)?;
+            Ok(json_block(&json!(h)))
+        }
+        "automation_list" => {
+            let all = args.get("all_projects").and_then(|x| x.as_bool()).unwrap_or(false);
+            let scope = if all { None } else { project_scope(eng) };
+            let items = eng.store.list_automations(scope.as_deref());
+            Ok(json_block(&json!({ "count": items.len(), "items": items })))
+        }
+        "automation_create" => {
+            let pid = project_scope(eng).ok_or("No Keystone project matched the current directory.")?;
+            let mut payload = args.clone();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("project_id".into(), Value::String(pid));
+                if obj.get("seat").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+                    if let Some(first_seat) = eng.seats(false).into_iter().find(|s| s.installed && s.kind == "agent") {
+                        obj.insert("seat".into(), Value::String(first_seat.id));
+                    }
+                }
+            }
+            let auto = workstation::create_or_update_automation(&eng.store, &payload, None)?;
+            Ok(json_block(&json!(auto)))
         }
         other => Err(format!("Unknown tool: {}", other)),
     }

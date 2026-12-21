@@ -55,6 +55,7 @@ export const browserOccluded = computed(
     panels.rightDragging ||
     panels.rightTransitioning ||
     panels.bottomDragging ||
+    panels.browserDragging ||
     overlays.palette ||
     overlays.shortcuts ||
     overlays.picker ||

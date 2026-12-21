@@ -11,7 +11,7 @@
 //!   keystone mcp                         MCP server on stdio (memory + sliced reads)
 
 use keystone_core::util::{fmt_tokens, which};
-use keystone_core::{audit, browser, computer, filter, guardrails, lighthouse, mcp, media, optimizer, outline, server, updater, Engine};
+use keystone_core::{audit, browser, computer, design_system, filter, guardrails, lighthouse, mcp, media, optimizer, outline, server, updater, Engine};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -30,6 +30,7 @@ fn usage() -> ! {
          keystone slice <file> <symbol|A-B>   Read one symbol or a line range\n  \
          keystone optimize [dir] [--apply]    Repo token-diet scan; --apply writes the guard rails\n  \
          keystone hook pre-tool|post-edit     Native guardrail and auto-format hook handler\n  \
+         keystone design [scan|show]          Learn or inspect the project's editable Style System (DESIGN.md)\n  \
          keystone browser <subcmd>            Control Keystone's in-app browser (open, tabs, read, eval, comments, lighthouse, close)\n  \
          keystone desktop <subcmd>            Native Computer Use (screenshot, inspect, click-element, mouse, type, key, windows, launch, clipboard, wait)\n  \
          keystone image <subcmd>              Generate or edit images via CLI/API models (generate, status)\n  \
@@ -307,13 +308,19 @@ fn cmd_hook(args: &[String]) {
     let mut stdin_buf = String::new();
     let _ = std::io::stdin().read_to_string(&mut stdin_buf);
     let eng = engine();
-    let (code, msg) = match which_hook {
-        "pre-tool" => guardrails::run_hook_pre_tool(&eng.store, project_id.as_deref(), cwd.as_deref(), &stdin_buf),
-        "post-edit" => guardrails::run_hook_post_edit(&eng.store, project_id.as_deref(), cwd.as_deref(), &stdin_buf),
+    let (code, stdout_msg, stderr_msg) = match which_hook {
+        "pre-tool" => guardrails::run_hook_pre_tool_interactive(&eng.store, project_id.as_deref(), cwd.as_deref(), &stdin_buf),
+        "post-edit" => {
+            let (c, m) = guardrails::run_hook_post_edit(&eng.store, project_id.as_deref(), cwd.as_deref(), &stdin_buf);
+            (c, String::new(), m)
+        }
         _ => usage(),
     };
-    if !msg.is_empty() {
-        eprintln!("{}", msg);
+    if !stdout_msg.is_empty() {
+        println!("{}", stdout_msg);
+    }
+    if !stderr_msg.is_empty() {
+        eprintln!("{}", stderr_msg);
     }
     std::process::exit(code);
 }
@@ -938,6 +945,45 @@ fn cmd_update(args: &[String]) {
     }
 }
 
+fn cmd_design(args: &[String]) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("show");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let name = cwd.file_name().and_then(|s| s.to_str()).unwrap_or("Project");
+    match sub {
+        "scan" | "learn" => {
+            let save = flag(args, "--save") || flag(args, "--apply");
+            match design_system::scan_and_optionally_save(&cwd, name, save, opt(args, "--path").as_deref()) {
+                Ok(v) => {
+                    if flag(args, "--json") {
+                        println!("{}", serde_json_pretty(&v));
+                    } else {
+                        println!("{}", v["markdown"].as_str().unwrap_or(""));
+                        if save {
+                            eprintln!("Saved style system to {}", v["path"].as_str().unwrap_or("DESIGN.md"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("keystone design scan: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "show" | "get" => {
+            let v = design_system::inspect_project(&cwd, name);
+            if flag(args, "--json") {
+                println!("{}", serde_json_pretty(&v));
+            } else {
+                println!("{}", v["markdown"].as_str().unwrap_or(""));
+            }
+        }
+        other => {
+            eprintln!("Unknown design subcommand: {} (use scan [--save] or show)", other);
+            std::process::exit(2);
+        }
+    }
+}
+
 fn cmd_seats() {
     let eng = engine();
     for s in eng.seats(true) {
@@ -970,6 +1016,7 @@ fn main() {
         "slice" => cmd_slice(rest),
         "optimize" => cmd_optimize(rest),
         "hook" => cmd_hook(rest),
+        "design" => cmd_design(rest),
         "browser" => cmd_browser(rest),
         "desktop" => cmd_desktop(rest),
         "image" => cmd_image(rest),

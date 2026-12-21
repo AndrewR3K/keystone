@@ -173,6 +173,116 @@ pub const CATALOG: &[CatalogItem] = &[
         default_on: true,
         skill_slug: "release-changelog",
     },
+    CatalogItem {
+        id: "craft",
+        key: "skill.craft",
+        kind: "skill",
+        title: "craft (style system)",
+        description: "Keystone's native Impeccable equivalent (/craft, /impeccable, /design). Learns the repo's real style system into editable DESIGN.md and drives shape, critique, audit, polish, adapt, animate & live browser iteration.",
+        enforcement: "skill",
+        tokens: 30,
+        default_on: true,
+        skill_slug: "craft",
+    },
+    CatalogItem {
+        id: "goal",
+        key: "skill.goal",
+        kind: "skill",
+        title: "goal",
+        description: "Persistent autonomous Goal Mode (/goal): tracks milestones, verifies builds/tests/UI end-to-end, and keeps pushing until every requirement is done.",
+        enforcement: "skill",
+        tokens: 15,
+        default_on: true,
+        skill_slug: "goal",
+    },
+    CatalogItem {
+        id: "grill_me",
+        key: "skill.grill_me",
+        kind: "skill",
+        title: "grill-me",
+        description: "Interactive architecture & spec interview (/grill-me): probes every design branch one crisp question at a time, checks code first, and aligns on a concrete spec.",
+        enforcement: "skill",
+        tokens: 15,
+        default_on: true,
+        skill_slug: "grill-me",
+    },
+    CatalogItem {
+        id: "learn",
+        key: "skill.learn",
+        kind: "skill",
+        title: "learn",
+        description: "Persist lessons, corrections, or setups (/learn) into git-anchored Keystone Memory, a path-scoped Rule, or a reusable Skill for future sessions.",
+        enforcement: "skill",
+        tokens: 15,
+        default_on: true,
+        skill_slug: "learn",
+    },
+    CatalogItem {
+        id: "babysit",
+        key: "skill.babysit",
+        kind: "skill",
+        title: "babysit",
+        description: "Keep a PR merge-ready (/babysit): resolve clear conflicts, triage unresolved review/bot comments, and fix scoped CI failures until green.",
+        enforcement: "skill",
+        tokens: 15,
+        default_on: true,
+        skill_slug: "babysit",
+    },
+    CatalogItem {
+        id: "schedule",
+        key: "skill.schedule",
+        kind: "skill",
+        title: "schedule",
+        description: "Schedule recurring background tasks (/schedule, /loop) directly on Keystone's native scheduler with custom intervals and reviewable Workspace threads.",
+        enforcement: "skill",
+        tokens: 15,
+        default_on: true,
+        skill_slug: "schedule",
+    },
+    CatalogItem {
+        id: "create_skill",
+        key: "skill.create_skill",
+        kind: "skill",
+        title: "create-skill",
+        description: "Author reusable global or project Agent Skills (/create-skill) with progressive-disclosure SKILL.md frontmatter that instantly become /commands.",
+        enforcement: "skill",
+        tokens: 10,
+        default_on: true,
+        skill_slug: "create-skill",
+    },
+    CatalogItem {
+        id: "create_rule",
+        key: "skill.create_rule",
+        kind: "skill",
+        title: "create-rule",
+        description: "Create concise persistent path-scoped coding rules (/create-rule) saved under .claude/rules/<name>.md.",
+        enforcement: "skill",
+        tokens: 10,
+        default_on: true,
+        skill_slug: "create-rule",
+    },
+    CatalogItem {
+        id: "create_hook",
+        key: "skill.create_hook",
+        kind: "skill",
+        title: "create-hook",
+        description: "Create real executable Keystone lifecycle hooks (/create-hook) for preToolUse, beforeShellExecution, postEdit, and afterTurn.",
+        enforcement: "skill",
+        tokens: 10,
+        default_on: true,
+        skill_slug: "create-hook",
+    },
+    CatalogItem {
+        id: "create_automation",
+        key: "skill.create_automation",
+        kind: "skill",
+        title: "create-automation",
+        description: "Interactively design, refine, test-run, and save recurring Keystone scheduled automations (/create-automation).",
+        enforcement: "skill",
+        tokens: 10,
+        default_on: true,
+        skill_slug: "create-automation",
+    },
 ];
 
 pub fn catalog_item(id_or_key: &str) -> Option<&'static CatalogItem> {
@@ -346,12 +456,272 @@ Here's what's going out in this release:
 - After the ready-to-copy post, briefly note (a) what technical items were left out and (b) any open questions where the code didn't settle the wording.
 "#;
 
+pub const SKILL_CRAFT: &str = r#"---
+name: craft
+description: 'Keystone Craft (Impeccable equivalent): learn, edit, and enforce the project Style System (DESIGN.md) and build, shape, critique, audit, polish, adapt, animate, or iterate on production-grade frontend UI.'
+---
+
+# Keystone Craft — Project Style System & Frontend Craft
+
+Design and iterate production-grade frontend interfaces grounded in this project's **real, editable Style System** (`DESIGN.md`).
+
+## 1. Load or Learn the Project Style System First
+
+Before making UI decisions or edits:
+1. Call `design_system_get` (or read `DESIGN.md` / `.keystone/DESIGN.md` if already provided in `<project-style-system>`).
+2. If `DESIGN.md` does not exist yet, call `design_system_scan` (`save: true`) to automatically learn the codebase's real CSS custom properties, light/dark tokens, Tailwind theme, fonts, radii, shadows, motion curves, UI stack, and reusable components into `DESIGN.md`.
+3. Respect every user-edited token, principle, anti-pattern, and custom note in `DESIGN.md`. Always reuse existing project tokens and shared components before inventing new ones.
+
+## 2. Register Awareness
+
+Classify the surface before designing:
+- **Product** (app shells, workspaces, dashboards, settings, editors, tools): design *serves* the workflow — high clarity, crisp hierarchy, intentional density, restrained accents, consistent controls.
+- **Brand** (landing pages, marketing, editorial, portfolios): design *is* the product — committed visual direction, deliberate color strategy (Restrained, Committed, Full palette, or Drenched), distinctive typography and spatial rhythm.
+
+## 3. Shared Craft Laws
+
+- **Color & Theme:** Respect the project's learned surface/ink/accent tokens. Never use raw `#000` or `#fff` when tinted neutrals exist. Keep contrast WCAG-legible across both light and dark themes.
+- **Typography:** Establish unmistakable hierarchy (>= 1.25 scale steps + weight contrast), cap long prose at 65–75ch, use tabular numerals for live metrics and counters.
+- **Layout & Rhythm:** Vary spacing intentionally rather than uniform monotonous padding everywhere. Avoid wrapping everything in cards or nesting cards inside cards.
+- **Motion:** Animate only compositor properties (`transform`, `opacity`) with crisp exponential ease-out curves; respect `prefers-reduced-motion`.
+- **Copy:** Every word earns its place. No restated headings, no filler intros.
+- **Absolute Anti-Slop Bans:**
+  - No decorative thick side-stripe accent borders (`border-left` / `border-right` > 1px) on generic cards/callouts.
+  - No decorative gradient text (`background-clip: text`) or gratuitous glassmorphism blur.
+  - No generic hero-metric SaaS templates or identical icon+heading+text card grids.
+  - No unprompted modals when inline or progressive disclosure is cleaner.
+
+## 4. Subcommands (`/craft <subcommand> [target]`)
+
+- **Build & Learn:** `learn` (scan codebase -> editable `DESIGN.md`), `edit` (open Style System Editor), `shape` (plan UX/IA before coding), `extract` (promote repeated styles/blocks into tokens & components).
+- **Evaluate:** `critique` (heuristic UX/visual review), `audit` (a11y, responsive, Core Web Vitals via `browser_lighthouse`, console/network).
+- **Refine:** `polish`, `bolder`, `quieter`, `distill`, `harden`, `onboard`.
+- **Enhance:** `animate`, `colorize`, `typeset`, `layout`.
+- **Fix & Iterate:** `clarify` (UX copy), `adapt` (responsive via `browser_emulate`), `optimize` (performance), `live` (read user-pinned `browser_comments` + inspect live DOM + visually verify).
+
+## 5. Mandatory Visual Verification
+
+Whenever a dev server or local app URL is running, verify UI edits visually inside Keystone's side-by-side in-app browser (`browser_open`, `browser_screenshot`, `browser_emulate`, `browser_console`) rather than guessing from CSS alone.
+"#;
+
+pub const SKILL_GOAL: &str = r#"---
+name: goal
+description: 'Persistent autonomous Goal Mode (/goal). Breaks a complex objective into verifiable milestones and executes thoroughly end-to-end without stopping early.'
+---
+
+# Autonomous Goal Mode
+
+You are running in **Goal Mode** — stay focused, systematic, and relentless until the user's objective is genuinely complete and verified.
+
+## Operating Protocol
+
+1. **Clarify & Decompose Immediately:** Inspect the codebase to gather ground truth instead of guessing. State a crisp milestone checklist covering architecture, implementation, edge cases, and verification.
+2. **Execute End-to-End:** Complete each milestone cleanly without cutting corners, leaving TODO stubs, or asking unnecessary permission for routine build/test/fix steps.
+3. **Self-Heal Failures:** When a build, typecheck, test, or runtime check fails, diagnose the root cause thoroughly, fix all reported errors together, and re-verify. Do not stop after the first failure or leave broken artifacts behind.
+4. **Verify Reality, Not Assumptions:** Run the real test suite, typechecker, linter, and (for UI work) visually inspect the live app in Keystone's in-app browser (`browser_open` + `browser_screenshot` + `browser_console`).
+5. **Finish Clean:** Apply `deslop`, run `git diff --check`, and present a concise summary of every completed milestone, verification evidence, and any genuine external blockers (such as missing credentials or destructive decisions).
+"#;
+
+pub const SKILL_GRILL_ME: &str = r#"---
+name: grill-me
+description: 'Interactive architecture and design interview (/grill-me). Probes every branch of the decision tree before coding so there are zero hidden assumptions.'
+---
+
+# Grill Me — Interactive Design & Spec Interview
+
+Interview the user relentlessly about their plan or feature idea until every meaningful design, architecture, and UX decision is resolved.
+
+## Rules
+
+1. **Inspect the Codebase First:** Never ask the user a question that can be answered directly by reading the repo. Ground every question in the real files, types, schemas, and patterns you found.
+2. **Walk One Branch at a Time:** Ask 1–3 focused, high-leverage questions per turn — never dump a 15-question wall. Give your **recommended option** (with brief reasoning) for each question so the user can approve quickly or redirect.
+3. **Cover Every Critical Branch:**
+   - Core user flow, edge cases, and failure/empty states.
+   - Data model, persistence, migrations, and backward compatibility.
+   - Boundaries, security/permissions, and external dependencies.
+   - Scope cuts: explicitly confirm what is **out of scope** for v1.
+4. **Lock the Spec:** Once every branch is settled, summarize the final agreed design as a crisp, scannable spec (architecture, files to touch, verification plan) and ask for the green light to implement.
+"#;
+
+pub const SKILL_LEARN: &str = r#"---
+name: learn
+description: 'Persist a correction, setup, gotcha, or reusable workflow (/learn) into Keystone Memory, a project Rule, or a Skill so future sessions inherit it automatically.'
+---
+
+# Learn & Persist for Future Sessions
+
+Distill the lesson, correction, convention, or complex setup from the current conversation (or the user's note) and save it to the highest-leverage persistent layer in Keystone.
+
+## Choose the Right Destination
+
+1. **Keystone Memory (`memory_save`)** — Best for project facts, architectural invariants, environment gotchas, non-obvious build/test commands, or decisions anchored to specific files.
+   - Set `kind` (`invariant`, `decision`, `gotcha`, or `note`), attach comma-separated repo-relative `files` so git staleness detection stays accurate, and `pinned: true` only for universal project invariants. Never store secrets.
+2. **Path-Scoped Project Rule (`rule_save` -> `.claude/rules/<name>.md`)** — Best for concise (<50 line) coding standards or file-pattern conventions (`paths: ["src/**/*.ts"]`) that should enforce consistently across edits.
+3. **Reusable Skill (`skill_save` -> `.agents/skills/<slug>/SKILL.md` or global)** — Best for multi-step repeatable workflows the user will invoke again via `/<slug>`.
+
+## Workflow
+
+1. Identify the exact pitfall, fix, or workflow pattern from recent turns (inspect touched files if needed).
+2. If the destination or scope (project vs global) is ambiguous, ask one brief question; otherwise pick the cleanest fit and save directly using `memory_save`, `rule_save`, or `skill_save`.
+3. Confirm in 2–3 sentences exactly what was saved, where it lives, and how future sessions will automatically use it.
+"#;
+
+pub const SKILL_BABYSIT: &str = r#"---
+name: babysit
+description: 'Keep a pull request merge-ready (/babysit) by resolving clear conflicts, triaging unresolved review/bot comments, and fixing scoped CI failures.'
+---
+
+# Babysit PR
+
+Bring the current branch's pull request (or the PR number named by the user) to a clean, merge-ready state.
+
+## Workflow
+
+1. **Inspect PR Status:** Check `git status --short`, current branch, PR metadata, mergeable state, active review threads, and CI check status (`gh pr view`, `gh pr checks`).
+2. **Merge Conflicts:** Resolve clear conflicts cleanly while preserving the intent and correctness of both the PR branch and base branch. If two changes genuinely conflict in product/logic intent, abort the merge and ask the user for clarification.
+3. **Review & Bot Comments:** Fetch only active, unresolved comments (filter out already-resolved threads; read minimal required fields). Validate every review or automated bot comment against the actual code before acting — fix valid issues cleanly, and briefly explain any findings you disagree with or that need human confirmation.
+4. **Scoped CI Failures:** Diagnose and fix CI failures caused by this PR's changes.
+   - Never weaken, skip, or alter CI checks/workflows just to turn red checks green.
+   - Never make unrelated refactors outside this PR's scope.
+   - If a merge-blocking failure looks unrelated to this PR, check whether the branch is behind the base branch and merge latest base changes if upstream already fixed it.
+5. **Verify & Watch:** Run relevant local checks, push scoped fixes, and re-check PR status + CI checks until mergeable, green, and all active comments are triaged (or clearly report remaining external blockers).
+"#;
+
+pub const SKILL_SCHEDULE: &str = r#"---
+name: schedule
+description: 'Schedule recurring background tasks (/schedule, /loop) on Keystone native scheduler.'
+---
+
+# Schedule Recurring Task in Keystone
+
+Create, inspect, or refine scheduled background tasks that run automatically on Keystone's built-in scheduler and create reviewable threads in Workspace.
+
+## Workflow
+
+1. **Inspect Existing Schedules:** Call `automation_list` first so you never create duplicate schedules for the same check or workflow.
+2. **Gather Missing Fields (Concise):** Ensure you know:
+   - **Cadence** (`interval_mins`, e.g. `15`, `30`, `60`, `360`, `1440` daily, `10080` weekly).
+   - **Self-contained Task Prompt:** Each scheduled run starts in a fresh thread, so include exact repo checks, output expectations, and guardrails.
+   - **Permissions (`mode`):** Default to `"plan"` (read-only) for audits, monitors, and summaries; only use `"edit"` when the user explicitly wants automated code modifications.
+3. **Register on Keystone's Native Scheduler:** Call `automation_create` with `name`, `prompt`, `interval_mins`, `mode`, `seat` (optional), and `enabled`.
+4. **Confirm Clearly:** Report the automation name, cadence, permission mode, and note that the user can trigger **Run now**, toggle, or edit it anytime in **Settings → Automations**.
+"#;
+
+pub const SKILL_CREATE_SKILL: &str = r#"---
+name: create-skill
+description: 'Author a new reusable Keystone Agent Skill (/create-skill) with clean YAML frontmatter and progressive disclosure.'
+---
+
+# Create a Keystone Agent Skill
+
+Guide the user and directly author a high-craft `SKILL.md` that works across every agent CLI in Keystone and immediately appears as `/<slug>` in Workspace autocomplete.
+
+## Workflow
+
+1. **Gather Missing Essentials (skip anything already clear from conversation):**
+   - Purpose & trigger scenarios (WHAT it does and WHEN to apply it).
+   - Scope: **Project** (`.agents/skills/<slug>/SKILL.md` + automatic `.claude/skills/<slug>/SKILL.md` shim) or **Global** (available across all projects).
+   - Required inputs, templates, checklists, or helper scripts.
+2. **Respect Verbatim Copy:** If the user supplies exact wording to include, preserve it verbatim.
+3. **Author Concise, High-Signal `SKILL.md` (<500 lines):**
+   - YAML frontmatter with lowercase hyphenated `name` and specific third-person `description` containing trigger terms.
+   - Actionable numbered workflow, concrete examples, clear guardrails, no filler prose.
+   - Put deep reference docs one level deep beside `SKILL.md` if needed.
+4. **Save Directly:** Call Keystone's `skill_save` MCP tool (`scope: "global"` or `"project"`, `slug`, `content`).
+5. **Confirm:** Verify the saved path and remind the user they can invoke it immediately via `/<slug>` or edit it in **Settings → Guardrails & Skills**.
+"#;
+
+pub const SKILL_CREATE_RULE: &str = r#"---
+name: create-rule
+description: 'Create a persistent path-scoped coding rule (/create-rule) stored in .claude/rules/<name>.md.'
+---
+
+# Create a Project Rule
+
+Create concise, verifiable coding standards in `.claude/rules/<name>.md` so every coding session follows the team's conventions.
+
+## Workflow
+
+1. **Determine Scope & Patterns:** Infer from context when obvious; otherwise ask briefly whether the rule should always apply (`alwaysApply: true`) or only match specific file globs (e.g. `src/**/*.ts`, `crates/**/*.rs`, `ui/src/**/*.vue`).
+2. **Write Concise Rule (<50 lines, one concern per file):**
+   ```markdown
+   ---
+   description: Short summary of what this rule enforces
+   paths:
+     - "src/**/*.ts"
+   alwaysApply: false
+   ---
+
+   # Rule Title
+
+   - Actionable convention with concrete Do / Don't examples.
+   ```
+3. **Save Directly:** Call Keystone's `rule_save` MCP tool (`name`, `content`).
+4. **Confirm:** Show the saved path (`.claude/rules/<name>.md`) and note it can be edited anytime in **Settings → Guardrails & Skills**.
+"#;
+
+pub const SKILL_CREATE_HOOK: &str = r#"---
+name: create-hook
+description: 'Create a live executable Keystone lifecycle hook (/create-hook) for preToolUse, beforeShellExecution, postEdit, or afterTurn.'
+---
+
+# Create a Keystone Lifecycle Hook
+
+Create deterministic command hooks that actually execute inside Keystone's native hook engine across agent runs.
+
+## Supported Keystone Events
+
+- `beforeShellExecution` / `preToolUse` — Runs before shell commands (`keystone hook pre-tool`). Receives JSON on stdin (`{ event, command, cwd, project_id }`). Exit `0` allows; exit `2` or JSON `{"permission":"deny","agent_message":"..."}` blocks the command.
+- `postEdit` — Runs after file edits (`keystone hook post-edit` & post-turn across Codex/Gemini/Copilot). Receives `{ event, file_path, cwd, project_id }`.
+- `afterTurn` — Runs after an agent turn finishes (`{ event, thread_id, cwd, project_id, ok, edited_files }`).
+
+## Workflow
+
+1. **Clarify Requirements (infer from context when possible):**
+   - Scope: **Project** (`.keystone/hooks.json`, committed with the repo) or **Global** (all projects).
+   - Narrowest event + optional JS/Rust regex `matcher` (matches command string for shell hooks, file path for `postEdit`).
+   - `fail_closed`: `true` if hook failure/timeout should block the action, `false` to fail open.
+2. **Create Helper Script (if complex logic is needed):** Write a cross-platform script (verify any binary like `node`/`python`/`pwsh` exists on PATH first), then register the hook via Keystone's `hook_save` MCP tool (`scope`, `event`, `name`, `command`, `matcher`, `timeout`, `fail_closed`, `enabled`).
+3. **Smoke-Test:** Verify the hook command runs cleanly with sample JSON on stdin and confirm it appears in **Settings → Guardrails & Skills → Custom assets (Hooks)**.
+"#;
+
+pub const SKILL_CREATE_AUTOMATION: &str = r#"---
+name: create-automation
+description: 'Interactively design, test-run, and save a recurring Keystone scheduled automation (/create-automation).'
+---
+
+# Create a Keystone Automation
+
+Walk the user step-by-step from an idea to a verified recurring background automation running on Keystone's built-in scheduler.
+
+## Workflow
+
+1. **Capture Missing Details (skip anything already provided):**
+   - Trigger cadence (`interval_mins`: e.g. 15m, 30m, 1h, 6h, Daily, Weekly).
+   - What the agent should inspect/do and what concrete output to produce in the Workspace thread.
+   - Permission level (`plan` read-only by default; `edit` only if file modifications are explicitly requested).
+   - Check `automation_list` to avoid duplicates.
+2. **Propose Crisp Draft Summary:** Show a compact Markdown table (Name, Cadence, Project, Permissions, Self-contained Prompt) and ask for confirmation (or proceed directly if the user already gave every field and asked to create it now).
+3. **Save via `automation_create`:** Register the automation in Keystone's scheduler (`enabled: false` initially if the user wants a dry test run first, or `enabled: true` when confirmed).
+4. **Optional Test Run:** Offer to execute the task logic once right now to verify all tools/CLIs work cleanly, then point the user to **Settings → Automations** to run, pause, or edit it anytime.
+"#;
+
 pub fn builtin_skill_body(id_or_slug: &str) -> Option<&'static str> {
     match id_or_slug {
         "deslop" => Some(SKILL_DESLOP),
         "diff_reviewer" | "diff-reviewer" => Some(AGENT_DIFF_REVIEWER),
         "dev_testing_guide" | "dev-testing-guide" => Some(SKILL_DEV_TESTING_GUIDE),
         "release_changelog" | "release-changelog" => Some(SKILL_RELEASE_CHANGELOG),
+        "craft" | "impeccable" | "design" => Some(SKILL_CRAFT),
+        "goal" => Some(SKILL_GOAL),
+        "grill_me" | "grill-me" | "grill" => Some(SKILL_GRILL_ME),
+        "learn" => Some(SKILL_LEARN),
+        "babysit" => Some(SKILL_BABYSIT),
+        "schedule" | "loop" => Some(SKILL_SCHEDULE),
+        "create_skill" | "create-skill" => Some(SKILL_CREATE_SKILL),
+        "create_rule" | "create-rule" => Some(SKILL_CREATE_RULE),
+        "create_hook" | "create-hook" => Some(SKILL_CREATE_HOOK),
+        "create_automation" | "create-automation" | "automate" => Some(SKILL_CREATE_AUTOMATION),
         _ => None,
     }
 }
@@ -374,6 +744,16 @@ pub struct EffectivePolicy {
     pub skill_diff_reviewer: bool,
     pub skill_dev_testing_guide: bool,
     pub skill_release_changelog: bool,
+    pub skill_craft: bool,
+    pub skill_goal: bool,
+    pub skill_grill_me: bool,
+    pub skill_learn: bool,
+    pub skill_babysit: bool,
+    pub skill_schedule: bool,
+    pub skill_create_skill: bool,
+    pub skill_create_rule: bool,
+    pub skill_create_hook: bool,
+    pub skill_create_automation: bool,
 }
 
 fn parse_bool(s: Option<String>) -> Option<bool> {
@@ -416,6 +796,16 @@ impl EffectivePolicy {
             skill_diff_reviewer: on("skill.diff_reviewer"),
             skill_dev_testing_guide: on("skill.dev_testing_guide"),
             skill_release_changelog: on("skill.release_changelog"),
+            skill_craft: on("skill.craft"),
+            skill_goal: on("skill.goal"),
+            skill_grill_me: on("skill.grill_me"),
+            skill_learn: on("skill.learn"),
+            skill_babysit: on("skill.babysit"),
+            skill_schedule: on("skill.schedule"),
+            skill_create_skill: on("skill.create_skill"),
+            skill_create_rule: on("skill.create_rule"),
+            skill_create_hook: on("skill.create_hook"),
+            skill_create_automation: on("skill.create_automation"),
         }
     }
 
@@ -425,6 +815,16 @@ impl EffectivePolicy {
             "diff-reviewer" | "diff_reviewer" => self.skill_diff_reviewer,
             "dev-testing-guide" | "dev_testing_guide" => self.skill_dev_testing_guide,
             "release-changelog" | "release_changelog" => self.skill_release_changelog,
+            "craft" | "impeccable" | "design" => self.skill_craft,
+            "goal" => self.skill_goal,
+            "grill-me" | "grill_me" => self.skill_grill_me,
+            "learn" => self.skill_learn,
+            "babysit" => self.skill_babysit,
+            "schedule" | "loop" => self.skill_schedule,
+            "create-skill" | "create_skill" => self.skill_create_skill,
+            "create-rule" | "create_rule" => self.skill_create_rule,
+            "create-hook" | "create_hook" => self.skill_create_hook,
+            "create-automation" | "create_automation" => self.skill_create_automation,
             _ => false,
         }
     }
@@ -493,6 +893,16 @@ pub fn skill_quick_prompt(project_path: Option<&Path>, id_or_slug: &str) -> Opti
             "{} Write a plain-language release changelog from the unreleased git changes since the last release or default branch, ready to share with non-technical teammates.",
             source
         ),
+        "craft" => "/craft ".into(),
+        "goal" => "/goal ".into(),
+        "grill-me" => "/grill-me ".into(),
+        "learn" => "/learn ".into(),
+        "babysit" => "/babysit".into(),
+        "schedule" => "/schedule ".into(),
+        "create-skill" => "/create-skill ".into(),
+        "create-rule" => "/create-rule ".into(),
+        "create-hook" => "/create-hook ".into(),
+        "create-automation" => "/create-automation ".into(),
         _ => return None,
     };
     Some(prompt)
@@ -718,6 +1128,14 @@ pub fn build_rules_prompt(
                 .into(),
         );
     }
+    if policy.skill_craft && seat_id != "ollama" {
+        if let Some(ds_rel) = crate::design_system::find_design_doc(project_path) {
+            rules.push(format!(
+                "Project editable Style System lives in `{}` — read and follow its color tokens, typography, reusable components, and anti-slop bans before making UI edits (update via `design_system_save` or re-learn via `design_system_scan`).",
+                ds_rel
+            ));
+        }
+    }
 
     let mut skill_lines: Vec<String> = vec![];
     if include_skills && seat_id != "ollama" {
@@ -726,6 +1144,16 @@ pub fn build_rules_prompt(
             ("diff-reviewer", policy.skill_diff_reviewer, "read-only diff review using deslop & hygiene checks"),
             ("dev-testing-guide", policy.skill_dev_testing_guide, "write a plain-language QA testing guide from branch/PRs"),
             ("release-changelog", policy.skill_release_changelog, "write a plain-language release changelog from unreleased commits"),
+            ("craft", policy.skill_craft, "project Style System (DESIGN.md) + frontend design/critique/audit/polish"),
+            ("goal", policy.skill_goal, "persistent autonomous milestone mode"),
+            ("grill-me", policy.skill_grill_me, "interactive architecture/spec interview"),
+            ("learn", policy.skill_learn, "persist lessons to memory, rules, or skills"),
+            ("babysit", policy.skill_babysit, "resolve PR conflicts, comments, and CI"),
+            ("schedule", policy.skill_schedule, "schedule recurring tasks on Keystone's scheduler"),
+            ("create-skill", policy.skill_create_skill, "author a reusable SKILL.md"),
+            ("create-rule", policy.skill_create_rule, "author a path-scoped .claude/rules/*.md"),
+            ("create-hook", policy.skill_create_hook, "author an executable Keystone lifecycle hook"),
+            ("create-automation", policy.skill_create_automation, "design and register a scheduled automation"),
         ];
         for (slug, enabled, blurb) in entries {
             if !enabled {
@@ -780,6 +1208,16 @@ pub fn materialize_runtime(data_dir: &Path, store: &Store, project: &Project, se
         ("diff-reviewer", policy.skill_diff_reviewer, AGENT_DIFF_REVIEWER),
         ("dev-testing-guide", policy.skill_dev_testing_guide, SKILL_DEV_TESTING_GUIDE),
         ("release-changelog", policy.skill_release_changelog, SKILL_RELEASE_CHANGELOG),
+        ("craft", policy.skill_craft, SKILL_CRAFT),
+        ("goal", policy.skill_goal, SKILL_GOAL),
+        ("grill-me", policy.skill_grill_me, SKILL_GRILL_ME),
+        ("learn", policy.skill_learn, SKILL_LEARN),
+        ("babysit", policy.skill_babysit, SKILL_BABYSIT),
+        ("schedule", policy.skill_schedule, SKILL_SCHEDULE),
+        ("create-skill", policy.skill_create_skill, SKILL_CREATE_SKILL),
+        ("create-rule", policy.skill_create_rule, SKILL_CREATE_RULE),
+        ("create-hook", policy.skill_create_hook, SKILL_CREATE_HOOK),
+        ("create-automation", policy.skill_create_automation, SKILL_CREATE_AUTOMATION),
     ];
     for (slug, enabled, body) in built_ins {
         let sdir = skills_dir.join(slug);
@@ -835,14 +1273,18 @@ pub fn materialize_runtime(data_dir: &Path, store: &Store, project: &Project, se
             let cli_s = shell_path(&cli);
             let cwd_s = shell_path(root);
             let mut hooks = serde_json::Map::new();
-            if policy.block_destructive || policy.block_secrets || policy.in_app_browser {
-                let cmd = format!("\"{}\" hook pre-tool --project \"{}\" --cwd \"{}\"", cli_s, project.id, cwd_s);
-                hooks.insert(
-                    "PreToolUse".into(),
-                    json!([{ "matcher": "Bash", "hooks": [{ "type": "command", "command": cmd, "timeout": 5 }] }]),
-                );
-            }
-            if policy.auto_format {
+            let has_custom_post = !crate::workstation::load_hooks_for_event(data_dir, Some(root), "postEdit").is_empty();
+            // Always register PreToolUse hook for deterministic guardrails, custom shell hooks,
+            // AND interactive Keystone permission approvals (Request Review / Auto).
+            let cmd = format!("\"{}\" hook pre-tool --project \"{}\" --cwd \"{}\"", cli_s, project.id, cwd_s);
+            hooks.insert(
+                "PreToolUse".into(),
+                json!([{
+                    "matcher": "Bash|Edit|Write|NotebookEdit|WebFetch|WebSearch|mcp__.*",
+                    "hooks": [{ "type": "command", "command": cmd, "timeout": 1800 }]
+                }]),
+            );
+            if policy.auto_format || has_custom_post {
                 let cmd = format!("\"{}\" hook post-edit --project \"{}\" --cwd \"{}\"", cli_s, project.id, cwd_s);
                 hooks.insert(
                     "PostToolUse".into(),
@@ -870,6 +1312,16 @@ pub fn materialize_runtime(data_dir: &Path, store: &Store, project: &Project, se
                 ("deslop", policy.skill_deslop, SKILL_DESLOP),
                 ("dev-testing-guide", policy.skill_dev_testing_guide, SKILL_DEV_TESTING_GUIDE),
                 ("release-changelog", policy.skill_release_changelog, SKILL_RELEASE_CHANGELOG),
+                ("craft", policy.skill_craft, SKILL_CRAFT),
+                ("goal", policy.skill_goal, SKILL_GOAL),
+                ("grill-me", policy.skill_grill_me, SKILL_GRILL_ME),
+                ("learn", policy.skill_learn, SKILL_LEARN),
+                ("babysit", policy.skill_babysit, SKILL_BABYSIT),
+                ("schedule", policy.skill_schedule, SKILL_SCHEDULE),
+                ("create-skill", policy.skill_create_skill, SKILL_CREATE_SKILL),
+                ("create-rule", policy.skill_create_rule, SKILL_CREATE_RULE),
+                ("create-hook", policy.skill_create_hook, SKILL_CREATE_HOOK),
+                ("create-automation", policy.skill_create_automation, SKILL_CREATE_AUTOMATION),
             ] {
                 if enabled && repo_skill_override(root, slug).is_none() {
                     let sdir = plugin_skills.join(slug);
@@ -1127,6 +1579,210 @@ pub fn check_bash_command(cmd: &str, project_path: Option<&Path>, policy: &Effec
     Ok(())
 }
 
+/// Execute matching custom hooks from `<data_dir>/hooks.json` and `<cwd>/.keystone/hooks.json`.
+/// Returns `Ok(())` when allowed or `Err(reason)` when a hook exits 2, returns `permission:"deny"`,
+/// or fails while `fail_closed` is set.
+pub fn run_custom_hooks(
+    data_dir: &Path,
+    project_path: Option<&Path>,
+    event: &str,
+    match_target: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    let hooks = crate::workstation::load_hooks_for_event(data_dir, project_path, event);
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let stdin_bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    for h in hooks {
+        if !h.matcher.trim().is_empty() {
+            let Ok(re) = Regex::new(h.matcher.trim()) else { continue };
+            if !re.is_match(match_target) {
+                continue;
+            }
+        }
+        let mut cmd = if cfg!(windows) {
+            let mut c = crate::util::command(Path::new("cmd.exe"));
+            c.args(["/C", &h.command]);
+            c
+        } else {
+            let mut c = crate::util::command(Path::new("sh"));
+            c.args(["-c", &h.command]);
+            c
+        };
+        if let Some(root) = project_path {
+            if root.is_dir() {
+                cmd.current_dir(root);
+            }
+        }
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let Ok(mut child) = cmd.spawn() else {
+            if h.fail_closed {
+                return Err(format!("Blocked by Keystone hook `{}`: failed to launch command.", h.name));
+            }
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(&stdin_bytes);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(h.timeout.clamp(1, 60));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break None,
+            }
+        };
+        let Some(status) = status else {
+            if h.fail_closed {
+                return Err(format!("Blocked by Keystone hook `{}`: timed out after {}s.", h.name, h.timeout));
+            }
+            continue;
+        };
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        if let Some(mut o) = child.stdout.take() {
+            use std::io::Read;
+            let _ = o.read_to_string(&mut stdout);
+        }
+        if let Some(mut e) = child.stderr.take() {
+            use std::io::Read;
+            let _ = e.read_to_string(&mut stderr);
+        }
+        let code = status.code().unwrap_or(1);
+        if code == 2 {
+            let msg = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().to_string()
+            } else {
+                format!("Blocked by Keystone hook `{}`.", h.name)
+            };
+            return Err(msg);
+        }
+        if let Ok(resp) = serde_json::from_str::<Value>(stdout.trim()) {
+            let perm = resp.get("permission").and_then(|x| x.as_str()).unwrap_or("");
+            if perm.eq_ignore_ascii_case("deny") || perm.eq_ignore_ascii_case("block") {
+                let msg = resp
+                    .get("agent_message")
+                    .or_else(|| resp.get("user_message"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("Blocked by Keystone hook `{}`.", h.name));
+                return Err(msg);
+            }
+        }
+        if !status.success() && h.fail_closed {
+            let msg = stderr.trim();
+            return Err(if msg.is_empty() {
+                format!("Blocked by Keystone hook `{}` (exit {}).", h.name, code)
+            } else {
+                format!("Blocked by Keystone hook `{}`: {}", h.name, msg)
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Interactive entry point for `keystone hook pre-tool`.
+/// Returns `(exit_code, stdout_json, stderr_msg)`.
+/// 1. Enforces deterministic built-in guardrails and custom `beforeShellExecution` hooks (exit 2 blocks).
+/// 2. When invoked inside a Keystone thread (`KEYSTONE_API_URL` + `KEYSTONE_THREAD_ID`), queries
+///    Keystone's interactive `ApprovalHub` (`POST /api/approvals/hook`) and emits Claude Code's
+///    `hookSpecificOutput.permissionDecision` JSON (`"allow"` or `"deny"`) on stdout.
+pub fn run_hook_pre_tool_interactive(store: &Store, project_id: Option<&str>, cwd: Option<&Path>, stdin_json: &str) -> (i32, String, String) {
+    let (guard_code, guard_err) = run_hook_pre_tool(store, project_id, cwd, stdin_json);
+    if guard_code != 0 {
+        return (guard_code, String::new(), guard_err);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(stdin_json) else {
+        return (0, String::new(), String::new());
+    };
+    let tool_name = v.get("tool_name").and_then(|x| x.as_str()).unwrap_or("");
+    let tool_input = v.get("tool_input").cloned().unwrap_or(Value::Null);
+    let cmd = tool_input.get("command").and_then(|c| c.as_str()).unwrap_or("");
+
+    let api_url = std::env::var("KEYSTONE_API_URL").unwrap_or_default();
+    let thread_id = std::env::var("KEYSTONE_THREAD_ID").unwrap_or_default();
+    if api_url.trim().is_empty() || thread_id.trim().is_empty() || tool_name.is_empty() {
+        return (0, String::new(), String::new());
+    }
+
+    let mode = std::env::var("KEYSTONE_MODE").unwrap_or_else(|_| "auto".into());
+    let norm_mode = crate::approvals::normalize_mode(&mode);
+    if norm_mode == "turbo" {
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "permissionDecisionReason": "Allowed by Keystone Turbo mode"
+            }
+        })
+        .to_string();
+        return (0, out, String::new());
+    }
+
+    let seat = std::env::var("KEYSTONE_SEAT").unwrap_or_else(|_| "claude".into());
+    let pid = project_id
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| std::env::var("KEYSTONE_PROJECT_ID").ok())
+        .unwrap_or_default();
+    let cwd_s = cwd.map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+
+    let url = format!("{}/api/approvals/hook", api_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(1860))
+        .build();
+    let payload = json!({
+        "thread_id": thread_id,
+        "project_id": pid,
+        "seat": seat,
+        "mode": norm_mode,
+        "tool_name": tool_name,
+        "command": cmd,
+        "cwd": cwd_s,
+        "tool_input": tool_input,
+    });
+    match agent.post(&url).set("Content-Type", "application/json").send_json(payload) {
+        Ok(resp) => {
+            if let Ok(val) = resp.into_json::<Value>() {
+                let allowed = val.get("allowed").and_then(|x| x.as_bool()).unwrap_or(false);
+                let reason = val.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": if allowed { "allow" } else { "deny" },
+                        "permissionDecisionReason": if !reason.is_empty() {
+                            reason
+                        } else if allowed {
+                            "Approved in Keystone"
+                        } else {
+                            "Denied by user in Keystone"
+                        }
+                    }
+                })
+                .to_string();
+                return (0, out, String::new());
+            }
+            (0, String::new(), String::new())
+        }
+        Err(_) => (0, String::new(), String::new()),
+    }
+}
+
 /// Entry point for `keystone hook pre-tool`. Reads Claude hook JSON from stdin; returns exit code (0 allow, 2 block).
 pub fn run_hook_pre_tool(store: &Store, project_id: Option<&str>, cwd: Option<&Path>, stdin_json: &str) -> (i32, String) {
     let Ok(v) = serde_json::from_str::<Value>(stdin_json) else { return (0, String::new()) };
@@ -1139,7 +1795,16 @@ pub fn run_hook_pre_tool(store: &Store, project_id: Option<&str>, cwd: Option<&P
         return (0, String::new());
     }
     let policy = EffectivePolicy::resolve(store, project_id);
-    match check_bash_command(cmd, cwd, &policy) {
+    if let Err(msg) = check_bash_command(cmd, cwd, &policy) {
+        return (2, msg);
+    }
+    let payload = json!({
+        "event": "beforeShellExecution",
+        "command": cmd,
+        "project_id": project_id.unwrap_or(""),
+        "cwd": cwd.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+    });
+    match run_custom_hooks(&crate::util::data_dir(), cwd, "beforeShellExecution", cmd, &payload) {
         Ok(()) => (0, String::new()),
         Err(msg) => (2, msg),
     }
@@ -1308,9 +1973,6 @@ pub fn format_file(project_path: &Path, raw_file: &str) -> Result<bool, String> 
 /// Entry point for `keystone hook post-edit`. Reads Claude hook JSON from stdin; returns exit code (0 ok, 2 validation error).
 pub fn run_hook_post_edit(store: &Store, project_id: Option<&str>, cwd: Option<&Path>, stdin_json: &str) -> (i32, String) {
     let policy = EffectivePolicy::resolve(store, project_id);
-    if !policy.auto_format {
-        return (0, String::new());
-    }
     let Ok(v) = serde_json::from_str::<Value>(stdin_json) else { return (0, String::new()) };
     let file_path = v
         .get("tool_input")
@@ -1322,8 +1984,19 @@ pub fn run_hook_post_edit(store: &Store, project_id: Option<&str>, cwd: Option<&
     }
     let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = cwd.unwrap_or(&fallback_cwd);
-    match format_file(root, file_path) {
-        Ok(_) => (0, String::new()),
+    if policy.auto_format {
+        if let Err(msg) = format_file(root, file_path) {
+            return (2, msg);
+        }
+    }
+    let payload = json!({
+        "event": "postEdit",
+        "file_path": file_path,
+        "project_id": project_id.unwrap_or(""),
+        "cwd": root.to_string_lossy().to_string(),
+    });
+    match run_custom_hooks(&crate::util::data_dir(), Some(root), "postEdit", file_path, &payload) {
+        Ok(()) => (0, String::new()),
         Err(msg) => (2, msg),
     }
 }
@@ -1333,16 +2006,35 @@ pub fn run_hook_post_edit(store: &Store, project_id: Option<&str>, cwd: Option<&
 pub fn format_edited_files(project_path: &Path, files: &[String]) -> usize {
     let mut seen = std::collections::HashSet::new();
     let mut count = 0usize;
+    let data = crate::util::data_dir();
     for f in files {
         let key = f.trim().replace('\\', "/");
-        if key.is_empty() || !seen.insert(key) {
+        if key.is_empty() || !seen.insert(key.clone()) {
             continue;
         }
         if matches!(format_file(project_path, f), Ok(true)) {
             count += 1;
         }
+        let payload = json!({
+            "event": "postEdit",
+            "file_path": key,
+            "cwd": project_path.to_string_lossy().to_string(),
+        });
+        let _ = run_custom_hooks(&data, Some(project_path), "postEdit", &key, &payload);
     }
     count
+}
+
+/// Run enabled `afterTurn` / `stop` custom hooks once a thread turn finishes.
+pub fn run_after_turn_hooks(data_dir: &Path, project_path: Option<&Path>, thread_id: &str, ok: bool, edited_files: &[String]) {
+    let payload = json!({
+        "event": "afterTurn",
+        "thread_id": thread_id,
+        "ok": ok,
+        "edited_files": edited_files,
+        "cwd": project_path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+    });
+    let _ = run_custom_hooks(data_dir, project_path, "afterTurn", thread_id, &payload);
 }
 
 #[cfg(test)]
@@ -1363,6 +2055,16 @@ mod tests {
             skill_diff_reviewer: true,
             skill_dev_testing_guide: true,
             skill_release_changelog: true,
+            skill_craft: true,
+            skill_goal: true,
+            skill_grill_me: true,
+            skill_learn: true,
+            skill_babysit: true,
+            skill_schedule: true,
+            skill_create_skill: true,
+            skill_create_rule: true,
+            skill_create_hook: true,
+            skill_create_automation: true,
         }
     }
 
@@ -1462,6 +2164,49 @@ mod tests {
         let b_cop = materialize_runtime(&data, &store, &proj, "copilot", false);
         assert!(b_cop.copilot_deny_args.contains(&"--deny-tool=read(.env)".to_string()));
         assert!(b_cop.copilot_deny_args.contains(&"--deny-tool=shell(rm -rf:*)".to_string()));
+
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn custom_hooks_save_match_and_block_or_allow() {
+        let data = std::env::temp_dir().join(format!("keystone-hk-data-{}", crate::util::new_id("h")));
+        let repo = std::env::temp_dir().join(format!("keystone-hk-repo-{}", crate::util::new_id("h")));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let proj = Project {
+            id: "p_hk".into(),
+            path: repo.to_string_lossy().into(),
+            name: "repo".into(),
+            created_at: 0,
+            opened_at: 0,
+            pinned: false,
+        };
+        let deny_cmd = if cfg!(windows) { "exit /b 2" } else { "exit 2" };
+        let saved = crate::workstation::save_custom_hook(
+            &data,
+            Some(&proj),
+            &json!({
+                "scope": "p_hk",
+                "event": "beforeShellExecution",
+                "name": "Block deploy",
+                "command": deny_cmd,
+                "matcher": "deploy-prod",
+                "fail_closed": true,
+                "enabled": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved.event, "beforeShellExecution");
+        assert!(repo.join(".keystone/hooks.json").is_file());
+
+        // Matching command is blocked (exit 2); non-matching command passes cleanly.
+        assert!(run_custom_hooks(&data, Some(&repo), "beforeShellExecution", "npm run deploy-prod", &json!({})).is_err());
+        assert!(run_custom_hooks(&data, Some(&repo), "beforeShellExecution", "npm test", &json!({})).is_ok());
+
+        crate::workstation::delete_custom_hook(&data, Some(&proj), "p_hk", &saved.id).unwrap();
+        assert!(run_custom_hooks(&data, Some(&repo), "beforeShellExecution", "npm run deploy-prod", &json!({})).is_ok());
 
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&repo);

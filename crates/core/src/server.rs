@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::{audit, browser, chrome, computer, debug, dream, files, git, guardrails, lighthouse, media, memory, openrouter, optimizer, pricing, runner, tiering, updater, voice, workstation, Engine};
+use crate::{approvals, audit, browser, chrome, computer, debug, design_system, dream, files, git, guardrails, lighthouse, media, memory, openrouter, optimizer, pricing, runner, slash, tiering, updater, voice, workstation, Engine};
 
 #[derive(RustEmbed)]
 #[folder = "../../ui/dist/"]
@@ -623,6 +623,8 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             "computer": eng.computer.status(eng),
             "openrouter": openrouter::status(eng),
             "updates": eng.updater.snapshot(eng),
+            "approvals": eng.approvals.list_pending(None),
+            "permissions": approvals::snapshot(&eng.store),
         })),
         (Method::Get, ["seats"]) => ok(json!({ "seats": eng.seats(q.get("refresh").is_some()), "limits": limits(eng), "setup": eng.setup.all() })),
         (Method::Get, ["limits"]) => ok(crate::limits::snapshot(eng)),
@@ -756,7 +758,11 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             let seat = if bs("seat").is_empty() { "claude".to_string() } else { bs("seat") };
             let model = if bs("model").is_empty() { "auto".to_string() } else { bs("model") };
             let effort = tiering::normalize_effort(&bs("effort"));
-            let mode = if bs("mode").is_empty() { "edit".to_string() } else { bs("mode") };
+            let mode = if bs("mode").is_empty() {
+                approvals::default_mode(&eng.store).to_string()
+            } else {
+                approvals::normalize_mode(&bs("mode")).to_string()
+            };
             let wt_branch = bs("worktree_branch");
             let wt_base = bs("worktree_base");
             let mut wt_path = bs("worktree_path");
@@ -807,8 +813,10 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
                 t.effort = tiering::normalize_effort(v);
             }
             if let Some(v) = body.get("mode").and_then(|x| x.as_str()) {
-                if ["plan", "edit", "full"].contains(&v) {
-                    t.mode = v.to_string();
+                let norm = approvals::normalize_mode(v);
+                if t.mode != norm {
+                    eng.approvals.clear_thread_grants(&t.id);
+                    t.mode = norm.to_string();
                 }
             }
             if let Some(pid) = body.get("project_id").and_then(|x| x.as_str()) {
@@ -959,11 +967,77 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             };
             let thread = eng.store.get_thread(id).map(|t| thread_json(eng, &t)).unwrap_or(Value::Null);
             let queue = runner::queue_list(eng, id);
-            ok(json!({ "events": events, "thread": thread, "queue": queue }))
+            let pending_approvals = eng.approvals.list_pending(Some(id));
+            ok(json!({ "events": events, "thread": thread, "queue": queue, "approvals": pending_approvals }))
         }
         (Method::Post, ["threads", id, "send"]) => {
             let attachments = body.get("attachments").and_then(|x| x.as_array()).cloned().unwrap_or_default();
             from_res(runner::send_with_attachments(eng, id, &bs("text"), false, attachments))
+        }
+        (Method::Post, ["threads", id, "btw"]) => {
+            let seat = body.get("seat").and_then(|x| x.as_str());
+            from_res(runner::run_btw(eng, Some(id), None, seat, &bs("question")))
+        }
+        (Method::Post, ["btw"]) => {
+            let tid = body.get("thread_id").and_then(|x| x.as_str());
+            let pid = body.get("project_id").and_then(|x| x.as_str());
+            let seat = body.get("seat").and_then(|x| x.as_str());
+            from_res(runner::run_btw(eng, tid, pid, seat, &bs("question")))
+        }
+        (Method::Get, ["slash", "commands"]) => {
+            let proj = q.get("project").filter(|s| !s.is_empty()).and_then(|id| eng.store.get_project(id));
+            ok(slash::describe_commands(&eng.data_dir, &eng.store, proj.as_ref()))
+        }
+        (Method::Post, ["slash", "schedule"]) => {
+            let raw = bs("args");
+            let pid = bs("project_id");
+            let seat = bs("seat");
+            let Some(parsed) = slash::parse_schedule_input(&raw) else {
+                return ok(json!({ "parsed": false }));
+            };
+            if pid.is_empty() || eng.store.get_project(&pid).is_none() {
+                return fail(400, "Select a workspace first to schedule a recurring automation.");
+            }
+            let payload = json!({
+                "project_id": pid,
+                "name": parsed.name,
+                "prompt": parsed.prompt,
+                "seat": if seat.is_empty() { "claude".to_string() } else { seat },
+                "model": "auto",
+                "mode": parsed.mode,
+                "interval_mins": parsed.interval_mins,
+                "enabled": true,
+            });
+            match workstation::create_or_update_automation(&eng.store, &payload, None) {
+                Ok(auto) => ok(json!({ "parsed": true, "cadence": parsed.cadence_label, "automation": auto })),
+                Err(e) => fail(400, e),
+            }
+        }
+        // ---- Keystone Craft editable Style System (DESIGN.md) ----
+        (Method::Get, ["design-system"]) => {
+            let Some(proj) = q.get("project").filter(|s| !s.is_empty()).and_then(|id| eng.store.get_project(id)) else {
+                return fail(400, "Choose a project to inspect its Style System.");
+            };
+            ok(design_system::inspect_project(Path::new(&proj.path), &proj.name))
+        }
+        (Method::Post, ["design-system", "scan"]) => {
+            let Some(proj) = eng.store.get_project(&bs("project_id")) else {
+                return fail(404, "Project not found");
+            };
+            let save = body.get("save").and_then(|x| x.as_bool()).unwrap_or(true);
+            let path = body.get("path").and_then(|x| x.as_str());
+            from_res(design_system::scan_and_optionally_save(Path::new(&proj.path), &proj.name, save, path))
+        }
+        (Method::Put, ["design-system"]) => {
+            let Some(proj) = eng.store.get_project(&bs("project_id")) else {
+                return fail(404, "Project not found");
+            };
+            let md = body.get("markdown").and_then(|x| x.as_str());
+            let structured: Option<design_system::StyleSystem> = body
+                .get("parsed")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let path = body.get("path").and_then(|x| x.as_str());
+            from_res(design_system::save_project(Path::new(&proj.path), &proj.name, md, structured.as_ref(), path))
         }
         (Method::Post, ["threads", id, "voice-event"]) => from_res(voice::record_thread_voice_event(eng, id, body)),
         (Method::Get, ["threads", id, "queue"]) => ok(json!({ "items": runner::queue_list(eng, id) })),
@@ -1726,11 +1800,103 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             Some(p) => from_res(workstation::delete_project_rule(&p, q.get("name").unwrap_or("")).map(|_| json!({ "ok": true }))),
             None => fail(404, "Project not found"),
         },
+        (Method::Get, ["custom", "hooks"]) => {
+            let proj = q.get("project").filter(|s| !s.is_empty()).and_then(|id| eng.store.get_project(id));
+            ok(json!({ "hooks": workstation::list_custom_hooks(&eng.data_dir, proj.as_ref()) }))
+        }
+        (Method::Put, ["custom", "hooks"]) => {
+            let scope = bs("scope");
+            let proj = if scope.is_empty() || scope == "global" { None } else { eng.store.get_project(&scope) };
+            from_res(workstation::save_custom_hook(&eng.data_dir, proj.as_ref(), body).map(|h| json!(h)))
+        }
+        (Method::Delete, ["custom", "hooks"]) => {
+            let scope = q.get("scope").unwrap_or("global");
+            let id = q.get("id").unwrap_or("");
+            let proj = if scope.is_empty() || scope == "global" { None } else { eng.store.get_project(scope) };
+            from_res(workstation::delete_custom_hook(&eng.data_dir, proj.as_ref(), scope, id).map(|_| json!({ "ok": true })))
+        }
         (Method::Get, ["automations"]) => ok(json!({ "items": eng.store.list_automations(q.get("project")) })),
         (Method::Post, ["automations"]) => from_res(workstation::create_or_update_automation(&eng.store, body, None).map(|a| json!(a))),
         (Method::Put, ["automations", id]) => from_res(workstation::create_or_update_automation(&eng.store, body, Some(id)).map(|a| json!(a))),
         (Method::Delete, ["automations", id]) => from_res(eng.store.delete_automation(id).map(|_| json!({ "ok": true }))),
         (Method::Post, ["automations", id, "run"]) => from_res(workstation::run_automation_now(eng, id)),
+
+        // ---- interactive approvals & local permissions ----
+        (Method::Get, ["approvals"]) => ok(json!({
+            "pending": eng.approvals.list_pending(q.get("thread")),
+            "permissions": approvals::snapshot(&eng.store),
+        })),
+        (Method::Post, ["approvals", id, "resolve"]) => {
+            let dec = approvals::ApprovalDecision {
+                action: bs("action"),
+                pattern: bs("pattern"),
+                scope: bs("scope"),
+                reason: bs("reason"),
+                answers: body.get("answers").cloned().unwrap_or(Value::Null),
+            };
+            from_res(eng.approvals.resolve(eng, id, dec))
+        }
+        (Method::Post, ["approvals", "hook"]) => {
+            let thread_id = bs("thread_id");
+            let project_id = bs("project_id");
+            let seat = if bs("seat").is_empty() { "claude".to_string() } else { bs("seat") };
+            let mode = if bs("mode").is_empty() {
+                eng.store
+                    .get_thread(&thread_id)
+                    .map(|t| t.mode)
+                    .unwrap_or_else(|| approvals::default_mode(&eng.store).to_string())
+            } else {
+                bs("mode")
+            };
+            let tool_name = bs("tool_name");
+            let command = bs("command");
+            let cwd = bs("cwd");
+            let reason = bs("reason");
+            let kind = if !bs("kind").is_empty() {
+                bs("kind")
+            } else if !command.is_empty() || tool_name.eq_ignore_ascii_case("bash") {
+                "command".into()
+            } else if approvals::is_file_edit_tool(&tool_name) {
+                "file_change".into()
+            } else {
+                "tool".into()
+            };
+            let details = body.get("details").cloned().unwrap_or_else(|| body.get("tool_input").cloned().unwrap_or(Value::Null));
+            let is_escalated = body.get("escalated").and_then(|x| x.as_bool()).unwrap_or(false);
+            let dec = approvals::check_or_prompt(
+                eng,
+                &thread_id,
+                &project_id,
+                &seat,
+                &mode,
+                &kind,
+                &tool_name,
+                &command,
+                &cwd,
+                &reason,
+                details,
+                is_escalated,
+                None,
+            );
+            ok(json!({
+                "allowed": dec.is_allowed(),
+                "action": dec.action,
+                "reason": dec.reason,
+            }))
+        }
+        (Method::Get, ["permissions"]) => ok(approvals::snapshot(&eng.store)),
+        (Method::Put, ["permissions", "default"]) => {
+            from_res(approvals::set_default_mode(&eng.store, &bs("mode")).map(|_| approvals::snapshot(&eng.store)))
+        }
+        (Method::Post, ["permissions", "rules"]) => {
+            let kind = bs("kind");
+            let pattern = bs("pattern");
+            let scope = bs("scope");
+            from_res(approvals::add_rule(&eng.store, &kind, &pattern, &scope).map(|r| json!({ "rule": r, "permissions": approvals::snapshot(&eng.store) })))
+        }
+        (Method::Delete, ["permissions", "rules", id]) => {
+            from_res(approvals::delete_rule(&eng.store, id).map(|_| approvals::snapshot(&eng.store)))
+        }
 
         // ---- auto / live updates (GitHub Releases + latest.json) ----
         (Method::Get, ["updates"]) => ok(json!(eng.updater.snapshot(eng))),

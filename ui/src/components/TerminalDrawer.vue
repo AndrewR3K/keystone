@@ -281,7 +281,8 @@ function startResize(e: PointerEvent) {
   dragging.value = true
   panels.bottomDragging = true
   const move = (ev: PointerEvent) => {
-    const next = Math.round(Math.min(620, Math.max(140, h0 - (ev.clientY - y0))))
+    const maxH = Math.max(320, Math.round(window.innerHeight * 0.8))
+    const next = Math.round(Math.min(maxH, Math.max(120, h0 - (ev.clientY - y0))))
     height.value = next
     panels.bottomHeight = next
   }
@@ -538,7 +539,7 @@ onBeforeUnmount(() => {
 }
 .td-grip {
   position: absolute;
-  top: -3px;
+  top: 0;
   left: 0;
   right: 0;
   height: 6px;

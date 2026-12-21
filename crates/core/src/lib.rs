@@ -10,11 +10,13 @@
 //!
 //! Frontends (desktop shell, browser, editor extensions) talk to it over loopback HTTP.
 
+pub mod approvals;
 pub mod audit;
 pub mod browser;
 pub mod chrome;
 pub mod computer;
 pub mod debug;
+pub mod design_system;
 pub mod dream;
 pub mod extensions;
 pub mod files;
@@ -36,6 +38,7 @@ pub mod runner;
 pub mod seats;
 pub mod server;
 pub mod setup;
+pub mod slash;
 pub mod store;
 pub mod term;
 pub mod tiering;
@@ -77,6 +80,8 @@ pub struct Engine {
     pub updater: updater::UpdateHub,
     /// Background memory reflection / consolidation ("Dreaming") hub.
     pub dream: dream::DreamHub,
+    /// Interactive tool/command approvals & local permission rules.
+    pub approvals: approvals::ApprovalHub,
     /// Active loopback HTTP URL (e.g. `http://127.0.0.1:4318`) once `server::start` binds.
     api_url: Mutex<String>,
     seats_cache: Mutex<Option<(Instant, Vec<seats::Seat>)>>,
@@ -106,6 +111,7 @@ impl Engine {
             computer: computer::ComputerHub::default(),
             updater: updater::UpdateHub::default(),
             dream: dream::DreamHub::default(),
+            approvals: approvals::ApprovalHub::default(),
             api_url: Mutex::new(String::new()),
             seats_cache: Mutex::new(None),
         }))

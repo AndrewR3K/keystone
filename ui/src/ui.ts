@@ -421,7 +421,7 @@ export const panels = reactive({
   rightOpen: initialRightOpen,
   rightTabs: initialRightTabs as RightTabId[],
   rightActiveTab: initialRightActive as RightTabId,
-  rightWidth: Math.max(360, Number(localStorage.getItem('ks.right.w') || localStorage.getItem('ks.browser.w')) || 520),
+  rightWidth: Math.max(240, Number(localStorage.getItem('ks.right.w') || localStorage.getItem('ks.browser.w')) || 520),
   rightDragging: false,
   rightTransitioning: false,
   changesCount: 0,
@@ -429,7 +429,7 @@ export const panels = reactive({
   // Kept in sync with rightOpen / rightActiveTab for backward compatibility across views & shortcuts.
   wsChanges: initialRightOpen && initialRightActive === 'changes',
   browser: initialRightOpen && initialRightActive === 'browser',
-  browserWidth: Math.max(360, Number(localStorage.getItem('ks.right.w') || localStorage.getItem('ks.browser.w')) || 520),
+  browserWidth: Math.max(240, Number(localStorage.getItem('ks.right.w') || localStorage.getItem('ks.browser.w')) || 520),
   browserDragging: false,
   terminal: false,
   bottomHeight: Math.min(540, Math.max(160, Number(localStorage.getItem('ks.term.h')) || 250)),
@@ -489,8 +489,9 @@ export function toggleRightTab(tab: RightTabId) {
     openRightTab(tab)
   }
 }
-export function setRightWidth(w: number) {
-  const clamped = Math.round(Math.max(360, Math.min(Math.max(520, window.innerWidth * 0.68), w)))
+export function setRightWidth(w: number, maxOverride?: number) {
+  const max = maxOverride ?? Math.max(480, Math.round(window.innerWidth - 260))
+  const clamped = Math.round(Math.max(240, Math.min(max, w)))
   panels.rightWidth = clamped
   panels.browserWidth = clamped
   localStorage.setItem('ks.right.w', String(clamped))
@@ -533,8 +534,8 @@ export function toggleCodeChat() {
   setCodeChat(!panels.codeChat)
 }
 export function setCodeChatWidth(w: number) {
-  const max = Math.max(420, Math.min(720, Math.round(window.innerWidth * 0.52)))
-  const clamped = Math.round(Math.max(320, Math.min(max, w)))
+  const max = Math.max(420, Math.round(window.innerWidth - 280))
+  const clamped = Math.round(Math.max(240, Math.min(max, w)))
   panels.codeChatWidth = clamped
   localStorage.setItem('ks.code.chat.w', String(clamped))
 }

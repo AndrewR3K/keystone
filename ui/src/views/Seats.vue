@@ -19,6 +19,12 @@ import {
   seatSupportsEffort,
   effortLevelsForSeat,
   defaultEffortForTier,
+  PERMISSION_MODES,
+  refreshPermissions,
+  setDefaultPermissionMode,
+  addPermissionRule,
+  deletePermissionRule,
+  type PermissionMode,
   seatNeed,
   setting,
   settingBool,
@@ -47,6 +53,7 @@ import Icon from '../components/Icon.vue'
 import Picker from '../components/Picker.vue'
 import SeatSetup from '../components/SeatSetup.vue'
 import WorkstationPanels from '../components/WorkstationPanels.vue'
+import DesignSystemEditor from '../components/DesignSystemEditor.vue'
 import ExtensionsPanel from '../components/ExtensionsPanel.vue'
 
 // ------------------------------------------------------------------ navigation & tablist
@@ -829,6 +836,47 @@ watch(guardScope, () => {
   loadGuardrails()
 })
 onMounted(() => loadGuardrails())
+
+// ---- Local Permissions default mode & always-allow rules ---------------------------------
+const permRuleForm = reactive({
+  kind: 'command' as 'command' | 'tool',
+  pattern: '',
+})
+const permRuleBusy = ref(false)
+onMounted(() => void refreshPermissions())
+
+async function pickDefaultPermMode(mode: PermissionMode) {
+  try {
+    await setDefaultPermissionMode(mode)
+    toast(`Default Local Permissions set to ${PERMISSION_MODES.find((m) => m.id === mode)?.label || mode}`, 'success', { duration: 1800 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not update default permission mode', 'error')
+  }
+}
+
+async function createAllowRule() {
+  const pat = permRuleForm.pattern.trim()
+  if (!pat || permRuleBusy.value) return
+  permRuleBusy.value = true
+  try {
+    await addPermissionRule(permRuleForm.kind, pat, guardScope.value || 'global')
+    permRuleForm.pattern = ''
+    toast(`Always allowing "${pat}"`, 'success', { duration: 1800 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not add allow rule', 'error')
+  } finally {
+    permRuleBusy.value = false
+  }
+}
+
+async function removeAllowRule(id: string) {
+  try {
+    await deletePermissionRule(id)
+    toast('Allow rule removed', 'success', { duration: 1600 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not remove rule', 'error')
+  }
+}
 
 // ---- Lighthouse & in-app browser integration ---------------------------------------------
 interface LighthouseStatus {
@@ -2328,6 +2376,79 @@ function openDockedBrowser() {
                 <span v-if="guardScope && guardData.has_db_wrapper" class="chip good">DB target wrapper detected (raw prisma migrate guarded)</span>
               </div>
 
+              <section class="s-group">
+                <div class="s-group-head">
+                  <div>
+                    <h3>Local Permissions &amp; interactive approvals</h3>
+                    <p class="small muted">Choose the default approval mode for new chats and manage command/tool prefixes that run without prompting.</p>
+                  </div>
+                  <span class="chip accent">
+                    <Icon :name="PERMISSION_MODES.find((m) => m.id === state.permissions.default_mode)?.icon || 'shield'" :size="11" />
+                    Default: {{ PERMISSION_MODES.find((m) => m.id === state.permissions.default_mode)?.label || state.permissions.default_mode }}
+                  </span>
+                </div>
+
+                <div class="perm-mode-grid" role="radiogroup" aria-label="Default Local Permissions">
+                  <button
+                    v-for="m in PERMISSION_MODES"
+                    :key="m.id"
+                    type="button"
+                    role="radio"
+                    class="panel perm-mode-card"
+                    :class="{ on: state.permissions.default_mode === m.id, risky: m.risky }"
+                    :aria-checked="state.permissions.default_mode === m.id"
+                    @click="pickDefaultPermMode(m.id)"
+                  >
+                    <div class="perm-mode-top">
+                      <Icon :name="m.icon" :size="15" />
+                      <strong>{{ m.label }}</strong>
+                      <span v-if="state.permissions.default_mode === m.id" class="chip accent">Default</span>
+                    </div>
+                    <p class="small muted">{{ m.desc }}</p>
+                  </button>
+                </div>
+
+                <div class="panel s-surface" style="margin-top: 10px">
+                  <div class="s-row">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Always-allow command &amp; tool rules</span>
+                      <p class="small muted">Commands matching these prefixes (e.g. <span class="mono">npm run dev</span>, <span class="mono">cargo test</span>) or tools run without asking in Request Review and Auto modes.</p>
+                    </div>
+                    <div class="s-row-ctrl upd-field-ctrl">
+                      <select v-model="permRuleForm.kind" class="field" style="width: 112px; flex: none">
+                        <option value="command">Command</option>
+                        <option value="tool">Tool</option>
+                      </select>
+                      <input
+                        v-model="permRuleForm.pattern"
+                        class="field mono"
+                        type="text"
+                        :placeholder="permRuleForm.kind === 'command' ? 'npm run dev' : 'mcp__notion__*'"
+                        @keydown.enter="createAllowRule"
+                      />
+                      <button type="button" class="btn sm primary" :disabled="permRuleBusy || !permRuleForm.pattern.trim()" @click="createAllowRule">
+                        <Icon name="plus" :size="12" /> Add
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="state.permissions.rules.length" class="s-row perm-rules-row">
+                    <div class="perm-rules-list">
+                      <div v-for="r in state.permissions.rules" :key="r.id" class="perm-rule-chip">
+                        <span class="chip">{{ r.kind }}</span>
+                        <span class="mono small">{{ r.pattern }}</span>
+                        <span class="small faint">{{ r.scope === 'global' ? 'Global' : state.projects.find((p) => p.id === r.scope)?.name || 'Project' }}</span>
+                        <button type="button" class="icon-btn" aria-label="Remove allow rule" @click="removeAllowRule(r.id)">
+                          <Icon name="x" :size="12" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-else class="s-row">
+                    <p class="small faint" style="margin: 0">No custom rules yet. Click <strong>Always allow</strong> on any approval prompt or add a prefix above.</p>
+                  </div>
+                </div>
+              </section>
+
               <section v-if="guardData" class="s-group">
                 <div class="s-group-head">
                   <div>
@@ -2436,6 +2557,8 @@ function openDockedBrowser() {
                   </div>
                 </div>
               </section>
+
+              <DesignSystemEditor :project-id="guardScope || state.projectId" />
 
               <WorkstationPanels section="assets" :scope-project-id="guardScope" @counts="onAssetsCounts" />
             </div>
@@ -4169,6 +4292,61 @@ function openDockedBrowser() {
   border-radius: var(--r-sm, 6px);
   background: var(--bg-2);
   min-width: 0;
+}
+
+.perm-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+.perm-mode-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 12px;
+  text-align: left;
+  cursor: pointer;
+  border: 1px solid var(--line);
+  transition: border-color var(--t-fast) ease, background-color var(--t-fast) ease;
+}
+.perm-mode-card:hover {
+  background: var(--hover);
+}
+.perm-mode-card.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-wash) 26%, var(--surface));
+}
+.perm-mode-card.risky.on {
+  border-color: var(--warn);
+}
+.perm-mode-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.perm-mode-card p {
+  margin: 0;
+  line-height: 1.38;
+}
+.perm-rules-row {
+  padding-top: 8px;
+  padding-bottom: 10px;
+}
+.perm-rules-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+.perm-rule-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 8px;
+  border-radius: var(--r-sm, 6px);
+  border: 1px solid var(--line);
+  background: var(--sunken);
 }
 
 .s-tier-cell {

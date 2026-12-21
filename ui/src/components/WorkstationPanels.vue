@@ -327,7 +327,7 @@ onBeforeUnmount(() => {
   if (workiqPoll) window.clearInterval(workiqPoll)
 })
 
-// ------------------------------------------------------------------ Custom Skills & Rules Editor
+// ------------------------------------------------------------------ Custom Skills, Rules & Hooks Editor
 interface CustomSkill {
   scope: string
   slug: string
@@ -339,17 +339,48 @@ interface ProjectRule {
   path: string
   content: string
 }
+interface CustomHook {
+  id: string
+  scope: string
+  event: string
+  name: string
+  command: string
+  matcher: string
+  timeout: number
+  fail_closed: boolean
+  enabled: boolean
+  path: string
+}
 
 const assetProjectId = ref(props.scopeProjectId ?? state.projectId ?? '')
 const customSkills = ref<CustomSkill[]>([])
 const projectRules = ref<ProjectRule[]>([])
-const editorTab = ref<'skill' | 'rule'>('skill')
+const customHooks = ref<CustomHook[]>([])
+const editorTab = ref<'skill' | 'rule' | 'hook'>('skill')
 const skillScope = ref('global')
 const skillSlug = ref('')
 const skillBody = ref('')
 const ruleName = ref('')
 const ruleBody = ref('')
+const hookDraft = reactive({
+  id: '',
+  scope: 'global',
+  event: 'beforeShellExecution',
+  name: '',
+  command: '',
+  matcher: '',
+  timeout: 10,
+  fail_closed: false,
+  enabled: true,
+})
 const savingAsset = ref(false)
+
+const HOOK_EVENTS = [
+  { value: 'beforeShellExecution', label: 'beforeShellExecution (gate shell commands)' },
+  { value: 'preToolUse', label: 'preToolUse (before tool calls)' },
+  { value: 'postEdit', label: 'postEdit (after file edits)' },
+  { value: 'afterTurn', label: 'afterTurn (when agent finishes a turn)' },
+]
 
 const SKILL_TEMPLATE = `---\nname: my-skill\ndescription: Short description of when agents should use this workflow.\n---\n\n# My Skill\n\n1. Inspect the relevant files first.\n2. Apply the checklist cleanly.\n3. Verify with the narrowest test or check.\n`
 const RULE_TEMPLATE = `---\npaths:\n  - "src/**/*.ts"\n---\n\n# Rule title\n\n- Keep conventions concise and verifiable.\n`
@@ -368,6 +399,7 @@ async function loadAssets() {
     const r = await api.get('custom/assets' + qs({ project: assetProjectId.value || undefined }))
     customSkills.value = r.skills || []
     projectRules.value = r.rules || []
+    customHooks.value = r.hooks || []
     emitCounts()
   } catch {
     /* ignore */
@@ -444,6 +476,76 @@ async function deleteRule(r: ProjectRule) {
     toast(e.message, 'error')
   }
 }
+function newHook() {
+  editorTab.value = 'hook'
+  Object.assign(hookDraft, {
+    id: '',
+    scope: assetProjectId.value || 'global',
+    event: 'beforeShellExecution',
+    name: '',
+    command: '',
+    matcher: '',
+    timeout: 10,
+    fail_closed: false,
+    enabled: true,
+  })
+}
+function editHook(h: CustomHook) {
+  editorTab.value = 'hook'
+  Object.assign(hookDraft, {
+    id: h.id,
+    scope: h.scope || 'global',
+    event: h.event,
+    name: h.name,
+    command: h.command,
+    matcher: h.matcher || '',
+    timeout: h.timeout || 10,
+    fail_closed: !!h.fail_closed,
+    enabled: h.enabled !== false,
+  })
+}
+async function saveHook() {
+  if (!hookDraft.command.trim()) return
+  savingAsset.value = true
+  try {
+    await api.put('custom/hooks', {
+      id: hookDraft.id || undefined,
+      scope: hookDraft.scope,
+      event: hookDraft.event,
+      name: hookDraft.name.trim(),
+      command: hookDraft.command.trim(),
+      matcher: hookDraft.matcher.trim(),
+      timeout: Number(hookDraft.timeout) || 10,
+      fail_closed: hookDraft.fail_closed,
+      enabled: hookDraft.enabled,
+    })
+    toast(`Saved hook "${hookDraft.name.trim() || hookDraft.event}"`, 'success')
+    await loadAssets()
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    savingAsset.value = false
+  }
+}
+async function toggleHook(h: CustomHook, enabled: boolean) {
+  try {
+    await api.put('custom/hooks', { ...h, enabled })
+    await loadAssets()
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function deleteHook(h: CustomHook) {
+  const ok = await confirm({ title: `Delete hook "${h.name}"?`, body: `Removes this hook from ${h.path}.`, confirmLabel: 'Delete', danger: true })
+  if (!ok) return
+  try {
+    await api.del('custom/hooks' + qs({ scope: h.scope || 'global', id: h.id }))
+    toast(`Deleted hook "${h.name}"`, 'success')
+    await loadAssets()
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
 
 // ------------------------------------------------------------------ Scheduled Automations
 interface Automation {
@@ -475,13 +577,17 @@ const autoDraft = reactive({
 })
 
 const INTERVALS = [
+  { value: '5', label: 'Every 5 min' },
   { value: '15', label: 'Every 15 min' },
+  { value: '30', label: 'Every 30 min' },
   { value: '60', label: 'Every hour' },
   { value: '360', label: 'Every 6 hours' },
   { value: '1440', label: 'Daily' },
+  { value: '10080', label: 'Weekly' },
 ]
 
 function intervalLabel(mins: number) {
+  if (mins >= 10080 && mins % 10080 === 0) return mins === 10080 ? 'Weekly' : `Every ${mins / 10080}w`
   if (mins >= 1440) return `Every ${Math.round(mins / 1440)}d`
   if (mins >= 60) return `Every ${Math.round(mins / 60)}h`
   return `Every ${mins}m`
@@ -569,7 +675,7 @@ function emitCounts() {
     mcp: managedMcp.value.filter((x) => x.enabled).length + externalMcp.value.length,
     automationsActive: automations.value.filter((x) => x.enabled).length,
     automationsTotal: automations.value.length,
-    assets: customSkills.value.length + projectRules.value.length,
+    assets: customSkills.value.length + projectRules.value.length + customHooks.value.length,
   })
 }
 
@@ -914,19 +1020,19 @@ defineExpose({
     </div>
   </section>
 
-  <!-- Custom Skills & Path Rules Editor -->
+  <!-- Custom Skills, Rules & Hooks Editor -->
   <section v-if="showAssets" class="wp-group">
     <div class="wp-head">
       <div>
-        <h3>Custom skills &amp; project rules</h3>
+        <h3>Custom skills, project rules &amp; lifecycle hooks</h3>
         <p class="small muted">
-          Author global skills available across every project, or project-local <span class="mono">.agents/skills/</span> and <span class="mono">.claude/rules/</span> files.
+          Author global or project <span class="mono">.agents/skills/</span> (live as <span class="mono">/slug</span>), <span class="mono">.claude/rules/</span> path rules, and executable <span class="mono">.keystone/hooks.json</span> hooks.
         </p>
       </div>
       <Picker
         v-if="state.projects.length && scopeProjectId === undefined"
         v-model="assetProjectId"
-        label="Project for custom skills and rules"
+        label="Project for custom skills, rules and hooks"
         heading="Project"
         :options="projectOptions"
         style="min-width: 180px"
@@ -940,18 +1046,19 @@ defineExpose({
           <div class="row-end">
             <button type="button" class="btn sm" @click="newSkill"><Icon name="plus" :size="12" /> Skill</button>
             <button v-if="assetProjectId" type="button" class="btn sm" @click="newRule"><Icon name="plus" :size="12" /> Rule</button>
+            <button type="button" class="btn sm" @click="newHook"><Icon name="plus" :size="12" /> Hook</button>
           </div>
         </div>
 
-        <div v-if="!customSkills.length && !projectRules.length" class="wp-empty small muted">
-          <span>No custom skills or rules yet. Create one to start editing.</span>
+        <div v-if="!customSkills.length && !projectRules.length && !customHooks.length" class="wp-empty small muted">
+          <span>No custom skills, rules, or hooks yet. Create one here or run <span class="mono">/create-skill</span>, <span class="mono">/create-rule</span>, or <span class="mono">/create-hook</span>.</span>
         </div>
 
         <div v-else class="wp-sublist">
           <div v-for="s in customSkills" :key="s.scope + ':' + s.slug" class="wp-subrow">
             <div class="wp-row-main">
               <div class="wp-row-title">
-                <strong class="mono">{{ s.slug }}</strong>
+                <strong class="mono">/{{ s.slug }}</strong>
                 <span class="chip" :class="s.scope === 'global' ? 'accent' : 'good'">{{ s.scope === 'global' ? 'Global' : 'Repo' }}</span>
               </div>
               <span class="small faint mono truncate">{{ s.path }}</span>
@@ -975,15 +1082,48 @@ defineExpose({
               <button type="button" class="icon-btn" aria-label="Delete rule" @click="deleteRule(r)"><Icon name="trash" :size="14" /></button>
             </div>
           </div>
+
+          <div v-for="h in customHooks" :key="h.scope + ':' + h.id" class="wp-subrow">
+            <div class="wp-row-main">
+              <div class="wp-row-title">
+                <strong>{{ h.name }}</strong>
+                <span class="chip accent mono">{{ h.event }}</span>
+                <span v-if="h.matcher" class="chip mono">{{ h.matcher }}</span>
+                <span class="chip">{{ h.scope === 'global' ? 'Global' : 'Repo' }}</span>
+              </div>
+              <span class="small faint mono truncate">{{ h.command }}</span>
+            </div>
+            <div class="wp-row-ctrl">
+              <input
+                class="switch"
+                type="checkbox"
+                role="switch"
+                :aria-label="'Enable hook ' + h.name"
+                :checked="h.enabled"
+                @change="toggleHook(h, ($event.target as HTMLInputElement).checked)"
+              />
+              <button type="button" class="btn sm quiet" @click="editHook(h)">Edit</button>
+              <button type="button" class="icon-btn" aria-label="Delete hook" @click="deleteHook(h)"><Icon name="trash" :size="14" /></button>
+            </div>
+          </div>
         </div>
       </div>
 
       <div class="panel wp-pane">
         <div class="wp-pane-head">
-          <h4>{{ editorTab === 'skill' ? 'Skill editor (SKILL.md)' : 'Rule editor (.claude/rules/*.md)' }}</h4>
+          <h4>
+            {{
+              editorTab === 'skill'
+                ? 'Skill editor (SKILL.md)'
+                : editorTab === 'rule'
+                  ? 'Rule editor (.claude/rules/*.md)'
+                  : 'Hook editor (.keystone/hooks.json)'
+            }}
+          </h4>
           <div class="seg" role="group" aria-label="Editor kind">
             <button type="button" :aria-pressed="editorTab === 'skill'" @click="editorTab = 'skill'">Skill</button>
             <button v-if="assetProjectId" type="button" :aria-pressed="editorTab === 'rule'" @click="editorTab = 'rule'">Rule</button>
+            <button type="button" :aria-pressed="editorTab === 'hook'" @click="editorTab = 'hook'">Hook</button>
           </div>
         </div>
 
@@ -1008,7 +1148,7 @@ defineExpose({
             </div>
           </template>
 
-          <template v-else>
+          <template v-else-if="editorTab === 'rule'">
             <div>
               <label class="lbl" for="rl-name">Rule filename</label>
               <input id="rl-name" v-model="ruleName" class="field mono wide" placeholder="rule-name (saved as .claude/rules/<name>.md)" />
@@ -1019,6 +1159,48 @@ defineExpose({
             </div>
             <div class="row-end">
               <button type="button" class="btn sm primary" :disabled="!assetProjectId || !ruleName.trim() || !ruleBody.trim() || savingAsset" @click="saveRule">Save rule</button>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="row-grid">
+              <div>
+                <label class="lbl" for="hk-name">Hook name</label>
+                <input id="hk-name" v-model="hookDraft.name" class="field wide" placeholder="Guard production deploys" />
+              </div>
+              <div>
+                <label class="lbl">Scope</label>
+                <Picker v-model="hookDraft.scope" label="Hook scope" heading="Save hook to" :options="skillScopeOptions" style="width: 100%" />
+              </div>
+            </div>
+            <div class="row-grid">
+              <div>
+                <label class="lbl" for="hk-ev">Lifecycle event</label>
+                <select id="hk-ev" v-model="hookDraft.event" class="field wide">
+                  <option v-for="ev in HOOK_EVENTS" :key="ev.value" :value="ev.value">{{ ev.label }}</option>
+                </select>
+              </div>
+              <div>
+                <label class="lbl" for="hk-match">Matcher regex (optional)</label>
+                <input id="hk-match" v-model="hookDraft.matcher" class="field mono wide" placeholder="curl|wget or \.prisma$" />
+              </div>
+            </div>
+            <div>
+              <label class="lbl" for="hk-cmd">Command (receives event JSON on stdin · exit 2 blocks)</label>
+              <input id="hk-cmd" v-model="hookDraft.command" class="field mono wide" placeholder="node .keystone/hooks/check.mjs" />
+            </div>
+            <div class="row-grid">
+              <div>
+                <label class="lbl" for="hk-to">Timeout (seconds)</label>
+                <input id="hk-to" v-model.number="hookDraft.timeout" type="number" min="1" max="60" class="field num wide" />
+              </div>
+              <label class="hk-toggle">
+                <input v-model="hookDraft.fail_closed" class="switch" type="checkbox" role="switch" />
+                <span class="small">Fail closed (block on error/timeout)</span>
+              </label>
+            </div>
+            <div class="row-end">
+              <button type="button" class="btn sm primary" :disabled="!hookDraft.command.trim() || savingAsset" @click="saveHook">Save hook</button>
             </div>
           </template>
         </div>
@@ -1271,6 +1453,13 @@ defineExpose({
   resize: vertical;
   font-size: 12.5px;
   line-height: 1.5;
+}
+.hk-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 18px;
+  cursor: pointer;
 }
 @container settings (max-width: 720px) {
   .wp-split,

@@ -1106,7 +1106,8 @@ pub fn list_custom_assets(data_dir: &Path, project: Option<&Project>) -> Value {
 
     skills.sort_by(|a, b| a["slug"].as_str().cmp(&b["slug"].as_str()));
     rules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    json!({ "skills": skills, "rules": rules })
+    let hooks = list_custom_hooks(data_dir, project);
+    json!({ "skills": skills, "rules": rules, "hooks": hooks })
 }
 
 pub fn save_custom_skill(data_dir: &Path, project: Option<&Project>, scope: &str, raw_slug: &str, content: &str) -> Result<Value, String> {
@@ -1183,6 +1184,239 @@ pub fn delete_project_rule(project: &Project, raw_name: &str) -> Result<(), Stri
 }
 
 // ---------------------------------------------------------------------------------------------
+// Custom Lifecycle Hooks (`<data_dir>/hooks.json` global & `.keystone/hooks.json` project)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomHook {
+    pub id: String,
+    #[serde(default)]
+    pub scope: String,
+    pub event: String,
+    #[serde(default)]
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub matcher: String,
+    #[serde(default = "default_hook_timeout")]
+    pub timeout: u64,
+    #[serde(default)]
+    pub fail_closed: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub path: String,
+}
+
+fn default_hook_timeout() -> u64 {
+    10
+}
+
+pub fn valid_hook_event(ev: &str) -> Option<&'static str> {
+    match ev.trim() {
+        "preToolUse" | "PreToolUse" | "pre_tool" => Some("preToolUse"),
+        "beforeShellExecution" | "before_shell" => Some("beforeShellExecution"),
+        "postEdit" | "PostToolUse" | "afterFileEdit" | "post_edit" => Some("postEdit"),
+        "afterTurn" | "stop" | "Stop" | "after_turn" => Some("afterTurn"),
+        _ => None,
+    }
+}
+
+fn hooks_file_path(data_dir: &Path, project: Option<&Project>, scope: &str) -> Result<PathBuf, String> {
+    if scope.is_empty() || scope == "global" {
+        Ok(data_dir.join("hooks.json"))
+    } else {
+        let proj = project.ok_or("Project not found")?;
+        Ok(Path::new(&proj.path).join(".keystone").join("hooks.json"))
+    }
+}
+
+fn read_hooks_file(path: &Path, scope: &str, display_path: &str) -> Vec<CustomHook> {
+    let Ok(raw) = std::fs::read_to_string(path) else { return vec![] };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return vec![] };
+    let Some(map) = v.get("hooks").and_then(|x| x.as_object()) else { return vec![] };
+    let mut out = vec![];
+    for (ev_key, arr) in map {
+        let Some(norm_ev) = valid_hook_event(ev_key) else { continue };
+        for (idx, item) in arr.as_array().into_iter().flatten().enumerate() {
+            let cmd = item.get("command").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if cmd.is_empty() {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("{}_{}", norm_ev, idx + 1));
+            let name = item
+                .get("name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| id.clone());
+            let matcher = item.get("matcher").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let timeout = item.get("timeout").and_then(|x| x.as_u64()).unwrap_or(10).clamp(1, 60);
+            let fail_closed = item
+                .get("fail_closed")
+                .or_else(|| item.get("failClosed"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let enabled = item.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+            out.push(CustomHook {
+                id,
+                scope: scope.to_string(),
+                event: norm_ev.to_string(),
+                name,
+                command: cmd,
+                matcher,
+                timeout,
+                fail_closed,
+                enabled,
+                path: display_path.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn write_hooks_file(path: &Path, list: &[CustomHook]) -> Result<(), String> {
+    let mut hooks_map: Map<String, Value> = Map::new();
+    for h in list {
+        let entry = json!({
+            "id": h.id,
+            "name": h.name,
+            "command": h.command,
+            "matcher": h.matcher,
+            "timeout": h.timeout.clamp(1, 60),
+            "failClosed": h.fail_closed,
+            "enabled": h.enabled,
+        });
+        hooks_map
+            .entry(h.event.clone())
+            .or_insert_with(|| Value::Array(vec![]))
+            .as_array_mut()
+            .unwrap()
+            .push(entry);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let doc = json!({ "version": 1, "hooks": Value::Object(hooks_map) });
+    let body = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
+    std::fs::write(path, body).map_err(|e| e.to_string())
+}
+
+pub fn list_custom_hooks(data_dir: &Path, project: Option<&Project>) -> Vec<CustomHook> {
+    let gpath = data_dir.join("hooks.json");
+    let mut out = read_hooks_file(&gpath, "global", &gpath.to_string_lossy());
+    if let Some(p) = project {
+        let root = Path::new(&p.path);
+        let ppath = root.join(".keystone").join("hooks.json");
+        out.extend(read_hooks_file(&ppath, &p.id, ".keystone/hooks.json"));
+    }
+    out
+}
+
+/// Load all enabled hooks for one event across global `<data_dir>/hooks.json` and project `.keystone/hooks.json`.
+pub fn load_hooks_for_event(data_dir: &Path, project_path: Option<&Path>, event: &str) -> Vec<CustomHook> {
+    let Some(norm) = valid_hook_event(event) else { return vec![] };
+    let mut out = read_hooks_file(&data_dir.join("hooks.json"), "global", "hooks.json");
+    if let Some(root) = project_path {
+        out.extend(read_hooks_file(&root.join(".keystone").join("hooks.json"), "project", ".keystone/hooks.json"));
+    }
+    out.into_iter()
+        .filter(|h| {
+            if !h.enabled {
+                return false;
+            }
+            if norm == "preToolUse" || norm == "beforeShellExecution" {
+                h.event == "preToolUse" || h.event == "beforeShellExecution"
+            } else {
+                h.event == norm
+            }
+        })
+        .collect()
+}
+
+pub fn save_custom_hook(data_dir: &Path, project: Option<&Project>, body: &Value) -> Result<CustomHook, String> {
+    let s = |k: &str| body.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let scope = {
+        let sc = s("scope");
+        if sc.is_empty() { "global".into() } else { sc }
+    };
+    let event = valid_hook_event(&s("event"))
+        .ok_or("Hook event must be one of: preToolUse, beforeShellExecution, postEdit, afterTurn.")?
+        .to_string();
+    let command = s("command");
+    if command.is_empty() {
+        return Err("Hook command cannot be empty.".into());
+    }
+    let matcher = s("matcher");
+    if !matcher.is_empty() {
+        regex::Regex::new(&matcher).map_err(|e| format!("Invalid regex matcher: {}", e))?;
+    }
+    let name = {
+        let n = s("name");
+        if n.is_empty() {
+            command.split_whitespace().next().unwrap_or("hook").to_string()
+        } else {
+            n
+        }
+    };
+    let id = {
+        let raw_id = s("id");
+        if raw_id.is_empty() { new_id("hook") } else { clean_slug(&raw_id)? }
+    };
+    let timeout = body.get("timeout").and_then(|x| x.as_u64()).unwrap_or(10).clamp(1, 60);
+    let fail_closed = body
+        .get("fail_closed")
+        .or_else(|| body.get("failClosed"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let enabled = body.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+
+    let file = hooks_file_path(data_dir, project, &scope)?;
+    let display = if scope == "global" {
+        file.to_string_lossy().to_string()
+    } else {
+        ".keystone/hooks.json".to_string()
+    };
+    let mut existing = read_hooks_file(&file, &scope, &display);
+    let hook = CustomHook {
+        id: id.clone(),
+        scope: scope.clone(),
+        event,
+        name,
+        command,
+        matcher,
+        timeout,
+        fail_closed,
+        enabled,
+        path: display,
+    };
+    if let Some(slot) = existing.iter_mut().find(|h| h.id == id) {
+        *slot = hook.clone();
+    } else {
+        existing.push(hook.clone());
+    }
+    write_hooks_file(&file, &existing)?;
+    Ok(hook)
+}
+
+pub fn delete_custom_hook(data_dir: &Path, project: Option<&Project>, scope: &str, id: &str) -> Result<(), String> {
+    let sc = if scope.is_empty() { "global" } else { scope };
+    let file = hooks_file_path(data_dir, project, sc)?;
+    if !file.is_file() {
+        return Ok(());
+    }
+    let display = file.to_string_lossy().to_string();
+    let mut existing = read_hooks_file(&file, sc, &display);
+    existing.retain(|h| h.id != id);
+    write_hooks_file(&file, &existing)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Scheduled automations
 // ---------------------------------------------------------------------------------------------
 
@@ -1197,7 +1431,7 @@ pub fn create_or_update_automation(store: &Store, body: &Value, existing_id: Opt
     if name.is_empty() || prompt.is_empty() {
         return Err("An automation needs both a name and a prompt.".into());
     }
-    let interval_mins = body.get("interval_mins").and_then(|x| x.as_i64()).unwrap_or(60).clamp(5, 43_200);
+    let interval_mins = body.get("interval_mins").and_then(|x| x.as_i64()).unwrap_or(60).clamp(1, 43_200);
     let enabled = body.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
     let seat = {
         let v = s("seat");
@@ -1240,7 +1474,7 @@ pub fn run_automation_now(eng: &Arc<Engine>, id: &str) -> Result<Value, String> 
     let thread = eng.store.create_thread(&a.project_id, &a.seat, &a.model, &a.mode, "", "", &title)?;
     let now = now_ms();
     a.last_run_at = now;
-    a.next_run_at = if a.enabled { now + a.interval_mins.max(5) * 60_000 } else { 0 };
+    a.next_run_at = if a.enabled { now + a.interval_mins.max(1) * 60_000 } else { 0 };
     a.last_thread_id = thread.id.clone();
     match runner::send(eng, &thread.id, &a.prompt, false) {
         Ok(_) => {

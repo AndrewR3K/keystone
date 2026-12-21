@@ -582,9 +582,9 @@ onBeforeUnmount(() => {
 }
 .main-view-body.split-code-chat .ws-host.docked {
   flex: none;
-  width: min(var(--code-chat-w, 430px), 46cqi);
-  min-width: 280px;
-  max-width: 100%;
+  width: var(--code-chat-w, 430px);
+  min-width: 240px;
+  max-width: calc(100% - 240px);
   border-left: 1px solid var(--line);
 }
 .code-chat-resize {
