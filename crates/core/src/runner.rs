@@ -91,6 +91,13 @@ impl Live {
         seq
     }
 
+    fn emit_phase(&self, store: &Store, thread_id: &str, label: &str, detail: &str) {
+        let mut eph = lock(&self.ephemeral);
+        eph.retain(|e| e.kind != "phase");
+        drop(eph);
+        let _ = self.emit(store, thread_id, "phase", json!({ "label": label, "detail": detail }), false);
+    }
+
     fn drop_deltas(&self, block_id: &str) {
         lock(&self.ephemeral).retain(|e| e.data.get("id").and_then(|x| x.as_str()) != Some(block_id));
     }
@@ -262,6 +269,11 @@ impl<'a> Sink<'a> {
     fn status(&self, text: &str) {
         self.emit("status", json!({ "text": text }), true);
     }
+    fn phase(&self, label: &str, detail: &str) {
+        let clean = strip_root(detail, &self.root);
+        let clean = truncate(clean.trim(), 180);
+        self.live.emit_phase(&self.eng.store, &self.thread_id, label, &clean);
+    }
     fn error(&self, text: &str) {
         self.emit("error", json!({ "text": text }), true);
     }
@@ -322,6 +334,57 @@ fn s<'v>(v: &'v Value, key: &str) -> &'v str {
 }
 fn n(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(|x| x.as_i64()).unwrap_or(0)
+}
+
+/// Extract a quick human-readable target (`file_path`, `command`, `pattern`, `query`, `url`)
+/// from an incomplete streaming JSON tool-input buffer so the user sees what a tool is preparing
+/// immediately instead of waiting 15+ seconds for the full file edit payload to finish generating.
+fn extract_partial_tool_hint(frag: &str) -> Option<String> {
+    for key in ["file_path", "path", "command", "cmd", "pattern", "query", "url", "description"] {
+        let needle = format!("\"{}\"", key);
+        let Some(pos) = frag.find(&needle) else { continue };
+        let rest = &frag[pos + needle.len()..];
+        let Some(colon) = rest.find(':') else { continue };
+        let after = rest[colon + 1..].trim_start();
+        if !after.starts_with('"') {
+            continue;
+        }
+        let mut out = String::new();
+        let mut esc = false;
+        for ch in after[1..].chars() {
+            if esc {
+                match ch {
+                    'n' => out.push(' '),
+                    't' => out.push(' '),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    other => out.push(other),
+                }
+                esc = false;
+                continue;
+            }
+            if ch == '\\' {
+                esc = true;
+                continue;
+            }
+            if ch == '"' {
+                let clean = out.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+                break;
+            }
+            out.push(ch);
+            if out.len() >= 140 {
+                let clean = out.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// One-line description of a tool call from its input object.
@@ -571,9 +634,11 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
     scrub_env(&mut cmd);
 
     let mut blocks: HashMap<String, usize> = HashMap::new();
+    let mut pending_tools: HashMap<String, (String, String, bool)> = HashMap::new();
     let mut last_ctx = 0i64;
     let mut requests = 0i64;
     let live = sink.live;
+    sink.phase("Connecting to Claude Code", model);
     let res = run_process(live, cmd, Some(prompt), |line| {
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
         let sub = v.get("parent_tool_use_id").map(|x| !x.is_null()).unwrap_or(false);
@@ -582,8 +647,22 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
                 "init" => {
                     sink.out.session = Some(s(&v, "session_id").to_string());
                     sink.out.model = Some(s(&v, "model").to_string());
+                    sink.phase("Thinking", s(&v, "model"));
                 }
                 "api_retry" => sink.status("The API asked for a retry. Waiting…"),
+                "task_started" | "task_progress" => {
+                    let desc = s(&v, "description");
+                    let desc = if desc.is_empty() { s(&v, "summary") } else { desc };
+                    if !desc.is_empty() {
+                        sink.phase("Subagent", desc);
+                    }
+                }
+                "hook_started" => {
+                    let hn = s(&v, "hook_name");
+                    if !hn.is_empty() {
+                        sink.phase("Running hook", hn);
+                    }
+                }
                 _ => {}
             },
             "stream_event" => {
@@ -593,14 +672,46 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
                 let ev = &v["event"];
                 let mid = s(&v, "api_message_id");
                 match s(ev, "type") {
+                    "content_block_start" => {
+                        let id = format!("{}:{}", mid, n(ev, "index"));
+                        let cb = &ev["content_block"];
+                        match s(cb, "type") {
+                            "thinking" => sink.phase("Thinking", ""),
+                            "text" => sink.phase("Writing reply", ""),
+                            "tool_use" => {
+                                let tname = s(cb, "name").to_string();
+                                if !tname.is_empty() {
+                                    sink.phase(&format!("Preparing {}", tname), "");
+                                    pending_tools.insert(id, (tname, String::new(), false));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     "content_block_delta" => {
                         let id = format!("{}:{}", mid, n(ev, "index"));
                         let d = &ev["delta"];
                         match s(d, "type") {
                             "text_delta" => sink.delta(&id, "text", s(d, "text")),
                             "thinking_delta" => sink.delta(&id, "thinking", s(d, "thinking")),
+                            "input_json_delta" => {
+                                if let Some((tname, buf, hinted)) = pending_tools.get_mut(&id) {
+                                    if !*hinted && buf.len() < 1200 {
+                                        buf.push_str(s(d, "partial_json"));
+                                        if let Some(hint) = extract_partial_tool_hint(buf) {
+                                            *hinted = true;
+                                            let lbl = format!("Preparing {}", tname);
+                                            sink.phase(&lbl, &hint);
+                                        }
+                                    }
+                                }
+                            }
                             _ => {}
                         }
+                    }
+                    "content_block_stop" => {
+                        let id = format!("{}:{}", mid, n(ev, "index"));
+                        pending_tools.remove(&id);
                     }
                     "message_delta" => {
                         let u = &ev["usage"];
@@ -776,6 +887,9 @@ fn run_codex(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, m
     if let Some(eff) = codex_effort {
         cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", eff)]);
     }
+    if effort != "none" {
+        cmd.args(["-c", "model_reasoning_summary=\"detailed\""]);
+    }
     for att in attachments {
         if s(att, "kind") == "image" {
             let p = s(att, "path");
@@ -792,32 +906,64 @@ fn run_codex(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, m
     let mut started = false;
     let mut warned: Vec<String> = vec![];
     let mut tool_calls = 0i64;
+    let mut seen_len: HashMap<String, usize> = HashMap::new();
     let live = sink.live;
+    sink.phase("Connecting to Codex", model);
     let res = run_process(live, cmd, Some(prompt), |line| {
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
         match s(&v, "type") {
             "thread.started" => sink.out.session = Some(s(&v, "thread_id").to_string()),
-            "turn.started" => started = true,
+            "turn.started" => {
+                started = true;
+                sink.phase("Thinking", "");
+            }
+            "response.reasoning_summary_text.delta" | "reasoning.delta" => {
+                let id = format!("{}:r{}", turn, s(&v, "item_id"));
+                let chunk = s(&v, "delta");
+                if !chunk.is_empty() {
+                    sink.delta(&id, "thinking", chunk);
+                }
+            }
             "item.started" | "item.updated" | "item.completed" => {
                 let done = s(&v, "type") == "item.completed";
                 let it = &v["item"];
                 let id = format!("{}:{}", turn, s(it, "id"));
                 match s(it, "type") {
                     "agent_message" => {
+                        let txt = s(it, "text");
                         if done {
-                            sink.text(&id, s(it, "text"));
+                            seen_len.remove(&id);
+                            sink.text(&id, txt);
+                        } else if !txt.is_empty() {
+                            let prev = seen_len.get(&id).copied().unwrap_or(0);
+                            if txt.len() > prev && txt.is_char_boundary(prev) {
+                                sink.delta(&id, "text", &txt[prev..]);
+                                seen_len.insert(id, txt.len());
+                            }
                         }
                     }
                     "reasoning" => {
+                        let txt = s(it, "text");
                         if done {
-                            sink.thinking(&id, s(it, "text"));
+                            seen_len.remove(&id);
+                            sink.thinking(&id, txt);
+                        } else if !txt.is_empty() {
+                            let prev = seen_len.get(&id).copied().unwrap_or(0);
+                            if txt.len() > prev && txt.is_char_boundary(prev) {
+                                sink.delta(&id, "thinking", &txt[prev..]);
+                                seen_len.insert(id, txt.len());
+                            }
+                        } else {
+                            sink.phase("Thinking", "");
                         }
                     }
                     "command_execution" => {
                         if !done {
                             if s(&v, "type") == "item.started" {
                                 tool_calls += 1;
-                                sink.tool_start(&id, "shell", &clean_shell(s(it, "command")), None, false);
+                                let cmd_clean = clean_shell(s(it, "command"));
+                                sink.phase("Running shell", &cmd_clean);
+                                sink.tool_start(&id, "shell", &cmd_clean, None, false);
                             }
                         } else {
                             if !sink.tools.contains_key(&id) {
@@ -1008,19 +1154,51 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
     cmd.current_dir(&project.path);
     let turn = sink.turn;
     let mut acc = String::new();
+    let mut think_acc = String::new();
     let live = sink.live;
     let text_id = format!("{}:msg", turn);
+    let think_id = format!("{}:think", turn);
+    sink.phase("Connecting to Gemini CLI", model);
     let res = run_process(live, cmd, Some(prompt), |line| {
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
         match s(&v, "type") {
             "init" => {
                 sink.out.session = Some(s(&v, "session_id").to_string());
                 sink.out.model = Some(s(&v, "model").to_string());
+                sink.phase("Thinking", s(&v, "model"));
+            }
+            "thought" | "thinking" | "reasoning" => {
+                let chunk = {
+                    let c = s(&v, "content");
+                    if !c.is_empty() { c } else { s(&v, "text") }
+                };
+                if !chunk.is_empty() {
+                    if v.get("delta").and_then(|x| x.as_bool()).unwrap_or(true) {
+                        think_acc.push_str(chunk);
+                        sink.delta(&think_id, "thinking", chunk);
+                    } else {
+                        think_acc = chunk.to_string();
+                        sink.thinking(&think_id, chunk);
+                    }
+                }
             }
             "message" => {
                 if s(&v, "role") == "assistant" {
                     let chunk = s(&v, "content");
-                    if v.get("delta").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    let is_thought = v.get("thought").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if is_thought {
+                        if v.get("delta").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            think_acc.push_str(chunk);
+                            sink.delta(&think_id, "thinking", chunk);
+                        } else if !chunk.is_empty() {
+                            think_acc = chunk.to_string();
+                            sink.thinking(&think_id, chunk);
+                        }
+                    } else if v.get("delta").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        if !think_acc.is_empty() {
+                            sink.thinking(&think_id, &think_acc);
+                            think_acc.clear();
+                        }
                         acc.push_str(chunk);
                         sink.delta(&text_id, "text", chunk);
                     } else {
@@ -1073,6 +1251,9 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
             _ => {}
         }
     })?;
+    if !think_acc.is_empty() {
+        sink.thinking(&think_id, &think_acc);
+    }
     if !acc.is_empty() {
         sink.text(&text_id, &acc);
     }
@@ -1188,6 +1369,20 @@ fn run_antigravity(
             "stream_event" => {
                 let ev = &v["event"];
                 match s(ev, "type") {
+                    "content_block_start" => {
+                        let cb = &ev["content_block"];
+                        match s(cb, "type") {
+                            "thinking" => sink.phase("Thinking", ""),
+                            "text" => sink.phase("Writing reply", ""),
+                            "tool_use" => {
+                                let name = s(cb, "name");
+                                if !name.is_empty() {
+                                    sink.phase(&format!("Preparing {}", name), "");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     "content_block_delta" => {
                         let d = &ev["delta"];
                         match s(d, "type") {
@@ -1397,6 +1592,9 @@ fn run_antigravity(
     if !think_acc.is_empty() {
         sink.thinking(&think_id, &think_acc);
     }
+    if !think_acc.is_empty() {
+        sink.thinking(&think_id, &think_acc);
+    }
     if !acc.is_empty() {
         sink.text(&text_id, &acc);
     }
@@ -1497,6 +1695,28 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
             "session.model_change" => {
                 if !s(d, "newModel").is_empty() {
                     sink.out.model = Some(s(d, "newModel").to_string());
+                }
+            }
+            "assistant.turn_start" => {
+                sink.phase("Thinking", "");
+            }
+            "assistant.intent" => {
+                let intent = s(d, "intent");
+                if !intent.is_empty() {
+                    sink.phase("Intent", intent);
+                }
+            }
+            "tool.execution_progress" => {
+                let msg = s(d, "progressMessage");
+                if !msg.is_empty() {
+                    sink.phase("Running tool", msg);
+                }
+            }
+            "subagent.started" => {
+                let nm = s(d, "agentDisplayName");
+                let nm = if nm.is_empty() { s(d, "agentName") } else { nm };
+                if !nm.is_empty() {
+                    sink.phase("Subagent", nm);
                 }
             }
             "assistant.message_delta" => {
@@ -1675,7 +1895,11 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
         .send_json(json!({ "model": model, "messages": messages, "stream": true }))
         .map_err(|e| format!("Couldn't reach Ollama at {}: {}", base, e))?;
     let id = format!("{}:msg", sink.turn);
+    let think_id = format!("{}:think", sink.turn);
     let mut acc = String::new();
+    let mut think_acc = String::new();
+    let mut think_done = false;
+    sink.phase("Thinking", model);
     let reader = BufReader::new(resp.into_reader());
     for line in reader.lines() {
         if sink.live.cancelled.load(Ordering::SeqCst) {
@@ -1686,16 +1910,32 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
         if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
             return Err(err.to_string());
         }
+        let tchunk = s(&v["message"], "thinking");
+        if !tchunk.is_empty() {
+            think_acc.push_str(tchunk);
+            sink.delta(&think_id, "thinking", tchunk);
+        }
         let chunk = s(&v["message"], "content");
         if !chunk.is_empty() {
+            if !think_acc.is_empty() && !think_done {
+                sink.thinking(&think_id, &think_acc);
+                think_done = true;
+            }
             acc.push_str(chunk);
             sink.delta(&id, "text", chunk);
         }
         if v.get("done").and_then(|x| x.as_bool()).unwrap_or(false) {
+            if !think_acc.is_empty() && !think_done {
+                sink.thinking(&think_id, &think_acc);
+                think_done = true;
+            }
             sink.out.usage = Usage { input: n(&v, "prompt_eval_count"), cache_read: 0, cache_write: 0, output: n(&v, "eval_count") };
             sink.out.ctx_tokens = n(&v, "prompt_eval_count") + n(&v, "eval_count");
             sink.out.saw_result = true;
         }
+    }
+    if !think_acc.is_empty() && !think_done {
+        sink.thinking(&think_id, &think_acc);
     }
     sink.text(&id, &acc);
     sink.out.ok = true;
@@ -2411,5 +2651,18 @@ mod antigravity_tests {
         let huge = "x".repeat(20_000);
         let (_, huge_stdin) = antigravity_args("edit", "", "", "", &huge);
         assert_eq!(huge_stdin.as_deref(), Some(huge.as_str()));
+    }
+
+    #[test]
+    fn extracts_partial_tool_hints_from_streaming_json() {
+        assert_eq!(
+            super::extract_partial_tool_hint(r#"{"file_path": "ui/src/views/Workspace.vue", "old_str"#),
+            Some("ui/src/views/Workspace.vue".to_string())
+        );
+        assert_eq!(
+            super::extract_partial_tool_hint(r#"{"command":"cargo test -p keystone-core","desc"#),
+            Some("cargo test -p keystone-core".to_string())
+        );
+        assert_eq!(super::extract_partial_tool_hint(r#"{"file_path": "incomplete"#), None);
     }
 }

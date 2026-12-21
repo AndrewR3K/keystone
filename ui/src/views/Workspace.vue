@@ -53,8 +53,90 @@ const scroller = ref<HTMLElement | null>(null)
 const loadingThread = ref(false)
 const atBottom = ref(true)
 const stopping = ref(false)
+const liveThoughts = ref(localStorage.getItem('ks.live_thoughts') !== '0')
+const livePhase = ref<{ label: string; detail: string; ts: number } | null>(null)
 let lastSeq = 0
 let ctl: AbortController | null = null
+
+function toggleLiveThoughts() {
+  liveThoughts.value = !liveThoughts.value
+  localStorage.setItem('ks.live_thoughts', liveThoughts.value ? '1' : '0')
+  // Immediately apply to any actively streaming thought in the current turn.
+  for (const it of items.value) {
+    if (it.kind === 'thinking' && it.streaming && !it.userToggled) {
+      it.open = liveThoughts.value
+    }
+  }
+  if (liveThoughts.value) scrollDown()
+}
+
+function toggleThought(it: Item) {
+  it.open = !it.open
+  it.userToggled = true
+}
+
+function collapseAutoOpenedThoughts() {
+  for (const it of items.value) {
+    if (it.kind === 'thinking' && !it.streaming && !it.userToggled && it.open) {
+      it.open = false
+    }
+  }
+}
+
+function cleanThoughtLine(raw: string): string {
+  return raw
+    .replace(/^#+\s*/, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^\s*[-*•\d.)]+\s+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** Concise headline shown on a collapsed thought header (prefers first bold heading or first clear line). */
+function thoughtHeadline(text?: string): string {
+  if (!text) return ''
+  const bold = text.match(/\*\*([^*\n]{4,96})\*\*/)
+  if (bold?.[1]) return cleanThoughtLine(bold[1])
+  for (const ln of text.split(/\r?\n/)) {
+    const clean = cleanThoughtLine(ln)
+    if (clean.length >= 6) return clean.length > 92 ? clean.slice(0, 91) + '…' : clean
+  }
+  return ''
+}
+
+/** Latest active sentence or heading from a streaming thought for the live activity ticker. */
+function thoughtTail(text?: string): string {
+  if (!text) return ''
+  const lines = text
+    .split(/\r?\n/)
+    .map(cleanThoughtLine)
+    .filter((l) => l.length >= 4)
+  if (!lines.length) return ''
+  const last = lines[lines.length - 1]
+  return last.length > 108 ? '…' + last.slice(-107) : last
+}
+
+function thoughtDuration(it: Item): string {
+  const start = it.startedAt || 0
+  if (!start) return ''
+  const end = it.streaming ? now.value : it.endedAt || start
+  const sec = Math.max(1, Math.round((end - start) / 1000))
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`
+}
+
+function scrollLiveThoughts() {
+  nextTick(() => {
+    const host = scroller.value
+    if (!host) return
+    for (const el of host.querySelectorAll<HTMLElement>('.think-body.live')) {
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < 90) {
+        el.scrollTop = el.scrollHeight
+      }
+    }
+  })
+}
 
 function onScroll() {
   const el = scroller.value
@@ -76,31 +158,76 @@ function apply(events: any[], fresh: boolean) {
     lastSeq = ev.seq
     const d = ev.data || {}
     switch (ev.kind) {
+      case 'phase': {
+        if (fresh) {
+          livePhase.value = {
+            label: String(d.label || 'Working'),
+            detail: String(d.detail || ''),
+            ts: ev.ts || Date.now(),
+          }
+        }
+        break
+      }
       case 'delta': {
         const kind = d.k === 'thinking' ? 'thinking' : 'text'
+        if (fresh) livePhase.value = null
         let it = byId.get(d.id)
         if (!it) {
-          it = reactive({ kind, id: d.id, seq: ev.seq, text: '', streaming: true, fresh }) as Item
+          if (kind === 'text' && fresh) collapseAutoOpenedThoughts()
+          it = reactive({
+            kind,
+            id: d.id,
+            seq: ev.seq,
+            text: '',
+            streaming: true,
+            fresh,
+            open: kind === 'thinking' ? liveThoughts.value : false,
+            userToggled: false,
+            startedAt: ev.ts || Date.now(),
+          }) as Item
           byId.set(d.id, it)
           items.value.push(it)
         }
-        if (it.streaming) it.text += d.text
+        if (it.streaming) {
+          it.text += d.text
+          if (kind === 'thinking') scrollLiveThoughts()
+        }
         break
       }
       case 'text':
       case 'thinking': {
+        if (fresh && ev.kind === 'text') {
+          livePhase.value = null
+          collapseAutoOpenedThoughts()
+        }
         const it = byId.get(d.id)
         if (it) {
           it.text = d.text
           it.streaming = false
+          it.endedAt = ev.ts || Date.now()
+          if (ev.kind === 'thinking' && !it.userToggled && !running.value) {
+            it.open = false
+          }
         } else {
-          const n = reactive({ kind: ev.kind, id: d.id, seq: ev.seq, text: d.text, streaming: false, fresh }) as Item
+          const n = reactive({
+            kind: ev.kind,
+            id: d.id,
+            seq: ev.seq,
+            text: d.text,
+            streaming: false,
+            fresh,
+            open: ev.kind === 'thinking' && fresh && liveThoughts.value && running.value,
+            userToggled: false,
+            startedAt: ev.ts || Date.now(),
+            endedAt: ev.ts || Date.now(),
+          }) as Item
           byId.set(d.id, n)
           items.value.push(n)
         }
         break
       }
       case 'tool': {
+        if (fresh) livePhase.value = null
         const key = 'tool:' + d.id
         const it = byId.get(key)
         if (it) Object.assign(it, d)
@@ -134,6 +261,8 @@ function apply(events: any[], fresh: boolean) {
         }
         if (ev.kind === 'turn_end') {
           stopping.value = false
+          livePhase.value = null
+          collapseAutoOpenedThoughts()
           act('git:refresh')
           loadThreads()
           if (fresh) {
@@ -164,6 +293,7 @@ async function openThread(id: string) {
   thread.value = null
   atBottom.value = true
   stopping.value = false
+  livePhase.value = null
   loadingThread.value = !!id
   if (!id) return
   const mine = new AbortController()
@@ -232,15 +362,77 @@ watch(
   { immediate: true },
 )
 onBeforeUnmount(() => window.clearInterval(tick))
-const activity = computed(() => {
+const turnTelemetry = computed(() => {
+  let tools = 0
+  let thoughts = 0
+  let lastTool: Item | null = null
+  let lastThought: Item | null = null
   for (let i = items.value.length - 1; i >= 0; i--) {
     const it = items.value[i]
     if (it.kind === 'user') break
-    if (it.kind === 'tool' && it.status === 'running') return 'Running ' + it.name
-    if (it.streaming) return it.kind === 'thinking' ? 'Thinking' : 'Writing'
-    if (it.kind === 'status' && it.text) return it.text
+    if (it.kind === 'tool') {
+      tools++
+      if (!lastTool) lastTool = it
+    } else if (it.kind === 'thinking') {
+      thoughts++
+      if (!lastThought) lastThought = it
+    }
   }
-  return 'Working'
+  return { tools, thoughts, lastTool, lastThought }
+})
+
+const liveActivity = computed<{ label: string; detail: string; isThought?: boolean; isCode?: boolean }>(() => {
+  if (stopping.value) return { label: 'Stopping', detail: '' }
+  for (let i = items.value.length - 1; i >= 0; i--) {
+    const it = items.value[i]
+    if (it.kind === 'user') break
+    if (it.kind === 'tool' && it.status === 'running') {
+      return { label: 'Running ' + it.name, detail: it.summary || '', isCode: true }
+    }
+    if (it.streaming) {
+      if (it.kind === 'thinking') {
+        return { label: 'Thinking', detail: thoughtTail(it.text), isThought: true }
+      }
+      return { label: 'Writing reply', detail: '' }
+    }
+  }
+  if (livePhase.value?.label) {
+    return {
+      label: livePhase.value.label,
+      detail: livePhase.value.detail,
+      isThought: livePhase.value.label === 'Thinking' || livePhase.value.label === 'Intent',
+      isCode: livePhase.value.label.startsWith('Preparing ') || livePhase.value.label.startsWith('Running '),
+    }
+  }
+  const tel = turnTelemetry.value
+  if (tel.lastTool) {
+    return {
+      label: 'Reasoning next step',
+      detail: `after ${tel.lastTool.name}${tel.lastTool.summary ? ' · ' + tel.lastTool.summary : ''}`,
+      isThought: true,
+    }
+  }
+  if (tel.lastThought) {
+    return {
+      label: 'Thinking',
+      detail: thoughtHeadline(tel.lastThought.text),
+      isThought: true,
+    }
+  }
+  for (let i = items.value.length - 1; i >= 0; i--) {
+    const it = items.value[i]
+    if (it.kind === 'user') break
+    if (it.kind === 'status' && it.text) return { label: it.text, detail: '' }
+  }
+  return { label: 'Thinking', detail: seat.value?.name ? `Waiting on ${seat.value.name}` : '' }
+})
+
+const turnStepSummary = computed(() => {
+  const { tools, thoughts } = turnTelemetry.value
+  const parts: string[] = []
+  if (thoughts > 0) parts.push(`${thoughts} ${thoughts === 1 ? 'thought' : 'thoughts'}`)
+  if (tools > 0) parts.push(`${tools} ${tools === 1 ? 'tool' : 'tools'}`)
+  return parts.join(' · ')
 })
 const elapsed = computed(() => {
   let started = 0
@@ -2075,11 +2267,46 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
                 </div>
               </div>
 
-              <!-- thinking -->
-              <details v-else-if="g.kind === 'thinking'" class="think" :class="{ 'item-in': g.fresh }">
-                <summary><Icon name="brain" :size="14" /> {{ g.item!.streaming ? 'Thinking…' : 'Thought' }} <Icon name="chevron" :size="13" class="twist" /></summary>
-                <pre>{{ g.item!.text }}</pre>
-              </details>
+              <!-- thinking (live auto-expanding train of thought) -->
+              <div
+                v-else-if="g.kind === 'thinking'"
+                class="think-card"
+                :class="{ live: g.item!.streaming, open: !!g.item!.open, 'item-in': g.fresh }"
+              >
+                <div class="think-head-row">
+                  <button
+                    type="button"
+                    class="think-head"
+                    :aria-expanded="!!g.item!.open"
+                    @click="toggleThought(g.item!)"
+                  >
+                    <Icon name="brain" :size="14" class="think-ic" />
+                    <span class="think-lbl">{{ g.item!.streaming ? 'Thinking' : 'Thought' }}</span>
+                    <span v-if="thoughtDuration(g.item!)" class="think-dur num small">{{ thoughtDuration(g.item!) }}</span>
+                    <span
+                      v-if="!g.item!.open && (g.item!.streaming ? thoughtTail(g.item!.text) : thoughtHeadline(g.item!.text))"
+                      class="think-preview truncate"
+                    >
+                      {{ g.item!.streaming ? thoughtTail(g.item!.text) : thoughtHeadline(g.item!.text) }}
+                    </span>
+                    <Icon name="chevron" :size="13" class="twist" :class="{ open: !!g.item!.open }" />
+                  </button>
+                  <button
+                    v-if="g.item!.open && g.item!.text"
+                    type="button"
+                    class="icon-btn think-copy"
+                    v-tip="'Copy train of thought'"
+                    aria-label="Copy thought"
+                    @click.stop="copyText(g.item!.text, 'Thought copied')"
+                  >
+                    <Icon name="copy" :size="12" />
+                  </button>
+                </div>
+                <div v-if="g.item!.open" class="think-body" :class="{ live: g.item!.streaming }">
+                  <Markdown :text="g.item!.text" :project-id="project?.id || ''" />
+                  <span v-if="g.item!.streaming" class="caret"></span>
+                </div>
+              </div>
 
               <!-- tools -->
               <div v-else-if="g.kind === 'tools'" class="tools panel" :class="{ 'item-in': g.fresh }">
@@ -2150,10 +2377,37 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
               <span class="caret"></span>
             </div>
 
-            <div v-if="running" class="working" role="status">
-              <KeystoneMark :size="22" motion="seat" />
-              <span class="working-what">{{ stopping ? 'Stopping' : activity }}…</span>
-              <span v-if="elapsed" class="num faint small">{{ elapsed }}</span>
+            <div v-if="running" class="working-card" role="status" aria-live="polite">
+              <div class="wk-left">
+                <KeystoneMark :size="20" motion="seat" />
+                <div class="wk-copy">
+                  <div class="wk-top">
+                    <span class="working-what">{{ liveActivity.label }}…</span>
+                    <span v-if="turnStepSummary" class="wk-steps num small">{{ turnStepSummary }}</span>
+                  </div>
+                  <div
+                    v-if="liveActivity.detail"
+                    class="wk-detail truncate"
+                    :class="{ mono: liveActivity.isCode, thought: liveActivity.isThought }"
+                  >
+                    {{ liveActivity.detail }}
+                  </div>
+                </div>
+              </div>
+              <div class="wk-right">
+                <span v-if="elapsed" class="num faint small">{{ elapsed }}</span>
+                <button
+                  type="button"
+                  class="wk-toggle"
+                  :class="{ on: liveThoughts }"
+                  :aria-pressed="liveThoughts"
+                  v-tip="liveThoughts ? 'Auto-expanding live thoughts (click to keep compact)' : 'Show live train of thought as the agent reasons'"
+                  @click="toggleLiveThoughts"
+                >
+                  <Icon name="brain" :size="12" />
+                  <span>{{ liveThoughts ? 'Watching' : 'Thoughts' }}</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -3201,7 +3455,6 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   clip-path: polygon(0 0, 100% 0, 78% 100%, 22% 100%);
   animation: pulse 1s steps(2) infinite;
 }
-.think summary,
 .seed summary {
   display: inline-flex;
   align-items: center;
@@ -3212,25 +3465,128 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   font-weight: 600;
   list-style: none;
 }
-.think summary::-webkit-details-marker {
-  display: none;
-}
 .twist {
   color: var(--ink-3);
+  flex: none;
   transition: transform var(--t-med) var(--ease-out);
 }
-.twist.open,
-.think[open] .twist {
+.twist.open {
   transform: rotate(90deg);
 }
-.think pre {
-  margin: 6px 0 0;
-  padding: 8px 12px;
+/* Live auto-expanding Train of Thought card */
+.think-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  transition:
+    border-color var(--t-fast) ease,
+    background-color var(--t-fast) ease;
+}
+.think-card.open {
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+}
+.think-card.live {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
+.think-head-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.think-head {
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--t-fast) ease, color var(--t-fast) ease;
+}
+.think-head:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.think-ic {
+  flex: none;
+  color: var(--ink-3);
+}
+.think-card.live .think-ic {
+  color: var(--accent-strong);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+.think-lbl {
+  flex: none;
+}
+.think-dur {
+  flex: none;
+  color: var(--ink-3);
+  font-weight: 500;
+}
+.think-preview {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--ink-3);
+  font-weight: 400;
+  font-size: 12px;
+}
+.think-copy {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-right: 4px;
+  color: var(--ink-3);
+}
+.think-body {
+  padding: 6px 12px 10px 14px;
+  margin: 0 8px 8px 10px;
   border-left: 2px solid var(--line-strong);
   color: var(--ink-2);
-  white-space: pre-wrap;
-  font-family: var(--font);
   font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.think-body.live {
+  border-left-color: var(--accent);
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.think-body :deep(p) {
+  margin: 0 0 6px;
+}
+.think-body :deep(p:last-child) {
+  margin-bottom: 0;
+}
+.think-body :deep(ul),
+.think-body :deep(ol) {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+.think-body :deep(h1),
+.think-body :deep(h2),
+.think-body :deep(h3),
+.think-body :deep(h4) {
+  font-size: 13px;
+  font-weight: 700;
+  margin: 6px 0 4px;
+  color: var(--ink);
+}
+.think-body :deep(code) {
+  font-size: 12px;
 }
 .seed {
   padding: 12px 14px;
@@ -3386,16 +3742,88 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   border-color: var(--accent);
   background: var(--accent-wash);
 }
-.working {
+.working-card {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  min-height: 28px;
+  min-width: 0;
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
   color: var(--ink-2);
   font-size: 13px;
 }
+.wk-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.wk-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.wk-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
 .working-what {
   font-weight: 600;
+  color: var(--ink);
+}
+.wk-steps {
+  color: var(--ink-3);
+}
+.wk-detail {
+  font-size: 12px;
+  color: var(--ink-3);
+  min-width: 0;
+}
+.wk-detail.thought {
+  font-style: italic;
+}
+.wk-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.wk-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-color var(--t-fast) ease,
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.wk-toggle:hover {
+  border-color: var(--ink-3);
+  color: var(--ink);
+}
+.wk-toggle.on {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-wash);
+  color: var(--accent-strong);
 }
 
 .composer-wrap {
@@ -4364,6 +4792,13 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   }
   .blank-hero h1 {
     font-size: 20px;
+  }
+  .working-card {
+    flex-wrap: wrap;
+    padding: 7px 9px;
+  }
+  .wk-toggle span {
+    display: none;
   }
 }
 </style>
