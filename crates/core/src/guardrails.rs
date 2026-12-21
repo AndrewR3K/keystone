@@ -2202,8 +2202,38 @@ pub fn run_hook_pre_tool_interactive(store: &Store, project_id: Option<&str>, cw
 }
 
 fn normalize_cmp_path(p: &Path) -> String {
-    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut s = resolved.to_string_lossy().replace('\\', "/");
+    // Collapse `.` and `..` lexically first (so `Path::file_name()` never stops at `..`),
+    // then walk up to the nearest existing ancestor before canonicalizing so symlinks
+    // (macOS `/var`) and 8.3 short paths (Windows `RUNNER~1`) match even for brand-new files.
+    let mut lex = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                lex.pop();
+            }
+            other => lex.push(other.as_os_str()),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = vec![];
+    let mut cur = lex.clone();
+    let base = loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            break real;
+        }
+        match cur.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                cur.pop();
+            }
+            None => break lex,
+        }
+    };
+    let mut clean = base;
+    for seg in tail.into_iter().rev() {
+        clean.push(seg);
+    }
+    let mut s = clean.to_string_lossy().replace('\\', "/");
     if let Some(stripped) = s.strip_prefix("//?/") {
         s = stripped.to_string();
     }
@@ -2768,6 +2798,7 @@ mod tests {
         std::fs::create_dir_all(data.join("uploads/up_123")).unwrap();
         let img = data.join("uploads/up_123/image.png");
         assert!(is_keystone_readonly_media_path(&data, None, &img.to_string_lossy()));
+        assert!(is_keystone_readonly_media_path(&data, None, &data.join("uploads/up_123/../up_456/new.png").to_string_lossy()));
         assert!(is_keystone_readonly_media_path(&data, None, &data.join("computer-shots/shot.png").to_string_lossy()));
         assert!(!is_keystone_readonly_media_path(&data, None, &data.join("uploads-backup/file.png").to_string_lossy()));
         assert!(!is_keystone_readonly_media_path(&data, None, &std::env::temp_dir().join("other/src/app.ts").to_string_lossy()));
