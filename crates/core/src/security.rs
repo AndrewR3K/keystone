@@ -637,6 +637,17 @@ pub fn resolve_contained_path(root: &Path, raw_path: &str, block_secrets: bool) 
     if trimmed.is_empty() {
         return Err("Empty path.".into());
     }
+    // Reject Windows drive-letter / UNC absolute paths even on Unix hosts, and reject
+    // parent-directory traversal with either slash style.
+    #[cfg(not(windows))]
+    {
+        let bytes = trimmed.as_bytes();
+        let looks_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let looks_unc = trimmed.starts_with("\\\\") || trimmed.starts_with("//");
+        if looks_win_drive || looks_unc {
+            return Err("Path escapes the workspace folder.".into());
+        }
+    }
     let p = Path::new(trimmed);
     let rel_path: PathBuf = if p.is_absolute() {
         // Must lexically start with root or canon_root (never arbitrary C:\... or /etc/...)
@@ -654,6 +665,9 @@ pub fn resolve_contained_path(root: &Path, raw_path: &str, block_secrets: bool) 
             return Err("Path escapes the workspace folder.".into());
         }
     } else {
+        if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err("Path escapes the workspace folder.".into());
+        }
         p.to_path_buf()
     };
 

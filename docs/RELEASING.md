@@ -32,10 +32,11 @@ Because Azure Entra ID binds OIDC tokens to a repository's exact subject claim, 
 
 - **Issuer:** `https://token.actions.githubusercontent.com`
 - **Audience:** `api://AzureADTokenExchange`
-- **Subject (GitHub Actions `release` environment — covers all `v*` tags and manual releases permanently):**
+- **Subject (GitHub Actions `release` environment — covers all `v*` tags and `main` releases permanently):**
   ```text
-  repo:AndrewR3K/keystone:environment:release
+  repo:AndrewR3K@10902965/keystone@1504878668:environment:release
   ```
+  (Note: GitHub emits the immutable owner/repo ID form `repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:release` in this repository's OIDC token. Until that federated credential is added, set repository variable `WINDOWS_SIGNING_ENABLED=false` to build unsigned Windows RC releases explicitly; delete it or set it to `true` to re-enable strict signing.)
 
 ### Signing Windows Binaries Locally
 

@@ -2201,6 +2201,43 @@ pub fn run_hook_pre_tool_interactive(store: &Store, project_id: Option<&str>, cw
     }
 }
 
+fn normalize_cmp_path(p: &Path) -> String {
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut s = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+/// True when `target` points inside Keystone's managed uploads/screenshot/generated directories
+/// (exposed to CLIs via `--add-dir` / `--include-directories` strictly for reading).
+pub fn is_keystone_readonly_media_path(data_dir: &Path, cwd: Option<&Path>, target: &str) -> bool {
+    let raw = Path::new(target.trim());
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(raw)
+    } else {
+        raw.to_path_buf()
+    };
+    let norm = normalize_cmp_path(&abs);
+    for sub in ["uploads", "computer-shots", "browser-shots", "generated"] {
+        let root_norm = normalize_cmp_path(&data_dir.join(sub));
+        if norm == root_norm || norm.starts_with(&format!("{}/", root_norm)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Entry point for `keystone hook pre-tool`. Reads Claude hook JSON from stdin; returns exit code (0 allow, 2 block).
 pub fn run_hook_pre_tool(store: &Store, project_id: Option<&str>, cwd: Option<&Path>, stdin_json: &str) -> (i32, String) {
     let Ok(v) = serde_json::from_str::<Value>(stdin_json) else { return (0, String::new()) };
@@ -2242,6 +2279,23 @@ pub fn run_hook_pre_tool(store: &Store, project_id: Option<&str>, cwd: Option<&P
             }
         }
         return (0, String::new());
+    }
+
+    // Keep Keystone-managed upload/screenshot folders read-only when exposed via `--add-dir`.
+    if matches!(tool_name, "Write" | "Edit" | "NotebookEdit") {
+        let target = tool_input
+            .get("file_path")
+            .or_else(|| tool_input.get("notebook_path"))
+            .or_else(|| tool_input.get("path"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        if !target.is_empty() && is_keystone_readonly_media_path(&crate::util::data_dir(), cwd, target) {
+            return (
+                2,
+                "Blocked by Keystone guardrail: Keystone uploads and screenshot directories are read-only.".into(),
+            );
+        }
     }
 
     let cmd = tool_input
@@ -2706,5 +2760,17 @@ mod tests {
         }
         assert!(check_bash_command("cat .env.example", None, &p).is_ok());
         assert!(check_bash_command("git status", None, &p).is_ok());
+    }
+
+    #[test]
+    fn keystone_readonly_media_guard_protects_uploads_and_shots() {
+        let data = std::env::temp_dir().join(format!("ks-ro-media-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(data.join("uploads/up_123")).unwrap();
+        let img = data.join("uploads/up_123/image.png");
+        assert!(is_keystone_readonly_media_path(&data, None, &img.to_string_lossy()));
+        assert!(is_keystone_readonly_media_path(&data, None, &data.join("computer-shots/shot.png").to_string_lossy()));
+        assert!(!is_keystone_readonly_media_path(&data, None, &data.join("uploads-backup/file.png").to_string_lossy()));
+        assert!(!is_keystone_readonly_media_path(&data, None, &std::env::temp_dir().join("other/src/app.ts").to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

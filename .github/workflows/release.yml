@@ -168,6 +168,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
@@ -205,6 +207,7 @@ jobs:
         run: |
           $ready = (
             '${{ needs.prepare.outputs.sign_windows }}' -eq 'true' -and
+            '${{ vars.WINDOWS_SIGNING_ENABLED }}' -ne 'false' -and
             ![string]::IsNullOrWhiteSpace('${{ vars.AZURE_CLIENT_ID }}') -and
             ![string]::IsNullOrWhiteSpace('${{ vars.AZURE_TENANT_ID }}') -and
             ![string]::IsNullOrWhiteSpace('${{ vars.AZURE_SUBSCRIPTION_ID }}') -and
@@ -213,6 +216,9 @@ jobs:
             ![string]::IsNullOrWhiteSpace($env:SIGNING_PROFILE) -and
             ![string]::IsNullOrWhiteSpace($env:SIGNING_PUBLISHER)
           )
+          if (!$ready -and '${{ vars.WINDOWS_SIGNING_ENABLED }}' -eq 'false') {
+            Write-Warning 'Windows Authenticode signing is explicitly disabled (WINDOWS_SIGNING_ENABLED=false). Building unsigned installer/binaries.'
+          }
           echo "enabled=$($ready.ToString().ToLower())" >> "$env:GITHUB_OUTPUT"
 
       - name: Prepare Microsoft Artifact Signing tools (Windows)

@@ -644,6 +644,31 @@ fn seat_model_ctx(seat: &Seat, model: &str) -> i64 {
 // Claude Code
 // ---------------------------------------------------------------------------------------------
 
+/// Directories under Keystone's data dir that hold user-attached images/files or tool screenshots.
+/// Passed to CLIs via `--add-dir` / `--include-directories` so `Read` works outside the project root.
+fn keystone_attachment_dirs(data_dir: &Path, bundle: &RuntimeBundle) -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    let uploads = data_dir.join("uploads");
+    let _ = std::fs::create_dir_all(&uploads);
+    dirs.push(uploads);
+    let generated = data_dir.join("generated");
+    if generated.is_dir() {
+        dirs.push(generated);
+    }
+    if bundle.policy.computer_use {
+        let shots = data_dir.join("computer-shots");
+        let _ = std::fs::create_dir_all(&shots);
+        dirs.push(shots);
+    }
+    if bundle.policy.in_app_browser {
+        let shots = data_dir.join("browser-shots");
+        if shots.is_dir() {
+            dirs.push(shots);
+        }
+    }
+    dirs
+}
+
 fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, model: &str, effort: &str, prompt: &str, bundle: &RuntimeBundle) -> Result<ProcResult, String> {
     let (program, pre) = resolve_program(&seat.path);
     let mut cmd = command(&program);
@@ -670,6 +695,10 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
         _ => "acceptEdits",
     };
     cmd.args(["--permission-mode", pm]);
+    // Grant read access to Keystone's uploads/screenshots folders (kept write-protected by PreToolUse hook).
+    for dir in keystone_attachment_dirs(&sink.eng.data_dir, bundle) {
+        cmd.arg("--add-dir").arg(dir);
+    }
     if !thread.cli_session.is_empty() {
         cmd.args(["--resume", &thread.cli_session]);
     }
@@ -2056,6 +2085,9 @@ fn run_gemini(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
         cmd.arg("--skip-trust");
     }
     cmd.args(["--output-format", "stream-json"]);
+    for dir in keystone_attachment_dirs(&sink.eng.data_dir, bundle) {
+        cmd.arg("--include-directories").arg(dir);
+    }
     if let Some(policy_path) = &bundle.gemini_policy {
         cmd.arg("--policy").arg(policy_path);
     }
