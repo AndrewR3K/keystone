@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::{approvals, audit, browser, chrome, computer, debug, design_system, dream, files, git, guardrails, lighthouse, media, memory, openrouter, optimizer, pricing, runner, slash, tiering, updater, voice, workstation, Engine};
+use crate::{approvals, audit, browser, chrome, computer, debug, design_system, dream, files, git, guardrails, lighthouse, media, memory, openrouter, optimizer, predict, pricing, runner, slash, tiering, updater, voice, web, workstation, Engine};
 
 #[derive(RustEmbed)]
 #[folder = "../../ui/dist/"]
@@ -824,61 +824,30 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
                     if eng.hub.is_running(&t.id) {
                         return fail(409, "Stop the active turn before changing workspace.");
                     }
-                    let target_name = if pid.is_empty() {
-                        "No workspace".to_string()
+                    let (target_name, target_path) = if pid.is_empty() {
+                        ("No workspace".to_string(), eng.data_dir.join("scratch").to_string_lossy().to_string())
                     } else {
                         let Some(p) = eng.store.get_project(pid) else {
                             return fail(404, "Project not found");
                         };
-                        p.name
+                        (p.name, p.path)
                     };
                     t.project_id = pid.to_string();
                     t.worktree_path.clear();
                     t.worktree_branch.clear();
                     if t.turns > 0 {
-                        // Start a fresh CLI session in the new workspace cwd while keeping conversation context.
+                        // Start a fresh CLI session in the new workspace cwd with a lossless continuity bridge.
                         t.cli_session.clear();
-                        let mut transcript = String::new();
-                        for ev in eng.store.events_after(&t.id, 0) {
-                            match ev.kind.as_str() {
-                                "user" => {
-                                    let txt = ev.data.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
-                                    if !txt.is_empty() {
-                                        transcript.push_str("User:\n");
-                                        transcript.push_str(&crate::util::truncate(txt, 1200));
-                                        transcript.push_str("\n\n");
-                                    }
-                                }
-                                "text" => {
-                                    let txt = ev.data.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
-                                    if !txt.is_empty() {
-                                        transcript.push_str("Assistant:\n");
-                                        transcript.push_str(&crate::util::truncate(txt, 1400));
-                                        transcript.push_str("\n\n");
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if !transcript.trim().is_empty() {
-                            let max_bytes = 6000;
-                            let trimmed = if transcript.len() > max_bytes {
-                                let mut start = transcript.len() - max_bytes;
-                                while !transcript.is_char_boundary(start) {
-                                    start += 1;
-                                }
-                                format!("...(earlier turns omitted)...\n\n{}", &transcript[start..])
-                            } else {
-                                transcript
-                            };
-                            t.seed = format!("## Prior conversation in this thread before switching workspace\n\n{}", trimmed.trim());
+                        let bridge = runner::build_continuity_seed(&eng.store, &t, &target_path, "switching workspace");
+                        if !bridge.trim().is_empty() {
+                            t.seed = bridge;
                         }
                         let live = eng.hub.live(&eng.store, &t.id);
                         live.emit(
                             &eng.store,
                             &t.id,
                             "status",
-                            json!({ "text": format!("Workspace set to {} (carrying prior context).", target_name) }),
+                            json!({ "text": format!("Workspace set to {} (carrying full context & workspace inventory).", target_name) }),
                             true,
                         );
                     }
@@ -891,47 +860,22 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
                     }
                     t.seat = v.to_string();
                     if t.turns > 0 {
-                        // Start a fresh CLI session on the newly selected local seat, carrying recent conversation context.
+                        // Start a fresh CLI session on the newly selected local seat with a lossless continuity bridge.
                         t.cli_session.clear();
                         t.last_model.clear();
                         if body.get("model").is_none() {
                             t.model = "auto".to_string();
                         }
-                        let mut transcript = String::new();
-                        for ev in eng.store.events_after(&t.id, 0) {
-                            match ev.kind.as_str() {
-                                "user" => {
-                                    let txt = ev.data.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
-                                    if !txt.is_empty() {
-                                        transcript.push_str("User:\n");
-                                        transcript.push_str(&crate::util::truncate(txt, 1400));
-                                        transcript.push_str("\n\n");
-                                    }
-                                }
-                                "text" => {
-                                    let txt = ev.data.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
-                                    if !txt.is_empty() {
-                                        transcript.push_str("Assistant:\n");
-                                        transcript.push_str(&crate::util::truncate(txt, 1600));
-                                        transcript.push_str("\n\n");
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if !transcript.trim().is_empty() {
-                            // Keep the most recent tail within a bounded prompt budget.
-                            let max_bytes = 6000;
-                            let trimmed = if transcript.len() > max_bytes {
-                                let mut start = transcript.len() - max_bytes;
-                                while !transcript.is_char_boundary(start) {
-                                    start += 1;
-                                }
-                                format!("...(earlier turns omitted)...\n\n{}", &transcript[start..])
-                            } else {
-                                transcript
-                            };
-                            t.seed = format!("## Prior conversation in this thread before switching agent\n\n{}", trimmed.trim());
+                        let proj_path = if !t.worktree_path.is_empty() {
+                            t.worktree_path.clone()
+                        } else if !t.project_id.is_empty() {
+                            eng.store.get_project(&t.project_id).map(|p| p.path).unwrap_or_default()
+                        } else {
+                            eng.data_dir.join("scratch").to_string_lossy().to_string()
+                        };
+                        let bridge = runner::build_continuity_seed(&eng.store, &t, &proj_path, "switching agent");
+                        if !bridge.trim().is_empty() {
+                            t.seed = bridge;
                         }
                         let seat_name = eng
                             .seats(false)
@@ -944,7 +888,7 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
                             &eng.store,
                             &t.id,
                             "status",
-                            json!({ "text": format!("Switched agent to {} (carrying prior context).", seat_name) }),
+                            json!({ "text": format!("Switched agent to {} (carrying full context & workspace inventory).", seat_name) }),
                             true,
                         );
                     }
@@ -968,8 +912,34 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             let thread = eng.store.get_thread(id).map(|t| thread_json(eng, &t)).unwrap_or(Value::Null);
             let queue = runner::queue_list(eng, id);
             let pending_approvals = eng.approvals.list_pending(Some(id));
-            ok(json!({ "events": events, "thread": thread, "queue": queue, "approvals": pending_approvals }))
+            let prediction = if after == 0 && !eng.hub.is_running(id) {
+                eng.predict.latest_cached_for(id, eng.store.max_seq(id))
+            } else {
+                None
+            };
+            ok(json!({
+                "events": events,
+                "thread": thread,
+                "queue": queue,
+                "approvals": pending_approvals,
+                "prediction": prediction,
+            }))
         }
+        (Method::Post, ["threads", id, "predict"]) => {
+            let active_file = bs("active_file");
+            let force = body.get("force").and_then(|x| x.as_bool()).unwrap_or(false);
+            from_res(predict::predict_for_thread(eng, id, &active_file, force).map(|p| json!({ "prediction": p })))
+        }
+        (Method::Get, ["predict", "status"]) => ok(predict::status(eng)),
+        (Method::Post, ["predict", "feedback"]) => {
+            let id = body.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+            let outcome = bs("outcome");
+            if id <= 0 {
+                return ok(json!({ "ok": true }));
+            }
+            from_res(eng.store.update_prediction_outcome(id, &outcome).map(|_| json!({ "ok": true, "stats": eng.store.prediction_stats() })))
+        }
+        (Method::Post, ["predict", "reset"]) => from_res(eng.store.reset_prediction_stats().map(|_| json!({ "ok": true, "status": predict::status(eng) }))),
         (Method::Post, ["threads", id, "send"]) => {
             let attachments = body.get("attachments").and_then(|x| x.as_array()).cloned().unwrap_or_default();
             from_res(runner::send_with_attachments(eng, id, &bs("text"), false, attachments))
@@ -1051,7 +1021,14 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             let include_turn = body.get("include_turn").and_then(|x| x.as_bool()).unwrap_or(true);
             from_res(runner::fork_thread(eng, id, seq, include_turn))
         }
-        (Method::Post, ["threads", id, "handoff"]) => from_res(runner::send(eng, id, "", true)),
+        (Method::Post, ["threads", id, "compact"]) => from_res(runner::compact(eng, id, &bs("focus"))),
+        (Method::Post, ["threads", id, "handoff"]) => {
+            if body.get("fork").and_then(|x| x.as_bool()).unwrap_or(false) {
+                from_res(runner::send(eng, id, "", true))
+            } else {
+                from_res(runner::compact(eng, id, &bs("focus")))
+            }
+        }
         (Method::Get, ["threads", id, "staleness"]) => match eng.store.get_thread(id) {
             Some(t) => {
                 let proj_path = if !t.worktree_path.is_empty() && Path::new(&t.worktree_path).is_dir() {
@@ -1597,6 +1574,44 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             },
             Err(e) => fail(404, e),
         },
+
+        // ---- secure web search & safe page fetch ----
+        (Method::Get, ["web", "status"]) => ok(web::status(eng, q.get("project").filter(|s| !s.is_empty()))),
+        (Method::Post, ["web", "config"]) => from_res(web::update_config(eng, body)),
+        (Method::Post, ["web", "search"]) => {
+            let pid = bs("project_id");
+            let seat = bs("seat");
+            let query = bs("query");
+            let domains: Vec<String> = body
+                .get("domains")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let max_r = body.get("max_results").and_then(|x| x.as_u64()).map(|n| n as usize);
+            let fresh = body.get("freshness").and_then(|x| x.as_str());
+            from_res(web::search(
+                eng,
+                if pid.is_empty() { None } else { Some(pid.as_str()) },
+                if seat.is_empty() { "api" } else { seat.as_str() },
+                &query,
+                &domains,
+                max_r,
+                fresh,
+            ))
+        }
+        (Method::Post, ["web", "fetch"]) => {
+            let pid = bs("project_id");
+            let seat = bs("seat");
+            let url = bs("url");
+            let max_c = body.get("max_chars").and_then(|x| x.as_u64()).map(|n| n as usize);
+            from_res(web::fetch(
+                eng,
+                if pid.is_empty() { None } else { Some(pid.as_str()) },
+                if seat.is_empty() { "api" } else { seat.as_str() },
+                &url,
+                max_c,
+            ))
+        }
 
         // ---- image generation & media ----
         (Method::Get, ["media", "status"]) => ok(media::status(eng)),

@@ -8,18 +8,204 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-use crate::{browser, computer, design_system, git, lighthouse, media, memory, outline, workstation, Engine};
+use crate::{browser, computer, design_system, git, lighthouse, media, memory, outline, web, workstation, Engine};
 use crate::store::MemoryInput;
 use crate::util::now_ms;
 
+fn mcp_tool_category(name: &str) -> &'static str {
+    if name.starts_with("web_") {
+        "web"
+    } else if name.starts_with("browser_") || name == "lighthouse_audit" {
+        "browser"
+    } else if name.starts_with("image_") {
+        "image"
+    } else if name.starts_with("desktop_") {
+        "desktop"
+    } else if name.starts_with("memory_") {
+        "memory"
+    } else if name.starts_with("design_system_") {
+        "design"
+    } else if matches!(name, "file_outline" | "file_slice" | "project_map") {
+        "code"
+    } else if matches!(name, "skill_save" | "rule_save" | "hook_save") {
+        "customize"
+    } else if name.starts_with("automation_") {
+        "automation"
+    } else {
+        "other"
+    }
+}
+
+fn is_eager_deferred_mcp_tool(name: &str) -> bool {
+    matches!(name, "web_search" | "memory_search" | "memory_save")
+}
+
+/// Search deferred Keystone MCP tool schemas by `select:a,b`, category, or keywords.
+pub fn search_tools(query: &str, max_results: usize) -> Value {
+    let all = match tools() {
+        Value::Array(a) => a,
+        _ => vec![],
+    };
+    let total_deferred = all
+        .iter()
+        .filter(|t| !is_eager_deferred_mcp_tool(t.get("name").and_then(|x| x.as_str()).unwrap_or("")))
+        .count();
+    let q = query.trim().to_ascii_lowercase();
+    let cap = max_results.clamp(1, 12);
+
+    let mut scored: Vec<(i32, &Value)> = vec![];
+    if let Some(sel) = q.strip_prefix("select:") {
+        let wanted: Vec<String> = sel
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for t in &all {
+            let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+            if wanted.iter().any(|w| name == *w || name.ends_with(&format!("__{}", w))) {
+                scored.push((100, t));
+            }
+        }
+    } else {
+        let tokens: Vec<&str> = q
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|s| s.len() >= 2)
+            .collect();
+        for t in &all {
+            let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let name_l = name.to_ascii_lowercase();
+            let desc_l = t.get("description").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+            let cat = mcp_tool_category(name);
+            let mut score = 0i32;
+            if tokens.is_empty() {
+                if !is_eager_deferred_mcp_tool(name) {
+                    score = 1;
+                }
+            } else {
+                for tok in &tokens {
+                    if name_l == *tok {
+                        score += 20;
+                    } else if name_l.contains(tok) {
+                        score += 10;
+                    }
+                    if cat == *tok || (*tok == "computer" && cat == "desktop") || (*tok == "screenshot" && (cat == "browser" || cat == "desktop")) {
+                        score += 8;
+                    }
+                    if desc_l.contains(tok) {
+                        score += 3;
+                    }
+                }
+            }
+            if score > 0 {
+                scored.push((score, t));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+    }
+
+    let matched: Vec<Value> = scored
+        .into_iter()
+        .take(cap)
+        .map(|(_, t)| {
+            let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            json!({
+                "name": name,
+                "category": mcp_tool_category(name),
+                "description": t.get("description").cloned().unwrap_or(Value::Null),
+                "inputSchema": t.get("inputSchema").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+
+    json!({
+        "matched": matched.len(),
+        "total_deferred": total_deferred,
+        "hint": "Invoke any returned tool via `tool_call` with { \"name\": \"<tool_name>\", \"arguments\": { ... } } (or call it directly).",
+        "tools": matched,
+    })
+}
+
+/// Return either the full 51-tool MCP catalog (for clients with native deferral like Claude Code)
+/// or the ultra-lean 5-tool Deferred Gateway (`web_search`, `memory_search`, `memory_save`,
+/// `tool_search`, `tool_call`) saving ~6k prompt tokens per turn on Codex, Copilot, and Gemini.
+pub fn tools_for_mode(deferred: bool) -> Value {
+    if !deferred {
+        return tools();
+    }
+    let all = match tools() {
+        Value::Array(a) => a,
+        _ => vec![],
+    };
+    let mut out: Vec<Value> = all
+        .into_iter()
+        .filter(|t| is_eager_deferred_mcp_tool(t.get("name").and_then(|x| x.as_str()).unwrap_or("")))
+        .collect();
+    out.push(json!({
+        "name": "tool_search",
+        "description": "Search full input schemas for 48 deferred Keystone tools on demand. Categories: browser (open, screenshot, click, type, read, console, network, eval, viewport, lighthouse, tabs, comments), desktop (screenshot, inspect, click_element, mouse, type, key, windows, launch, clipboard, wait), image (image_generate), web (web_fetch), memory (list, update, verify, delete), code (file_outline, file_slice, project_map), design (design_system_get/scan/save), customize (skill_save, rule_save, hook_save), automation (automation_list/create). Pass keywords, a category, or `select:tool_a,tool_b`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Keywords, category (e.g. 'desktop', 'browser', 'image', 'design'), or 'select:browser_open,browser_screenshot'" },
+                "max_results": { "type": "integer", "description": "Max schemas to return (1-12, default 6)" }
+            },
+            "required": ["query"]
+        }
+    }));
+    out.push(json!({
+        "name": "tool_call",
+        "description": "Invoke any deferred Keystone tool discovered via `tool_search` by passing its exact `name` and `arguments` object.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Exact deferred Keystone tool name (e.g. 'browser_open', 'desktop_screenshot', 'image_generate')" },
+                "arguments": { "type": "object", "description": "Arguments matching the tool's inputSchema from `tool_search`" }
+            },
+            "required": ["name"]
+        }
+    }));
+    Value::Array(out)
+}
+
 fn tools() -> Value {
     let mut list: Vec<Value> = vec![];
-    for chunk in [browser_and_image_tools(), desktop_tools(), core_tools()] {
+    for chunk in [web_tools(), browser_and_image_tools(), desktop_tools(), core_tools()] {
         if let Value::Array(arr) = chunk {
             list.extend(arr);
         }
     }
     Value::Array(list)
+}
+
+fn web_tools() -> Value {
+    json!([
+        {
+            "name": "web_search",
+            "description": "Secure, privacy-first web search across the public web. Blocks secret leaks, enforces configured domain allow/block lists, strips invisible prompt-injection characters, and returns clean titles, URLs, and snippets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query (max 500 chars; never include secrets or tokens)" },
+                    "domains": { "type": "array", "items": { "type": "string" }, "description": "Optional domain allowlist for this query (e.g. [\"stardewvalleywiki.com\", \"docs.rs\"])" },
+                    "max_results": { "type": "integer", "description": "Maximum results to return (1-15, default 6)" },
+                    "freshness": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Optional recency filter" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "web_fetch",
+            "description": "Securely fetch and read a public HTTPS web page as clean sanitized text. Blocks SSRF, private/local IPs, cloud metadata endpoints, insecure HTTP (by default), and hidden prompt-injection DOM/Unicode payloads on every redirect hop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Public https:// URL to read" },
+                    "max_chars": { "type": "integer", "description": "Max characters of cleaned text to return (500-32000, default 12000)" }
+                },
+                "required": ["url"]
+            }
+        }
+    ])
 }
 
 fn browser_and_image_tools() -> Value {
@@ -682,6 +868,28 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
     let s = |k: &str| args.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let n = |k: &str| args.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     match name {
+        "web_search" => {
+            let mut params = args.clone();
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(pid) = project_scope(eng) {
+                    obj.insert("project_id".into(), Value::String(pid));
+                }
+                obj.insert("seat".into(), Value::String("mcp".into()));
+            }
+            let res = web::call_remote_or_local(eng, "search", params)?;
+            Ok(json_block(&res))
+        }
+        "web_fetch" => {
+            let mut params = args.clone();
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(pid) = project_scope(eng) {
+                    obj.insert("project_id".into(), Value::String(pid));
+                }
+                obj.insert("seat".into(), Value::String("mcp".into()));
+            }
+            let res = web::call_remote_or_local(eng, "fetch", params)?;
+            Ok(json_block(&res))
+        }
         "browser_open" => {
             let url = browser::normalize_http_url(&s("url"))?;
             let mut params = args.clone();
@@ -1078,6 +1286,22 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
             let items = eng.store.list_automations(scope.as_deref());
             Ok(json_block(&json!({ "count": items.len(), "items": items })))
         }
+        "tool_search" => {
+            let q = s("query");
+            let max_r = args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(6) as usize;
+            Ok(json_block(&search_tools(&q, max_r)))
+        }
+        "tool_call" => {
+            let target = s("name");
+            if target.trim().is_empty() {
+                return Err("tool_call requires a non-empty `name`.".into());
+            }
+            if target == "tool_call" {
+                return Err("Recursive tool_call is not allowed.".into());
+            }
+            let target_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            call(eng, target.trim(), &target_args)
+        }
         "automation_create" => {
             let pid = project_scope(eng).ok_or("No Keystone project matched the current directory.")?;
             let mut payload = args.clone();
@@ -1096,8 +1320,15 @@ fn call(eng: &Engine, name: &str, args: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
-/// Serve MCP on stdin/stdout until EOF.
+/// Serve MCP on stdin/stdout until EOF (full tool catalog).
 pub fn serve_stdio(eng: &Engine) {
+    serve_stdio_with_options(eng, false);
+}
+
+/// Serve MCP on stdin/stdout until EOF. When `deferred` is true, `tools/list` returns only
+/// 5 lean tools (`web_search`, `memory_search`, `memory_save`, `tool_search`, `tool_call`)
+/// while `tools/call` still dispatches both `tool_call` and direct calls to all 51 tools.
+pub fn serve_stdio_with_options(eng: &Engine, deferred: bool) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -1115,7 +1346,7 @@ pub fn serve_stdio(eng: &Engine) {
                 "serverInfo": { "name": "keystone", "version": crate::VERSION },
             }))),
             "ping" => Some(Ok(json!({}))),
-            "tools/list" => Some(Ok(json!({ "tools": tools() }))),
+            "tools/list" => Some(Ok(json!({ "tools": tools_for_mode(deferred) }))),
             "tools/call" => {
                 let name = req["params"]["name"].as_str().unwrap_or("");
                 let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
@@ -1135,5 +1366,62 @@ pub fn serve_stdio(eng: &Engine) {
         };
         let _ = writeln!(stdout, "{}", msg);
         let _ = stdout.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_mcp_mode_slashes_schema_size_and_supports_search_and_call() {
+        let full = tools_for_mode(false);
+        let deferred = tools_for_mode(true);
+        let full_arr = full.as_array().unwrap();
+        let def_arr = deferred.as_array().unwrap();
+        assert!(full_arr.len() >= 45, "expected full catalog, got {}", full_arr.len());
+        assert_eq!(def_arr.len(), 5, "deferred gateway should expose only 5 lean tools");
+
+        let full_bytes = full.to_string().len();
+        let def_bytes = deferred.to_string().len();
+        assert!(
+            def_bytes * 5 < full_bytes,
+            "deferred MCP schemas ({} bytes) should be >80% smaller than full ({} bytes)",
+            def_bytes,
+            full_bytes
+        );
+
+        let names: Vec<&str> = def_arr.iter().filter_map(|t| t.get("name").and_then(|x| x.as_str())).collect();
+        assert!(names.contains(&"web_search"));
+        assert!(names.contains(&"memory_search"));
+        assert!(names.contains(&"memory_save"));
+        assert!(names.contains(&"tool_search"));
+        assert!(names.contains(&"tool_call"));
+
+        // Keyword search finds desktop_screenshot with its full inputSchema
+        let hit = search_tools("desktop screenshot", 5);
+        let hit_tools = hit["tools"].as_array().unwrap();
+        assert!(hit_tools.iter().any(|t| t["name"] == "desktop_screenshot" && t["inputSchema"].is_object()));
+
+        // Exact select: lookup works like Claude Code's ToolSearch
+        let sel = search_tools("select:browser_open,image_generate", 5);
+        let sel_names: Vec<&str> = sel["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(sel_names.contains(&"browser_open") && sel_names.contains(&"image_generate"));
+
+        // tool_call invokes deferred tools cleanly and blocks recursion
+        let dir = std::env::temp_dir().join(format!("ks-mcp-def-{}", crate::util::new_id("m")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let eng = Engine::open_at(dir.clone()).unwrap();
+        let res = call(&eng, "tool_call", &json!({ "name": "memory_list", "arguments": {} }));
+        assert!(res.is_ok(), "tool_call should dispatch memory_list cleanly: {:?}", res);
+        let rec = call(&eng, "tool_call", &json!({ "name": "tool_call", "arguments": {} }));
+        assert!(rec.is_err(), "recursive tool_call must be rejected");
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

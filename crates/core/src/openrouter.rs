@@ -349,7 +349,236 @@ pub struct TurnOutcome {
     pub edited_files: Vec<String>,
 }
 
-fn tool_defs(mode: &str, in_app_browser: bool, computer_use: bool) -> Vec<Value> {
+/// Returns true when Keystone's Tool Deferral (lazy tool loading) is enabled (default: true).
+pub fn tools_defer_enabled(store: &Store) -> bool {
+    store
+        .get_setting("tools.defer")
+        .map(|v| !matches!(v.as_str(), "false" | "0" | "no"))
+        .unwrap_or(true)
+}
+
+fn tool_def_name(def: &Value) -> &str {
+    def.pointer("/function/name").and_then(|x| x.as_str()).unwrap_or("")
+}
+
+fn tool_def_desc(def: &Value) -> &str {
+    def.pointer("/function/description").and_then(|x| x.as_str()).unwrap_or("")
+}
+
+pub fn openrouter_tool_category(name: &str) -> &'static str {
+    if matches!(name, "read_file" | "list_files" | "grep_search" | "write_file" | "edit_file" | "run_command" | "memory_save") {
+        "core"
+    } else if name.starts_with("web_") {
+        "web"
+    } else if name.starts_with("memory_") {
+        "memory"
+    } else if name == "image_generate" {
+        "image"
+    } else if name.starts_with("browser_") {
+        "browser"
+    } else if name.starts_with("desktop_") {
+        "desktop"
+    } else {
+        "other"
+    }
+}
+
+/// Fast zero-roundtrip prompt heuristic: pre-hydrate specialized categories only when the user's
+/// message explicitly mentions them, keeping normal coding turns super lean.
+pub fn prehydrate_categories_for_prompt(prompt: &str) -> Vec<&'static str> {
+    let p = prompt.to_ascii_lowercase();
+    let mut cats: Vec<&'static str> = vec![];
+    if p.contains("http://")
+        || p.contains("https://")
+        || p.contains("web search")
+        || p.contains("search the web")
+        || p.contains("look up")
+        || p.contains("research ")
+        || p.contains("wiki")
+        || p.contains("latest docs")
+        || p.contains("fetch url")
+    {
+        cats.push("web");
+    }
+    if p.contains("browser")
+        || p.contains("localhost:")
+        || p.contains("127.0.0.1:")
+        || p.contains("webpage")
+        || p.contains("web page")
+        || p.contains("live preview")
+        || p.contains("dom ")
+    {
+        cats.push("browser");
+    }
+    if p.contains("desktop")
+        || p.contains("computer use")
+        || p.contains("screenshot")
+        || p.contains("screen ")
+        || p.contains("monitor")
+        || p.contains("mouse")
+        || p.contains("click ")
+        || p.contains("type into")
+        || p.contains("window")
+        || p.contains("notepad")
+    {
+        cats.push("desktop");
+    }
+    if p.contains("generate image")
+        || p.contains("generate an image")
+        || p.contains("create an image")
+        || p.contains("draw ")
+        || p.contains("logo")
+        || p.contains("illustration")
+        || p.contains("sprite")
+        || p.contains("artwork")
+    {
+        cats.push("image");
+    }
+    if p.contains("memory") || p.contains("remember") || p.contains("stale note") || p.contains("forgot") {
+        cats.push("memory");
+    }
+    cats
+}
+
+pub fn tool_search_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "tool_search",
+            "description": "Load full schemas for deferred tools on demand (web, memory, browser, desktop, image). Pass keywords, a category name, or 'select:tool_a,tool_b'. Matched tools become immediately callable on your next step.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Category, keywords (e.g. 'desktop screenshot', 'web search', 'browser', 'image'), or 'select:tool_a,tool_b'" },
+                    "max_results": { "type": "integer", "description": "Max tools to hydrate (1-10, default 6)" }
+                },
+                "required": ["query"]
+            }
+        }
+    })
+}
+
+/// Partition full tool definitions into `(active_tools, deferred_pool, system_catalog_note)`.
+pub fn build_initial_tool_state(all_tools: &[Value], defer: bool, prompt: &str) -> (Vec<Value>, Vec<Value>, String) {
+    if !defer {
+        return (all_tools.to_vec(), vec![], String::new());
+    }
+    let pre = prehydrate_categories_for_prompt(prompt);
+    let mut active: Vec<Value> = vec![];
+    let mut deferred: Vec<Value> = vec![];
+    for t in all_tools {
+        let cat = openrouter_tool_category(tool_def_name(t));
+        if cat == "core" || pre.contains(&cat) {
+            active.push(t.clone());
+        } else {
+            deferred.push(t.clone());
+        }
+    }
+    if deferred.is_empty() {
+        return (active, deferred, String::new());
+    }
+    active.push(tool_search_schema());
+
+    // Build an ultra-compact 1-line catalog grouped by category so the model knows every deferred capability.
+    let mut by_cat: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for t in &deferred {
+        let name = tool_def_name(t);
+        by_cat.entry(openrouter_tool_category(name)).or_default().push(name);
+    }
+    let groups: Vec<String> = by_cat
+        .into_iter()
+        .map(|(cat, names)| format!("{} [{}]", cat, names.join(", ")))
+        .collect();
+    let note = format!(
+        "Deferred tools (call `tool_search(query)` to hydrate full schemas on demand before calling): {}.",
+        groups.join("; ")
+    );
+    (active, deferred, note)
+}
+
+/// Hydrate matching tools from `deferred_pool` into `active_tools` and return a concise JSON summary.
+pub fn hydrate_tools_for_query(active_tools: &mut Vec<Value>, deferred_pool: &mut Vec<Value>, query: &str, max_results: usize) -> Value {
+    let q = query.trim().to_ascii_lowercase();
+    let cap = max_results.clamp(1, 10);
+    let mut scored: Vec<(i32, usize)> = vec![];
+
+    if let Some(sel) = q.strip_prefix("select:") {
+        let wanted: Vec<String> = sel
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for (i, t) in deferred_pool.iter().enumerate() {
+            let name = tool_def_name(t).to_ascii_lowercase();
+            if wanted.iter().any(|w| name == *w) {
+                scored.push((100, i));
+            }
+        }
+    } else {
+        let tokens: Vec<&str> = q
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|s| s.len() >= 2)
+            .collect();
+        for (i, t) in deferred_pool.iter().enumerate() {
+            let name = tool_def_name(t);
+            let name_l = name.to_ascii_lowercase();
+            let desc_l = tool_def_desc(t).to_ascii_lowercase();
+            let cat = openrouter_tool_category(name);
+            let mut score = 0i32;
+            if tokens.is_empty() {
+                score = 1;
+            } else {
+                for tok in &tokens {
+                    if name_l == *tok {
+                        score += 20;
+                    } else if name_l.contains(tok) {
+                        score += 10;
+                    }
+                    if cat == *tok || (*tok == "computer" && cat == "desktop") || (*tok == "screenshot" && (cat == "browser" || cat == "desktop")) {
+                        score += 8;
+                    }
+                    if desc_l.contains(tok) {
+                        score += 3;
+                    }
+                }
+            }
+            if score > 0 {
+                scored.push((score, i));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+    }
+
+    let mut pick_indices: Vec<usize> = scored.into_iter().take(cap).map(|(_, idx)| idx).collect();
+    pick_indices.sort_unstable();
+    pick_indices.dedup();
+
+    let mut loaded: Vec<Value> = vec![];
+    for idx in pick_indices.into_iter().rev() {
+        let t = deferred_pool.remove(idx);
+        loaded.push(json!({
+            "name": tool_def_name(&t),
+            "category": openrouter_tool_category(tool_def_name(&t)),
+            "description": tool_def_desc(&t),
+        }));
+        active_tools.push(t);
+    }
+    loaded.reverse();
+
+    let active_names: Vec<&str> = active_tools.iter().map(tool_def_name).collect();
+    json!({
+        "loaded_now": loaded,
+        "remaining_deferred": deferred_pool.len(),
+        "active_tools": active_names,
+        "note": if loaded.is_empty() {
+            "No new deferred tools matched; matching tools may already be active (see active_tools)."
+        } else {
+            "The loaded_now tools are now active with full schemas — call them directly on your next step."
+        }
+    })
+}
+
+fn tool_defs(mode: &str, in_app_browser: bool, computer_use: bool, web_search: bool) -> Vec<Value> {
     let can_write = mode != "plan";
     let mut defs = vec![
         json!({
@@ -407,7 +636,109 @@ fn tool_defs(mode: &str, in_app_browser: bool, computer_use: bool) -> Vec<Value>
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "memory_save",
+                "description": "Persist a durable fact into Keystone Memory (automatically deduplicated). Use this proactively when the user locks in a tech stack/architecture, answers key project specs/constraints, or confirms a non-obvious decision or gotcha. Never save secrets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short descriptive title" },
+                        "body": { "type": "string", "description": "1-3 concrete sentences capturing the decision, spec, stack, or gotcha" },
+                        "kind": { "type": "string", "enum": ["invariant", "decision", "gotcha", "working", "note"] },
+                        "files": { "type": "string", "description": "Comma-separated repo-relative file paths this note is anchored to" },
+                        "tags": { "type": "string", "description": "Space-separated keywords" },
+                        "pinned": { "type": "boolean", "description": "Pin as an always-recalled project invariant (for locked-in stack or core specs)" },
+                        "global": { "type": "boolean", "description": "Save to personal global scope instead of the current workspace" }
+                    },
+                    "required": ["title", "body"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "memory_update",
+                "description": "Update an existing Keystone memory note by id and re-verify it against current git HEAD.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer" },
+                        "title": { "type": "string" },
+                        "body": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["invariant", "decision", "gotcha", "working", "note"] },
+                        "files": { "type": "string" },
+                        "tags": { "type": "string" },
+                        "pinned": { "type": "boolean" }
+                    },
+                    "required": ["id"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "memory_verify",
+                "description": "Mark a recalled [STALE] memory note as verified still accurate against current code.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "id": { "type": "integer" } },
+                    "required": ["id"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "memory_delete",
+                "description": "Soft-archive an outdated or superseded Keystone memory note by id (reversible).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer" },
+                        "superseded_by": { "type": "integer" }
+                    },
+                    "required": ["id"]
+                }
+            }
+        }),
     ];
+
+    if web_search {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Securely search the public web (blocks secret leaks, enforces domain policy, strips prompt-injection characters). Returns titles, URLs, and snippets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Search query" },
+                        "domains": { "type": "array", "items": { "type": "string" }, "description": "Optional domain allowlist for this query" },
+                        "max_results": { "type": "integer", "description": "Max results (1-15, default 6)" },
+                        "freshness": { "type": "string", "enum": ["day", "week", "month", "year"] }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Securely fetch and read a public HTTPS web page as clean sanitized text (SSRF/private-IP blocked on every redirect hop; hidden DOM & zero-width chars stripped).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Public https:// URL to fetch" },
+                        "max_chars": { "type": "integer", "description": "Max characters to return (default 12000)" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }));
+    }
 
     if can_write {
         defs.push(json!({
@@ -830,6 +1161,28 @@ fn execute_tool(
                 Err(e) => (false, format!("Command failed: {}", e), None),
             }
         }
+        "web_search" => {
+            let domains: Vec<String> = args
+                .get("domains")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let max_r = args.get("max_results").and_then(|x| x.as_u64()).map(|n| n as usize);
+            let fresh = args.get("freshness").and_then(|x| x.as_str());
+            let pid = if project.id.is_empty() { None } else { Some(project.id.as_str()) };
+            match crate::web::search(eng, pid, "openrouter", &s("query"), &domains, max_r, fresh) {
+                Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default(), None),
+                Err(e) => (false, e, None),
+            }
+        }
+        "web_fetch" => {
+            let max_c = args.get("max_chars").and_then(|x| x.as_u64()).map(|n| n as usize);
+            let pid = if project.id.is_empty() { None } else { Some(project.id.as_str()) };
+            match crate::web::fetch(eng, pid, "openrouter", &s("url"), max_c) {
+                Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default(), None),
+                Err(e) => (false, e, None),
+            }
+        }
         "memory_search" => {
             let scope = if project.id.is_empty() { None } else { Some(project.id.as_str()) };
             let hits = eng.store.search_memories(&memory::fts_query(&s("query")), scope, 6);
@@ -838,10 +1191,135 @@ fn execute_tool(
             } else {
                 let txt = hits
                     .into_iter()
-                    .map(|m| format!("## {}\n{}", m.title, truncate(&m.body, 1200)))
+                    .map(|m| format!("## #{} [{}] {}\n{}", m.id, m.kind, m.title, truncate(&m.body, 1200)))
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 (true, txt, None)
+            }
+        }
+        "memory_save" => {
+            let title = s("title");
+            let body = s("body");
+            if title.trim().is_empty() || body.trim().is_empty() {
+                return (false, "title and body are required".into(), None);
+            }
+            if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
+                return (false, "Refused to save note containing secret/token material.".into(), None);
+            }
+            let force_global = args.get("global").and_then(|v| v.as_bool()).unwrap_or(false);
+            let scope = if force_global || project.id.is_empty() {
+                "global".to_string()
+            } else {
+                project.id.clone()
+            };
+            let git_sha = if scope != "global" {
+                crate::git::head_info(&project.path).map(|(sha, _)| sha).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut kind = s("kind");
+            if kind.trim().is_empty() {
+                kind = "decision".into();
+            }
+            let mut pinned = args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+            if scope == "global" && !force_global {
+                // Keep unscoped `No workspace` notes discoverable via FTS/files without pinning into unrelated workspaces.
+                pinned = false;
+                if kind == "invariant" {
+                    kind = "decision".into();
+                }
+            }
+            match memory::upsert_dedup(
+                &eng.store,
+                &crate::store::MemoryInput {
+                    scope,
+                    kind,
+                    title,
+                    body,
+                    tags: s("tags"),
+                    pinned,
+                    files: s("files"),
+                    git_sha,
+                    confidence: Some(1.0),
+                    expires_at: 0,
+                    source_thread: String::new(),
+                },
+            ) {
+                Ok((m, merged)) => (
+                    true,
+                    if merged {
+                        format!("Updated existing similar memory #{} ({}).", m.id, m.title)
+                    } else {
+                        format!("Saved {} memory #{} ({}).", m.kind, m.id, m.title)
+                    },
+                    None,
+                ),
+                Err(e) => (false, e, None),
+            }
+        }
+        "memory_update" => {
+            let Some(id) = args.get("id").and_then(|v| v.as_i64()) else {
+                return (false, "id is required".into(), None);
+            };
+            let Some(existing) = eng.store.get_memory(id) else {
+                return (false, format!("Note #{} not found", id), None);
+            };
+            let title = args.get("title").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.title);
+            let body = args.get("body").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.body);
+            if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
+                return (false, "Refused to save note containing secret/token material.".into(), None);
+            }
+            let git_sha = if existing.scope != "global" {
+                eng.store.get_project(&existing.scope).and_then(|p| crate::git::head_info(&p.path)).map(|(sha, _)| sha).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            match eng.store.update_memory_full(
+                id,
+                &crate::store::MemoryInput {
+                    scope: existing.scope,
+                    kind: args.get("kind").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.kind),
+                    title,
+                    body,
+                    tags: args.get("tags").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.tags),
+                    pinned: args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(existing.pinned),
+                    files: args.get("files").and_then(|v| v.as_str()).map(String::from).unwrap_or(existing.files),
+                    git_sha,
+                    confidence: Some(1.0),
+                    expires_at: existing.expires_at,
+                    source_thread: existing.source_thread,
+                },
+            ) {
+                Ok(m) => (true, format!("Updated & verified memory #{} ({}).", m.id, m.title), None),
+                Err(e) => (false, e, None),
+            }
+        }
+        "memory_verify" => {
+            let Some(id) = args.get("id").and_then(|v| v.as_i64()) else {
+                return (false, "id is required".into(), None);
+            };
+            let Some(existing) = eng.store.get_memory(id) else {
+                return (false, format!("Note #{} not found", id), None);
+            };
+            let git_sha = if existing.scope != "global" {
+                eng.store.get_project(&existing.scope).and_then(|p| crate::git::head_info(&p.path)).map(|(sha, _)| sha).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            match eng.store.verify_memory(id, &git_sha) {
+                Ok(m) => (true, format!("Verified memory #{} ({}) against current HEAD.", m.id, m.title), None),
+                Err(e) => (false, e, None),
+            }
+        }
+        "memory_delete" => {
+            let Some(id) = args.get("id").and_then(|v| v.as_i64()) else {
+                return (false, "id is required".into(), None);
+            };
+            let sup = args.get("superseded_by").and_then(|v| v.as_i64()).unwrap_or(0);
+            let status = if sup > 0 { "superseded" } else { "archived" };
+            match eng.store.archive_memory(id, status, sup) {
+                Ok(m) => (true, format!("Archived memory #{} ({}).", m.id, m.title), None),
+                Err(e) => (false, e, None),
             }
         }
         "image_generate" => {
@@ -950,10 +1428,66 @@ pub fn run_turn(
         sys.push_str("\n\n");
         sys.push_str(&bundle.rules_prompt);
     }
+    if eng.setting_bool("memory.inject", true) {
+        let base_budget = eng.setting_i64("memory.budget", 600);
+        let budget = if thread.turns > 0 { base_budget.max(1200) } else { base_budget };
+        let scope = if thread.project_id.is_empty() { None } else { Some(thread.project_id.as_str()) };
+        let proj_path = if thread.project_id.is_empty() { None } else { Some(project.path.as_str()) };
+        let mut extra_files = memory::parse_files(&thread.touched_files);
+        for a in attachments {
+            if let Some(name) = a.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                extra_files.push(name.to_string());
+            }
+        }
+        let mut query = String::new();
+        if !thread.title.trim().is_empty() {
+            query.push_str(thread.title.trim());
+            query.push('\n');
+        }
+        query.push_str(prompt);
+        let recalled = memory::recall_smart(&eng.store, &query, scope, proj_path, &extra_files, budget);
+        if !recalled.block.is_empty() {
+            sys.push_str("\n\n");
+            sys.push_str(recalled.block.trim());
+        }
+    }
 
     let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": sys })];
     let prior = eng.store.events_after(&thread.id, 0);
-    for ev in &prior {
+    let last_compact = prior.iter().rposition(|ev| ev.kind == "compact" && ev.seq < turn_seq);
+    let start_idx = if let Some(ci) = last_compact {
+        let bridge = prior[ci]
+            .data
+            .get("bridge")
+            .or_else(|| prior[ci].data.get("summary"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        if !bridge.is_empty() {
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "<continuity-bridge note=\"Seamless in-place continuation of this thread. Treat the locked-in plan, user answers, and verified workspace artifacts below as ground truth. Do NOT re-ask already-answered requirements, do NOT rethink the agreed architecture, and do NOT propose rebuilding or switching tools for artifacts that already exist on disk.\">\n{}\n</continuity-bridge>",
+                    bridge
+                )
+            }));
+            messages.push(json!({ "role": "assistant", "content": "Understood — I have the locked-in plan, user answers, and verified workspace artifacts, and will continue seamlessly without redoing or re-asking anything already established." }));
+        }
+        ci + 1
+    } else {
+        if !thread.seed.trim().is_empty() {
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "<continuity-bridge note=\"Seamless continuation of this thread. Treat the locked-in plan, user answers, and verified workspace artifacts below as ground truth. Do NOT re-ask already-answered requirements or propose switching tools for artifacts already built on disk.\">\n{}\n</continuity-bridge>",
+                    thread.seed.trim()
+                )
+            }));
+            messages.push(json!({ "role": "assistant", "content": "Understood — continuing seamlessly from the established plan and verified workspace state." }));
+        }
+        0
+    };
+    for ev in &prior[start_idx..] {
         if ev.seq == turn_seq {
             continue;
         }
@@ -996,7 +1530,14 @@ pub fn run_turn(
         messages.push(json!({ "role": "user", "content": parts }));
     }
 
-    let tools = tool_defs(&thread.mode, bundle.policy.in_app_browser, computer_on);
+    let all_tools = tool_defs(&thread.mode, bundle.policy.in_app_browser, computer_on, bundle.policy.web_search);
+    let defer_on = tools_defer_enabled(&eng.store);
+    let (mut active_tools, mut deferred_pool, deferred_note) = build_initial_tool_state(&all_tools, defer_on, prompt);
+    if !deferred_note.is_empty() {
+        if let Some(sys_msg) = messages.first_mut().and_then(|m| m.get_mut("content")).and_then(|c| c.as_str().map(String::from)) {
+            messages[0]["content"] = Value::String(format!("{}\n\n{}", sys_msg, deferred_note));
+        }
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(300))
@@ -1028,7 +1569,7 @@ pub fn run_turn(
         let mut payload = json!({
             "model": chosen_model,
             "messages": messages,
-            "tools": tools,
+            "tools": active_tools,
             "stream": true,
             "stream_options": { "include_usage": true }
         });
@@ -1201,7 +1742,17 @@ pub fn run_turn(
                 false,
                 Some(&live.cancelled),
             );
-            let (ok, output, img) = if dec.is_allowed() {
+            let (ok, output, img) = if name == "tool_search" {
+                let q = parsed_args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                let mr = parsed_args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(6) as usize;
+                let res = hydrate_tools_for_query(&mut active_tools, &mut deferred_pool, q, mr);
+                (true, serde_json::to_string_pretty(&res).unwrap_or_default(), None)
+            } else if dec.is_allowed() {
+                // If the model called a deferred tool directly by name, hydrate its schema for follow-up steps too.
+                if let Some(pos) = deferred_pool.iter().position(|t| tool_def_name(t) == name) {
+                    let t = deferred_pool.remove(pos);
+                    active_tools.push(t);
+                }
                 execute_tool(eng, project, &thread.mode, bundle, &name, &parsed_args, &mut out.edited_files)
             } else {
                 let msg = if !dec.reason.is_empty() {
@@ -1260,4 +1811,117 @@ pub fn run_turn(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openrouter_exposes_and_executes_memory_save_and_blocks_secrets() {
+        let defs = tool_defs("plan", false, false, false);
+        let names: Vec<&str> = defs
+            .iter()
+            .filter_map(|d| d.pointer("/function/name").and_then(|x| x.as_str()))
+            .collect();
+        assert!(names.contains(&"memory_search"));
+        assert!(names.contains(&"memory_save"));
+        assert!(names.contains(&"memory_update"));
+        assert!(names.contains(&"memory_verify"));
+        assert!(names.contains(&"memory_delete"));
+
+        let dir = std::env::temp_dir().join(format!("ks-or-mem-{}", crate::util::new_id("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let eng = Engine::open_at(dir.clone()).unwrap();
+        let proj = Project {
+            id: "p_cards".into(),
+            path: dir.to_string_lossy().to_string(),
+            name: "cards".into(),
+            created_at: 0,
+            opened_at: 0,
+            pinned: false,
+        };
+        let bundle = crate::guardrails::materialize_runtime(&eng.data_dir, &eng.store, &proj, "openrouter", true);
+        let mut edited = vec![];
+
+        let (ok, msg, _) = execute_tool(
+            &eng,
+            &proj,
+            "plan",
+            &bundle,
+            "memory_save",
+            &json!({
+                "title": "3D stack is Three.js",
+                "body": "Card dispenser previewer uses Vite + Three.js in src/ (do not switch to OpenSCAD).",
+                "kind": "invariant",
+                "pinned": true,
+                "files": "package.json, src/main.ts"
+            }),
+            &mut edited,
+        );
+        assert!(ok, "expected memory_save to succeed: {}", msg);
+        let saved = eng.store.list_memories_filtered(Some("p_cards"), false);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].pinned);
+        assert!(saved[0].body.contains("Three.js"));
+
+        // Secret material must be refused
+        let (ok_sec, msg_sec, _) = execute_tool(
+            &eng,
+            &proj,
+            "plan",
+            &bundle,
+            "memory_save",
+            &json!({ "title": "API key", "body": "sk-ant-1234567890abcdef" }),
+            &mut edited,
+        );
+        assert!(!ok_sec && msg_sec.to_lowercase().contains("secret"));
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_deferral_trims_initial_schemas_prehydrates_and_hydrates_on_demand() {
+        let all = tool_defs("edit", true, true, true);
+        assert!(all.len() >= 25, "expected full OpenRouter catalog, got {}", all.len());
+
+        // 1. Plain coding prompt loads only core tools + tool_search (drastically fewer schemas!)
+        let (mut active, mut deferred, note) = build_initial_tool_state(&all, true, "Refactor src/App.vue to split the sidebar");
+        assert!(active.len() <= 9, "expected lean core + tool_search, got {}", active.len());
+        assert!(deferred.len() >= 16, "expected specialized tools deferred, got {}", deferred.len());
+        assert!(active.iter().any(|t| tool_def_name(t) == "tool_search"));
+        assert!(note.contains("Deferred tools") && note.contains("desktop") && note.contains("browser"));
+
+        let full_bytes = Value::Array(all.clone()).to_string().len();
+        let active_bytes = Value::Array(active.clone()).to_string().len();
+        assert!(
+            active_bytes * 2 < full_bytes,
+            "deferred active schemas ({} bytes) should be >50% smaller than full ({} bytes)",
+            active_bytes,
+            full_bytes
+        );
+
+        // 2. Calling tool_search dynamically hydrates matching tools directly into active_tools
+        let res = hydrate_tools_for_query(&mut active, &mut deferred, "browser", 5);
+        let loaded_names: Vec<&str> = res["loaded_now"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["name"].as_str())
+            .collect();
+        assert!(loaded_names.contains(&"browser_open") && loaded_names.contains(&"browser_screenshot"));
+        assert!(active.iter().any(|t| tool_def_name(t) == "browser_open"));
+        assert!(!deferred.iter().any(|t| tool_def_name(t) == "browser_open"));
+
+        // 3. Explicit desktop prompt pre-hydrates desktop tools on Step 0 (zero extra roundtrip!)
+        let (active_desk, deferred_desk, _) = build_initial_tool_state(&all, true, "Take a desktop screenshot and click Save");
+        assert!(active_desk.iter().any(|t| tool_def_name(t) == "desktop_screenshot"));
+        assert!(!deferred_desk.iter().any(|t| tool_def_name(t) == "desktop_screenshot"));
+
+        // 4. Turning deferral off exposes the entire catalog eagerly
+        let (active_off, deferred_off, note_off) = build_initial_tool_state(&all, false, "hi");
+        assert_eq!(active_off.len(), all.len());
+        assert!(deferred_off.is_empty() && note_off.is_empty());
+    }
 }

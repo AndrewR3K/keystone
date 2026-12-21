@@ -340,9 +340,9 @@ export const SETTINGS_TABS: SettingsTabMeta[] = [
     id: 'models',
     group: 'Agents & AI',
     label: 'Models & budgets',
-    subtitle: 'Configure Smart Tier model & reasoning effort routing, image generation models, thread context budgets, and API-equivalent prices.',
+    subtitle: 'Configure Smart Tier model & reasoning effort routing, predicted next prompts, image generation models, thread context budgets, and API-equivalent prices.',
     icon: 'sliders',
-    words: 'smart tier routing light standard deep effort reasoning thinking level low medium high xhigh max context budget tokens turns lean mode model prices cost image generate nano banana gpt-image media dall-e',
+    words: 'smart tier routing light standard deep effort reasoning thinking level low medium high xhigh max context budget tokens turns lean mode model prices cost image generate nano banana gpt-image media dall-e predict predicted prompt ghost text tab autocomplete suggestion',
   },
   {
     id: 'voice',
@@ -364,9 +364,9 @@ export const SETTINGS_TABS: SettingsTabMeta[] = [
     id: 'integrations',
     group: 'Workflow & Tools',
     label: 'Extensions, MCP & browser',
-    subtitle: 'Manage official Microsoft 365 & Notion MCP connectors, VS Code plugins, custom MCP servers, and the built-in browser.',
+    subtitle: 'Manage official Microsoft 365 & Notion MCP connectors, secure web search, VS Code plugins, custom MCP servers, and the built-in browser.',
     icon: 'plug',
-    words: 'extensions plugins vscode vue nuxt azurite tailwind pyright pylance rust-analyzer better comments lsp mcp servers stdio http external browser chrome lighthouse audit performance devtools computer use desktop screen mouse keyboard outlook email mail calendar teams microsoft workiq agent365 notion official',
+    words: 'extensions plugins vscode vue nuxt azurite tailwind pyright pylance rust-analyzer better comments lsp mcp servers stdio http external browser chrome lighthouse audit performance devtools computer use desktop screen mouse keyboard outlook email mail calendar teams microsoft workiq agent365 notion official web search fetch ssrf domain allowlist blocklist tavily brave exa serper searxng duckduckgo https',
   },
   {
     id: 'automations',

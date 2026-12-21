@@ -37,7 +37,7 @@ const commands = computed<Cmd[]>(() => {
   out.push({ id: 'create-project', group: 'Actions', label: 'New project', hint: 'Create a new folder and git repo', icon: 'plus', words: 'create init scaffold folder repo new project', run: inWorkspace('project:create') })
   out.push({ id: 'add', group: 'Actions', label: 'Add existing folder', hint: 'Open an existing project directory', icon: 'folder-plus', words: 'open folder repo add project', run: inWorkspace('project:add') })
   if (state.threadId) {
-    out.push({ id: 'handoff', group: 'Actions', label: 'Hand off this thread', hint: 'Continue in a fresh, small context', icon: 'handoff', words: 'summarise compact brief', run: inWorkspace('thread:handoff') })
+    out.push({ id: 'compact', group: 'Actions', label: 'Compact context', hint: 'Summarize in place & reset token budget (/compact)', icon: 'collapse', words: 'summarise compact handoff brief context', run: inWorkspace('thread:compact') })
     out.push({ id: 'rename', group: 'Actions', label: 'Rename this thread', icon: 'edit', kbd: 'F2', run: inWorkspace('thread:rename') })
   }
   out.push({ id: 'sidebar', group: 'Actions', label: 'Show or hide the sidebar', icon: 'sidebar', kbd: 'mod+b', run: inWorkspace('sidebar:toggle') })

@@ -33,6 +33,7 @@ pub mod openrouter;
 pub mod optimizer;
 pub mod outline;
 pub mod power;
+pub mod predict;
 pub mod pricing;
 pub mod runner;
 pub mod seats;
@@ -44,8 +45,9 @@ pub mod term;
 pub mod tiering;
 pub mod updater;
 pub mod util;
-pub mod workstation;
 pub mod voice;
+pub mod web;
+pub mod workstation;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -82,6 +84,10 @@ pub struct Engine {
     pub dream: dream::DreamHub,
     /// Interactive tool/command approvals & local permission rules.
     pub approvals: approvals::ApprovalHub,
+    /// Secure web search & fetch hub (rate limits + audit log).
+    pub web: web::WebHub,
+    /// Ultra-cheap, LRU-cached Codex-style next-prompt prediction hub.
+    pub predict: predict::PredictHub,
     /// Active loopback HTTP URL (e.g. `http://127.0.0.1:4318`) once `server::start` binds.
     api_url: Mutex<String>,
     seats_cache: Mutex<Option<(Instant, Vec<seats::Seat>)>>,
@@ -112,6 +118,8 @@ impl Engine {
             updater: updater::UpdateHub::default(),
             dream: dream::DreamHub::default(),
             approvals: approvals::ApprovalHub::default(),
+            web: web::WebHub::default(),
+            predict: predict::PredictHub::default(),
             api_url: Mutex::new(String::new()),
             seats_cache: Mutex::new(None),
         }))

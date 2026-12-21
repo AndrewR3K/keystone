@@ -634,7 +634,7 @@ fn run_claude(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project, 
         &sink.eng.data_dir,
         &sink.eng.store,
         &sink.eng.api_url(),
-        bundle.policy.in_app_browser || bundle.policy.computer_use,
+        bundle.policy.in_app_browser || bundle.policy.computer_use || bundle.policy.web_search,
     ) {
         cmd.arg("--mcp-config").arg(mcp_cfg);
     }
@@ -920,15 +920,31 @@ fn run_codex_app_server(
     };
 
     let api_url = sink.eng.api_url();
-    if bundle.policy.in_app_browser || bundle.policy.computer_use {
+    if bundle.policy.in_app_browser || bundle.policy.computer_use || bundle.policy.web_search {
         if let Some(cli) = guardrails::keystone_cli_path() {
             let cli_toml = serde_json::to_string(&cli.to_string_lossy()).unwrap_or_default();
             let url_toml = serde_json::to_string(&api_url).unwrap_or_default();
+            let mcp_args = if crate::openrouter::tools_defer_enabled(&sink.eng.store) {
+                "mcp_servers.keystone.args=[\"mcp\",\"--deferred\"]"
+            } else {
+                "mcp_servers.keystone.args=[\"mcp\"]"
+            };
             cmd.args(["-c", &format!("mcp_servers.keystone.command={}", cli_toml)]);
-            cmd.args(["-c", "mcp_servers.keystone.args=[\"mcp\"]"]);
+            cmd.args(["-c", mcp_args]);
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
         }
     }
+    let web_pol = crate::web::load_policy(&sink.eng.store, Some(&project.id));
+    let allow_native_codex_search =
+        web_pol.enabled && web_pol.allowed_domains.is_empty() && web_pol.blocked_domains.is_empty();
+    cmd.args([
+        "-c",
+        if allow_native_codex_search {
+            "web_search=\"live\""
+        } else {
+            "web_search=\"disabled\""
+        },
+    ]);
     if bundle.policy.computer_use {
         cmd.args(["-c", "features.computer_use=true"]);
     }
@@ -1556,15 +1572,31 @@ fn run_codex_exec(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Proje
     cmd.args(["--json", "--skip-git-repo-check"]);
     cmd.args(["-c", &format!("sandbox_mode=\"{}\"", sandbox)]);
     let api_url = sink.eng.api_url();
-    if bundle.policy.in_app_browser || bundle.policy.computer_use {
+    if bundle.policy.in_app_browser || bundle.policy.computer_use || bundle.policy.web_search {
         if let Some(cli) = guardrails::keystone_cli_path() {
             let cli_toml = serde_json::to_string(&cli.to_string_lossy()).unwrap_or_default();
             let url_toml = serde_json::to_string(&api_url).unwrap_or_default();
+            let mcp_args = if crate::openrouter::tools_defer_enabled(&sink.eng.store) {
+                "mcp_servers.keystone.args=[\"mcp\",\"--deferred\"]"
+            } else {
+                "mcp_servers.keystone.args=[\"mcp\"]"
+            };
             cmd.args(["-c", &format!("mcp_servers.keystone.command={}", cli_toml)]);
-            cmd.args(["-c", "mcp_servers.keystone.args=[\"mcp\"]"]);
+            cmd.args(["-c", mcp_args]);
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
         }
     }
+    let web_pol = crate::web::load_policy(&sink.eng.store, Some(&project.id));
+    let allow_native_codex_search =
+        web_pol.enabled && web_pol.allowed_domains.is_empty() && web_pol.blocked_domains.is_empty();
+    cmd.args([
+        "-c",
+        if allow_native_codex_search {
+            "web_search=\"live\""
+        } else {
+            "web_search=\"disabled\""
+        },
+    ]);
     if bundle.policy.computer_use {
         cmd.args(["-c", "features.computer_use=true"]);
     }
@@ -2354,7 +2386,7 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
     let mut cmd = command(&program);
     cmd.args(pre);
     cmd.args(copilot_args(&thread.mode, model, effort, &session, resuming, &bundle.copilot_deny_args));
-    if thread.mode != "full" {
+    if crate::approvals::normalize_mode(&thread.mode) != "turbo" {
         for srv in crate::workstation::list_managed_mcp(&sink.eng.store) {
             if srv.enabled && !srv.name.trim().is_empty() {
                 cmd.arg(format!("--allow-tool={}", srv.name.trim()));
@@ -2367,7 +2399,7 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
         &sink.eng.data_dir,
         &sink.eng.store,
         &api_url,
-        bundle.policy.in_app_browser || bundle.policy.computer_use,
+        bundle.policy.in_app_browser || bundle.policy.computer_use || bundle.policy.web_search,
     ) {
         // Copilot CLI requires `@` prefix when passing a JSON file path to `--additional-mcp-config`.
         cmd.arg("--additional-mcp-config").arg(format!("@{}", mcp_cfg.display()));
@@ -2558,10 +2590,68 @@ fn run_copilot(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Project,
 fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundle: &RuntimeBundle, attachments: &[Value]) -> Result<(), String> {
     let base = crate::seats::ollama_base(&sink.eng.store);
     let mut messages: Vec<Value> = vec![];
+    let mut sys_parts: Vec<String> = vec![];
     if !bundle.rules_prompt.is_empty() {
-        messages.push(json!({ "role": "system", "content": bundle.rules_prompt }));
+        sys_parts.push(bundle.rules_prompt.clone());
     }
-    for ev in sink.eng.store.events_after(&thread.id, 0) {
+    if sink.eng.setting_bool("memory.inject", true) {
+        let base_budget = sink.eng.setting_i64("memory.budget", 600);
+        let budget = if thread.turns > 0 { base_budget.max(1200) } else { base_budget };
+        let scope = if thread.project_id.is_empty() { None } else { Some(thread.project_id.as_str()) };
+        let proj_path = if thread.project_id.is_empty() { None } else { Some(sink.root.as_str()) };
+        let extra_files = memory::parse_files(&thread.touched_files);
+        let mut query = String::new();
+        if !thread.title.trim().is_empty() {
+            query.push_str(thread.title.trim());
+            query.push('\n');
+        }
+        query.push_str(prompt);
+        let recalled = memory::recall_smart(&sink.eng.store, &query, scope, proj_path, &extra_files, budget);
+        if !recalled.block.is_empty() {
+            sys_parts.push(recalled.block.trim().to_string());
+        }
+    }
+    if !sys_parts.is_empty() {
+        messages.push(json!({ "role": "system", "content": sys_parts.join("\n\n") }));
+    }
+    let prior = sink.eng.store.events_after(&thread.id, 0);
+    let last_compact = prior.iter().rposition(|ev| ev.kind == "compact" && ev.seq < sink.turn);
+    let start_idx = if let Some(ci) = last_compact {
+        let bridge = prior[ci]
+            .data
+            .get("bridge")
+            .or_else(|| prior[ci].data.get("summary"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        if !bridge.is_empty() {
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "<continuity-bridge note=\"Seamless in-place continuation of this thread. Treat the locked-in plan, user answers, and verified workspace artifacts below as ground truth. Do NOT re-ask already-answered requirements, do NOT rethink the agreed architecture, and do NOT propose rebuilding or switching tools for artifacts that already exist on disk.\">\n{}\n</continuity-bridge>",
+                    bridge
+                )
+            }));
+            messages.push(json!({ "role": "assistant", "content": "Understood — continuing seamlessly from the locked-in plan, user answers, and verified workspace state." }));
+        }
+        ci + 1
+    } else {
+        if !thread.seed.trim().is_empty() {
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "<continuity-bridge note=\"Seamless continuation of this thread. Treat the locked-in plan, user answers, and verified workspace artifacts below as ground truth. Do NOT re-ask already-answered requirements or propose switching tools for artifacts already built on disk.\">\n{}\n</continuity-bridge>",
+                    thread.seed.trim()
+                )
+            }));
+            messages.push(json!({ "role": "assistant", "content": "Understood — continuing seamlessly from the established plan and verified workspace state." }));
+        }
+        0
+    };
+    for ev in &prior[start_idx..] {
+        if ev.seq == sink.turn {
+            continue;
+        }
         match ev.kind.as_str() {
             "user" => messages.push(json!({ "role": "user", "content": s(&ev.data, "text") })),
             "text" => messages.push(json!({ "role": "assistant", "content": s(&ev.data, "text") })),
@@ -2592,56 +2682,346 @@ fn run_ollama(sink: &mut Sink, thread: &Thread, model: &str, prompt: &str, bundl
         .timeout_connect(Duration::from_secs(4))
         .timeout_read(Duration::from_secs(600))
         .build();
-    let resp = agent
-        .post(&format!("{}/api/chat", base))
-        .send_json(json!({ "model": model, "messages": messages, "stream": true }))
-        .map_err(|e| format!("Couldn't reach Ollama at {}: {}", base, e))?;
-    let id = format!("{}:msg", sink.turn);
-    let think_id = format!("{}:think", sink.turn);
-    let mut acc = String::new();
-    let mut think_acc = String::new();
-    let mut think_done = false;
-    sink.phase("Thinking", model);
-    let reader = BufReader::new(resp.into_reader());
-    for line in reader.lines() {
+
+    let mut full_ollama_tools: Vec<Value> = vec![];
+    if bundle.policy.web_search {
+        full_ollama_tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Securely search the public web (blocks secret leaks, enforces domain policy, sanitizes snippets).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Search query" },
+                        "domains": { "type": "array", "items": { "type": "string" } },
+                        "max_results": { "type": "integer" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        full_ollama_tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Securely fetch and read a public HTTPS web page as clean sanitized text (SSRF & prompt-injection hardened).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Public https:// URL" },
+                        "max_chars": { "type": "integer" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }));
+    }
+    full_ollama_tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "memory_search",
+            "description": "Search saved project and global Keystone memory notes.",
+            "parameters": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }
+        }
+    }));
+    full_ollama_tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "memory_save",
+            "description": "Save a durable decision, spec, or gotcha to Keystone Memory (no secrets).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["invariant", "decision", "gotcha", "working", "note"] },
+                    "tags": { "type": "string" }
+                },
+                "required": ["title", "body"]
+            }
+        }
+    }));
+
+    // Local LLM Tool Deferral: keep initial schema count tiny (often just `tool_search`) so small
+    // local models don't suffer attention degradation, and hydrate web/memory schemas on demand!
+    let defer_on = crate::openrouter::tools_defer_enabled(&sink.eng.store);
+    let (mut active_ollama_tools, mut deferred_ollama_pool, deferred_note) = if defer_on && sink.persist {
+        let pre = crate::openrouter::prehydrate_categories_for_prompt(prompt);
+        let mut active: Vec<Value> = vec![];
+        let mut deferred: Vec<Value> = vec![];
+        for t in full_ollama_tools {
+            let name = t.pointer("/function/name").and_then(|x| x.as_str()).unwrap_or("");
+            let cat = if name.starts_with("web_") { "web" } else { "memory" };
+            if pre.contains(&cat) {
+                active.push(t);
+            } else {
+                deferred.push(t);
+            }
+        }
+        let note = if deferred.is_empty() {
+            String::new()
+        } else {
+            active.push(crate::openrouter::tool_search_schema());
+            let names: Vec<&str> = deferred
+                .iter()
+                .filter_map(|t| t.pointer("/function/name").and_then(|x| x.as_str()))
+                .collect();
+            format!(
+                "Deferred tools (call `tool_search(query)` to load schemas on demand before calling): [{}].",
+                names.join(", ")
+            )
+        };
+        (active, deferred, note)
+    } else {
+        (full_ollama_tools, vec![], String::new())
+    };
+    if !deferred_note.is_empty() {
+        if messages.first().map(|m| m["role"] == "system").unwrap_or(false) {
+            let prev = messages[0]["content"].as_str().unwrap_or("").to_string();
+            messages[0]["content"] = Value::String(format!("{}\n\n{}", prev, deferred_note));
+        } else {
+            messages.insert(0, json!({ "role": "system", "content": deferred_note }));
+        }
+    }
+
+    let mut use_tools = sink.persist && !active_ollama_tools.is_empty();
+    let mut requests = 0i64;
+    let mut total_in = 0i64;
+    let mut total_out = 0i64;
+    let mut last_ctx = 0i64;
+    let pid_opt = if thread.project_id.is_empty() { None } else { Some(thread.project_id.as_str()) };
+
+    for step in 0..8 {
         if sink.live.cancelled.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(line) = line else { break };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
-            return Err(err.to_string());
+        let mut payload = json!({ "model": model, "messages": messages, "stream": true });
+        if use_tools {
+            payload["tools"] = Value::Array(active_ollama_tools.clone());
         }
-        let tchunk = s(&v["message"], "thinking");
-        if !tchunk.is_empty() {
-            think_acc.push_str(tchunk);
-            sink.delta(&think_id, "thinking", tchunk);
-        }
-        let chunk = s(&v["message"], "content");
-        if !chunk.is_empty() {
-            if !think_acc.is_empty() && !think_done {
-                sink.thinking(&think_id, &think_acc);
-                think_done = true;
+        let resp = match agent.post(&format!("{}/api/chat", base)).send_json(payload) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(400, r)) if use_tools => {
+                let err_txt = r.into_string().unwrap_or_default();
+                if err_txt.to_ascii_lowercase().contains("tool") {
+                    // Model does not support Ollama tool calling — transparently retry without tools.
+                    use_tools = false;
+                    agent
+                        .post(&format!("{}/api/chat", base))
+                        .send_json(json!({ "model": model, "messages": messages, "stream": true }))
+                        .map_err(|e| format!("Couldn't reach Ollama at {}: {}", base, e))?
+                } else {
+                    return Err(format!("Ollama HTTP 400: {}", truncate(err_txt.trim(), 280)));
+                }
             }
-            acc.push_str(chunk);
-            sink.delta(&id, "text", chunk);
-        }
-        if v.get("done").and_then(|x| x.as_bool()).unwrap_or(false) {
-            if !think_acc.is_empty() && !think_done {
-                sink.thinking(&think_id, &think_acc);
-                think_done = true;
+            Err(e) => return Err(format!("Couldn't reach Ollama at {}: {}", base, e)),
+        };
+
+        requests += 1;
+        let id = format!("{}:msg:{}", sink.turn, step);
+        let think_id = format!("{}:think:{}", sink.turn, step);
+        let mut acc = String::new();
+        let mut think_acc = String::new();
+        let mut think_done = false;
+        let mut tool_calls: Vec<Value> = vec![];
+        sink.phase("Thinking", model);
+        let reader = BufReader::new(resp.into_reader());
+        for line in reader.lines() {
+            if sink.live.cancelled.load(Ordering::SeqCst) {
+                break;
             }
-            sink.out.usage = Usage { input: n(&v, "prompt_eval_count"), cache_read: 0, cache_write: 0, output: n(&v, "eval_count") };
-            sink.out.ctx_tokens = n(&v, "prompt_eval_count") + n(&v, "eval_count");
-            sink.out.saw_result = true;
+            let Ok(line) = line else { break };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+                return Err(err.to_string());
+            }
+            let tchunk = s(&v["message"], "thinking");
+            if !tchunk.is_empty() {
+                think_acc.push_str(tchunk);
+                sink.delta(&think_id, "thinking", tchunk);
+            }
+            let chunk = s(&v["message"], "content");
+            if !chunk.is_empty() {
+                if !think_acc.is_empty() && !think_done {
+                    sink.thinking(&think_id, &think_acc);
+                    think_done = true;
+                }
+                acc.push_str(chunk);
+                sink.delta(&id, "text", chunk);
+            }
+            if let Some(tcs) = v.pointer("/message/tool_calls").and_then(|x| x.as_array()) {
+                for tc in tcs {
+                    tool_calls.push(tc.clone());
+                }
+            }
+            if v.get("done").and_then(|x| x.as_bool()).unwrap_or(false) {
+                if !think_acc.is_empty() && !think_done {
+                    sink.thinking(&think_id, &think_acc);
+                    think_done = true;
+                }
+                let pi = n(&v, "prompt_eval_count");
+                let eo = n(&v, "eval_count");
+                total_in += pi;
+                total_out += eo;
+                last_ctx = pi + eo;
+                sink.out.saw_result = true;
+            }
+        }
+        if !think_acc.is_empty() && !think_done {
+            sink.thinking(&think_id, &think_acc);
+        }
+        if !acc.trim().is_empty() {
+            sink.text(&id, &acc);
+        }
+        if tool_calls.is_empty() || sink.live.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+
+        messages.push(json!({
+            "role": "assistant",
+            "content": acc,
+            "tool_calls": tool_calls,
+        }));
+
+        for (idx, tc) in tool_calls.iter().enumerate() {
+            let tname = tc.pointer("/function/name").and_then(|x| x.as_str()).unwrap_or("");
+            let args_raw = tc.pointer("/function/arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = if let Some(s_args) = args_raw.as_str() {
+                serde_json::from_str::<Value>(s_args).unwrap_or_else(|_| json!({}))
+            } else {
+                args_raw
+            };
+            let tid = format!("{}:oll:{}:{}", sink.turn, step, idx);
+            let sum = tool_summary(&args);
+            sink.tool_start(&tid, tname, &sum, Some(&args), false);
+            let dec = crate::approvals::check_or_prompt(
+                sink.eng,
+                &thread.id,
+                &thread.project_id,
+                "ollama",
+                &thread.mode,
+                "tool",
+                tname,
+                "",
+                &sink.root,
+                "",
+                args.clone(),
+                false,
+                Some(&sink.live.cancelled),
+            );
+            let (ok, output) = if tname == "tool_search" {
+                let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                let mr = args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(6) as usize;
+                let res = crate::openrouter::hydrate_tools_for_query(&mut active_ollama_tools, &mut deferred_ollama_pool, q, mr);
+                (true, serde_json::to_string_pretty(&res).unwrap_or_default())
+            } else if !dec.is_allowed() {
+                (false, if !dec.reason.is_empty() { dec.reason } else { "Denied by user in Keystone.".into() })
+            } else {
+                // If the model called a deferred tool directly, hydrate it into active_ollama_tools too.
+                if let Some(pos) = deferred_ollama_pool
+                    .iter()
+                    .position(|t| t.pointer("/function/name").and_then(|x| x.as_str()) == Some(tname))
+                {
+                    let t = deferred_ollama_pool.remove(pos);
+                    active_ollama_tools.push(t);
+                }
+                match tname {
+                    "web_search" => {
+                        let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                        let doms: Vec<String> = args
+                            .get("domains")
+                            .and_then(|x| x.as_array())
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        let max_r = args.get("max_results").and_then(|x| x.as_u64()).map(|n| n as usize);
+                        match crate::web::search(sink.eng, pid_opt, "ollama", q, &doms, max_r, None) {
+                            Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
+                            Err(e) => (false, e),
+                        }
+                    }
+                    "web_fetch" => {
+                        let u = args.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                        let mc = args.get("max_chars").and_then(|x| x.as_u64()).map(|n| n as usize);
+                        match crate::web::fetch(sink.eng, pid_opt, "ollama", u, mc) {
+                            Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
+                            Err(e) => (false, e),
+                        }
+                    }
+                    "memory_search" => {
+                        let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                        let hits = sink.eng.store.search_memories(&memory::fts_query(q), pid_opt, 6);
+                        if hits.is_empty() {
+                            (true, "No matching memory notes.".into())
+                        } else {
+                            let txt = hits
+                                .into_iter()
+                                .map(|m| format!("## #{} [{}] {}\n{}", m.id, m.kind, m.title, truncate(&m.body, 1200)))
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            (true, txt)
+                        }
+                    }
+                    "memory_save" => {
+                        let title = args.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                        let body = args.get("body").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                        if title.is_empty() || body.is_empty() {
+                            (false, "title and body are required".into())
+                        } else if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
+                            (false, "Refused to save note containing secret/token material.".into())
+                        } else {
+                            let scope = pid_opt.unwrap_or("global").to_string();
+                            let mut kind = args.get("kind").and_then(|x| x.as_str()).unwrap_or("decision").to_string();
+                            if scope == "global" && kind == "invariant" {
+                                kind = "decision".into();
+                            }
+                            match memory::upsert_dedup(
+                                &sink.eng.store,
+                                &crate::store::MemoryInput {
+                                    scope,
+                                    kind,
+                                    title,
+                                    body,
+                                    tags: args.get("tags").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                    pinned: false,
+                                    files: String::new(),
+                                    git_sha: String::new(),
+                                    confidence: Some(1.0),
+                                    expires_at: 0,
+                                    source_thread: thread.id.clone(),
+                                },
+                            ) {
+                                Ok((m, merged)) => (
+                                    true,
+                                    if merged {
+                                        format!("Updated existing memory #{} ({}).", m.id, m.title)
+                                    } else {
+                                        format!("Saved {} memory #{} ({}).", m.kind, m.id, m.title)
+                                    },
+                                ),
+                                Err(e) => (false, e),
+                            }
+                        }
+                    }
+                    other => (false, format!("Unsupported tool for Ollama: {}", other)),
+                }
+            };
+            sink.tool_end(&tid, ok, &output);
+            messages.push(json!({ "role": "tool", "content": output }));
+            if dec.action == "cancel" {
+                break;
+            }
         }
     }
-    if !think_acc.is_empty() && !think_done {
-        sink.thinking(&think_id, &think_acc);
-    }
-    sink.text(&id, &acc);
+
+    sink.out.usage = Usage { input: total_in, cache_read: 0, cache_write: 0, output: total_out };
+    sink.out.ctx_tokens = last_ctx;
     sink.out.ok = true;
-    sink.out.requests = 1;
+    sink.out.requests = requests.max(1);
     sink.out.model = Some(model.to_string());
     sink.out.cost_usd = Some(0.0);
     Ok(())
@@ -2691,8 +3071,876 @@ fn run_openrouter(sink: &mut Sink, thread: &Thread, project: &Project, model: &s
 }
 
 // ---------------------------------------------------------------------------------------------
+// Zero-Amnesia Context Continuity Bridge & Ground-Truth Workspace Inventory
+// ---------------------------------------------------------------------------------------------
+
+fn is_ignored_inventory_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".cache"
+            | ".idea"
+            | ".vscode"
+            | "coverage"
+            | ".turbo"
+            | ".parcel-cache"
+            | "obj"
+            | "out"
+            | ".pytest_cache"
+    )
+}
+
+fn push_unique_path(out: &mut Vec<String>, raw: &str) {
+    let cleaned = raw.trim().trim_matches(|c| matches!(c, '`' | '"' | '\'' | ',' | ';'));
+    if cleaned.len() < 2 || cleaned.len() > 260 || cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+        return;
+    }
+    if !out.iter().any(|x| x.eq_ignore_ascii_case(cleaned)) {
+        out.push(cleaned.to_string());
+    }
+}
+
+/// Extract existing absolute file/directory paths mentioned in free text (e.g., PowerShell tool summaries).
+fn extract_existing_abs_paths(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = vec![];
+    // Scan quoted substrings first (handles paths with spaces), then whitespace tokens.
+    for quote in ['"', '\''] {
+        let mut rest = text;
+        while let Some(i) = rest.find(quote) {
+            let after = &rest[i + 1..];
+            let Some(j) = after.find(quote) else { break };
+            let cand = after[..j].trim();
+            if cand.len() >= 4 && cand.len() <= 240 && (cand.as_bytes().get(1) == Some(&b':') || cand.starts_with('/')) {
+                let p = Path::new(cand);
+                if p.exists() {
+                    push_unique_path(&mut found, cand);
+                }
+            }
+            rest = &after[j + 1..];
+        }
+    }
+    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')) {
+        let cand = tok.trim_end_matches(|c| matches!(c, '.' | ':' | ')' | ']'));
+        if cand.len() >= 4 && cand.len() <= 240 && (cand.as_bytes().get(1) == Some(&b':') || (cand.starts_with('/') && cand[1..].contains('/'))) {
+            let p = Path::new(cand);
+            if p.exists() {
+                push_unique_path(&mut found, cand);
+            }
+        }
+    }
+    found
+}
+
+/// Extract file paths created, edited, or referenced by a persisted `tool` event.
+fn extract_paths_from_tool_event(ev: &Event, edited_out: &mut Vec<String>, abs_hints: &mut Vec<String>) {
+    let name = s(&ev.data, "name").to_ascii_lowercase();
+    let summary = s(&ev.data, "summary");
+    let is_write_tool = matches!(
+        name.as_str(),
+        "write"
+            | "edit"
+            | "multiedit"
+            | "notebookedit"
+            | "replace"
+            | "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "apply_patch"
+            | "file_change"
+            | "create_file"
+    );
+
+    if let Some(inp) = ev.data.get("input").filter(|v| v.is_object()) {
+        for key in ["file_path", "path", "TargetFile", "Path", "notebook_path", "file", "cwd", "directory"] {
+            if let Some(val) = inp.get(key).and_then(|x| x.as_str()).filter(|x| !x.trim().is_empty()) {
+                if is_write_tool && key != "cwd" && key != "directory" {
+                    push_unique_path(edited_out, val);
+                }
+                if Path::new(val).is_absolute() && Path::new(val).exists() {
+                    push_unique_path(abs_hints, val);
+                }
+            }
+        }
+    }
+
+    if is_write_tool && !summary.is_empty() {
+        for part in summary.split(',') {
+            let mut p = part.trim();
+            for prefix in ["add ", "update ", "create ", "modify ", "write ", "edit ", "delete "] {
+                if let Some(rest) = p.strip_prefix(prefix) {
+                    p = rest.trim();
+                    break;
+                }
+            }
+            if !p.is_empty() {
+                push_unique_path(edited_out, p);
+            }
+        }
+    }
+
+    for ap in extract_existing_abs_paths(summary) {
+        push_unique_path(abs_hints, &ap);
+    }
+}
+
+/// Walk up from an existing file/directory path to locate its project root (manifest or `.git`).
+fn find_manifest_root(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_file() { path.parent()? } else { path };
+    if !start.is_dir() {
+        return None;
+    }
+    let home = home_dir();
+    let mut cur = Some(start);
+    for _ in 0..6 {
+        let Some(dir) = cur else { break };
+        if dir == home.as_path() || dir.parent().is_none() {
+            break;
+        }
+        if dir.join("package.json").is_file()
+            || dir.join("Cargo.toml").is_file()
+            || dir.join("pyproject.toml").is_file()
+            || dir.join("go.mod").is_file()
+            || dir.join(".git").exists()
+        {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn summarize_manifest_stack(root: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = vec![];
+
+    // package.json (Node / Vite / Three.js / React / Vue / TS / etc.)
+    let pkg_path = root.join("package.json");
+    if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            let pkg_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let mut deps: Vec<String> = vec![];
+            for section in ["dependencies", "devDependencies"] {
+                if let Some(obj) = v.get(section).and_then(|x| x.as_object()) {
+                    for k in obj.keys() {
+                        if !deps.contains(k) {
+                            deps.push(k.clone());
+                        }
+                    }
+                }
+            }
+            deps.sort();
+            let scripts: Vec<String> = v
+                .get("scripts")
+                .and_then(|x| x.as_object())
+                .map(|o| {
+                    let mut ks: Vec<String> = o.keys().cloned().collect();
+                    ks.sort();
+                    ks.into_iter().take(10).collect()
+                })
+                .unwrap_or_default();
+            let mut desc = if pkg_name.is_empty() {
+                "Node/JS (`package.json`)".to_string()
+            } else {
+                format!("Node/JS (`package.json`, name `{}`)", pkg_name)
+            };
+            if !deps.is_empty() {
+                let shown: Vec<String> = deps.iter().take(28).cloned().collect();
+                let extra = if deps.len() > 28 { format!(" (+{} more)", deps.len() - 28) } else { String::new() };
+                desc.push_str(&format!(": packages [{}]{}", shown.join(", "), extra));
+            }
+            if !scripts.is_empty() {
+                desc.push_str(&format!("; scripts [{}]", scripts.join(", ")));
+            }
+            lines.push(desc);
+        }
+    }
+
+    // Cargo.toml (Rust)
+    let cargo_path = root.join("Cargo.toml");
+    if let Ok(raw) = std::fs::read_to_string(&cargo_path) {
+        let mut crate_name = String::new();
+        let mut deps: Vec<String> = vec![];
+        let mut section = String::new();
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if t.starts_with('[') && t.ends_with(']') {
+                section = t.trim_matches(|c| c == '[' || c == ']').trim().to_string();
+                continue;
+            }
+            if let Some((k, val)) = t.split_once('=') {
+                let key = k.trim();
+                if section == "package" && key == "name" && crate_name.is_empty() {
+                    crate_name = val.trim().trim_matches('"').to_string();
+                } else if matches!(section.as_str(), "dependencies" | "workspace.dependencies")
+                    && !key.is_empty()
+                    && !deps.contains(&key.to_string())
+                {
+                    deps.push(key.to_string());
+                }
+            }
+        }
+        let mut desc = if crate_name.is_empty() {
+            "Rust (`Cargo.toml`)".to_string()
+        } else {
+            format!("Rust (`Cargo.toml`, crate `{}`)", crate_name)
+        };
+        if !deps.is_empty() {
+            let shown: Vec<String> = deps.iter().take(20).cloned().collect();
+            desc.push_str(&format!(": crates [{}]", shown.join(", ")));
+        }
+        lines.push(desc);
+    }
+
+    // pyproject.toml / requirements.txt (Python)
+    if root.join("pyproject.toml").is_file() {
+        lines.push("Python (`pyproject.toml`)".to_string());
+    } else if let Ok(raw) = std::fs::read_to_string(root.join("requirements.txt")) {
+        let pkgs: Vec<String> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.split(&['=', '<', '>', '~', '[', ' '][..]).next().unwrap_or(l).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(16)
+            .collect();
+        if !pkgs.is_empty() {
+            lines.push(format!("Python (`requirements.txt`): packages [{}]", pkgs.join(", ")));
+        }
+    }
+
+    // go.mod (Go)
+    if let Ok(raw) = std::fs::read_to_string(root.join("go.mod")) {
+        if let Some(m) = raw.lines().find_map(|l| l.trim().strip_prefix("module ").map(str::trim)) {
+            lines.push(format!("Go (`go.mod`, module `{}`)", m));
+        }
+    }
+
+    lines
+}
+
+fn collect_workspace_files(root: &Path, max_files: usize) -> (Vec<String>, usize) {
+    let mut files: Vec<String> = vec![];
+    let mut total = 0usize;
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let name_os = ent.file_name();
+            let name = name_os.to_string_lossy();
+            if name.starts_with('.') && name != ".env.example" && name != ".gitignore" {
+                continue;
+            }
+            let p = ent.path();
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < 3 && !is_ignored_inventory_dir(&name) {
+                    queue.push_back((p, depth + 1));
+                }
+            } else if ft.is_file() {
+                total += 1;
+                if files.len() < max_files {
+                    if let Ok(rel) = p.strip_prefix(root) {
+                        files.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+            if total >= 400 {
+                break;
+            }
+        }
+        if total >= 400 {
+            break;
+        }
+    }
+    files.sort();
+    (files, total)
+}
+
+fn git_short_status(root: &Path) -> Vec<String> {
+    let mut cmd = command(Path::new("git"));
+    cmd.args(["status", "--short", "--untracked-files=normal"]).current_dir(root);
+    let Ok(out) = cmd.output() else { return vec![] };
+    if !out.status.success() {
+        return vec![];
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .take(18)
+        .map(String::from)
+        .collect()
+}
+
+fn infer_thread_roots_and_edits(store: &Store, thread: &Thread, project_path: &str) -> (Vec<PathBuf>, Vec<String>) {
+    let mut edited_files: Vec<String> = memory::parse_files(&thread.touched_files);
+    let mut abs_hints: Vec<String> = vec![];
+    for f in &edited_files {
+        if Path::new(f).is_absolute() && Path::new(f).exists() {
+            push_unique_path(&mut abs_hints, f);
+        }
+    }
+    for ev in store.events_after(&thread.id, 0) {
+        if ev.kind == "tool" {
+            extract_paths_from_tool_event(&ev, &mut edited_files, &mut abs_hints);
+        } else if ev.kind == "text" {
+            for ap in extract_existing_abs_paths(s(&ev.data, "text")) {
+                push_unique_path(&mut abs_hints, &ap);
+            }
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = vec![];
+    let add_root = |roots: &mut Vec<PathBuf>, p: PathBuf| {
+        if roots.len() >= 2 || !p.is_dir() {
+            return;
+        }
+        let norm = p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+        if !roots.iter().any(|r| r.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase() == norm) {
+            roots.push(p);
+        }
+    };
+
+    let primary = Path::new(project_path);
+    if !thread.project_id.is_empty() && primary.is_dir() {
+        add_root(&mut roots, primary.to_path_buf());
+    } else if primary.is_dir() {
+        // For "No workspace" scratch folders, only include scratch as a root if it actually has files.
+        let (scratch_files, _) = collect_workspace_files(primary, 1);
+        if !scratch_files.is_empty() {
+            add_root(&mut roots, primary.to_path_buf());
+        }
+    }
+    for hint in &abs_hints {
+        if let Some(mr) = find_manifest_root(Path::new(hint)) {
+            add_root(&mut roots, mr);
+        }
+    }
+
+    (roots, edited_files)
+}
+
+/// Build a deterministic, ground-truth Markdown inventory of the real workspace stack, manifests
+/// (`package.json`, `Cargo.toml`, etc.), existing files on disk, git state, and files created or
+/// edited in this thread. Prevents agents from forgetting what has already been built after
+/// compaction, seat switching, or workspace switching.
+pub fn build_ground_truth_inventory(store: &Store, thread: &Thread, project_path: &str) -> String {
+    let (roots, edited_files) = infer_thread_roots_and_edits(store, thread, project_path);
+    let mut sections: Vec<String> = vec![];
+
+    for root in &roots {
+        let root_str = root.to_string_lossy().to_string();
+        let mut lines: Vec<String> = vec![format!("- **Workspace directory**: `{}`", root_str)];
+        if let Some((sha, branch)) = git::head_info(&root_str) {
+            lines.push(format!("- **Git**: branch `{}` @ `{}`", branch, &sha[..sha.len().min(7)]));
+        }
+        let stack = summarize_manifest_stack(root);
+        if !stack.is_empty() {
+            lines.push(format!("- **Detected stack (verified on disk)**: {}", stack.join(" | ")));
+        }
+        let (files, total) = collect_workspace_files(root, 44);
+        if !files.is_empty() {
+            let suffix = if total > files.len() { format!(" (+{} more)", total - files.len()) } else { String::new() };
+            lines.push(format!("- **Existing files on disk**: {}{}", files.join(", "), suffix));
+        }
+        let status = git_short_status(root);
+        if !status.is_empty() {
+            lines.push(format!("- **Uncommitted git changes**: {}", status.join("; ")));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    if !edited_files.is_empty() {
+        let rel_edits: Vec<String> = edited_files
+            .iter()
+            .map(|f| strip_root(f, project_path).replace('\\', "/").trim_start_matches("./").to_string())
+            .filter(|f| !f.is_empty())
+            .take(30)
+            .collect();
+        if !rel_edits.is_empty() {
+            sections.push(format!("- **Files created/edited in this thread**: {}", rel_edits.join(", ")));
+        }
+    }
+
+    if sections.is_empty() {
+        return String::new();
+    }
+    let body = format!(
+        "## Verified Workspace & Artifact Inventory (Ground Truth)\n{}",
+        sections.join("\n")
+    );
+    truncate(&body, 3800)
+}
+
+/// Merge consecutive `text` blocks per turn and skip internal handoff prompts.
+fn collect_clean_turns(events: &[Event], before_seq: Option<i64>) -> Vec<(String, String)> {
+    let mut turns: Vec<(String, String)> = vec![];
+    for ev in events {
+        if let Some(limit) = before_seq {
+            if ev.seq >= limit {
+                break;
+            }
+        }
+        match ev.kind.as_str() {
+            "user" => {
+                if ev.data.get("handoff").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let txt = s(&ev.data, "text").trim();
+                if txt.is_empty() || txt == "Write a handoff brief for a fresh thread." {
+                    continue;
+                }
+                turns.push(("User".to_string(), txt.to_string()));
+            }
+            "text" => {
+                let txt = s(&ev.data, "text").trim();
+                if txt.is_empty() {
+                    continue;
+                }
+                if let Some((role, prev)) = turns.last_mut() {
+                    if role == "Assistant" {
+                        prev.push_str("\n\n");
+                        prev.push_str(txt);
+                        continue;
+                    }
+                }
+                turns.push(("Assistant".to_string(), txt.to_string()));
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+/// Verbatim anchor of the opening user goal + last 3 exchanges so compacted continuations never
+/// lose original constraints or immediate momentum.
+pub fn build_recent_anchor(store: &Store, thread_id: &str, before_seq: Option<i64>, max_chars: usize) -> String {
+    let events = store.events_after(thread_id, 0);
+    let turns = collect_clean_turns(&events, before_seq);
+    if turns.is_empty() || max_chars < 400 {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    // Preserve the opening user goal & initial plan if the conversation has moved past the first 3 exchanges.
+    if turns.len() > 6 {
+        let mut head = String::new();
+        for (role, txt) in turns.iter().take(2) {
+            head.push_str(&format!("**{}**: {}\n\n", role, truncate(txt, 850)));
+        }
+        if !head.trim().is_empty() {
+            out.push_str("## Original Goal & Initial Plan (Verbatim Anchor)\n");
+            out.push_str(head.trim());
+            out.push_str("\n\n");
+        }
+    }
+
+    let tail_slice = if turns.len() > 6 { &turns[turns.len() - 6..] } else { &turns[..] };
+    let mut tail_parts: Vec<String> = vec![];
+    let per_msg_cap = ((max_chars.saturating_sub(out.len())) / tail_slice.len().max(1)).clamp(420, 1200);
+    for (role, txt) in tail_slice {
+        tail_parts.push(format!("**{}**: {}", role, truncate(txt, per_msg_cap)));
+    }
+    if !tail_parts.is_empty() {
+        out.push_str("## Recent Exchanges (Verbatim)\n");
+        out.push_str(&tail_parts.join("\n\n"));
+    }
+
+    truncate(out.trim(), max_chars)
+}
+
+/// Build a lossless continuity seed for seat switches, workspace switches, or fresh CLI restarts.
+/// Always preserves:
+/// 1) Latest compaction summary OR opening goal/answers/plan (NEVER chopped off),
+/// 2) Live ground-truth workspace & artifact inventory (real stack + files on disk),
+/// 3) Recent conversation exchanges up to a generous budget (~14k chars).
+pub fn build_continuity_seed(store: &Store, thread: &Thread, project_path: &str, reason: &str) -> String {
+    let events = store.events_after(&thread.id, 0);
+    let last_compact_idx = events.iter().rposition(|ev| ev.kind == "compact");
+    let mut parts: Vec<String> = vec![format!("## Thread Continuity Bridge ({})", reason)];
+
+    if let Some(ci) = last_compact_idx {
+        let sum = events[ci].data.get("summary").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if !sum.is_empty() {
+            parts.push(format!("### Prior Compacted Summary\n{}", sum));
+        }
+        let after_turns = collect_clean_turns(&events[ci + 1..], None);
+        if !after_turns.is_empty() {
+            let mut formatted: Vec<String> = vec![];
+            let mut total = 0usize;
+            for (role, txt) in after_turns.iter().rev() {
+                let entry = format!("**{}**:\n{}", role, truncate(txt, 1600));
+                if total + entry.len() > 9500 && !formatted.is_empty() {
+                    break;
+                }
+                total += entry.len();
+                formatted.push(entry);
+            }
+            formatted.reverse();
+            parts.push(format!("### Turns Since Last Compaction\n{}", formatted.join("\n\n")));
+        }
+    } else {
+        if !thread.parent_id.is_empty()
+            && !thread.seed.trim().is_empty()
+            && !thread.seed.contains("Verified Workspace & Artifact Inventory")
+        {
+            parts.push(format!("### Prior Handoff Brief\n{}", truncate(thread.seed.trim(), 3200)));
+        }
+        let turns = collect_clean_turns(&events, None);
+        if !turns.is_empty() {
+            let full_entries: Vec<String> = turns
+                .iter()
+                .map(|(role, txt)| format!("**{}**:\n{}", role, truncate(txt, 1800)))
+                .collect();
+            let full_len: usize = full_entries.iter().map(|s| s.len() + 2).sum();
+            if full_len <= 12_500 {
+                parts.push(format!("### Conversation History\n{}", full_entries.join("\n\n")));
+            } else {
+                // Keep BOTH opening 2 exchanges (goal, user answers, locked-in plan) AND recent tail!
+                let head_count = 4.min(turns.len());
+                let mut head_entries: Vec<String> = vec![];
+                let mut head_len = 0usize;
+                for (role, txt) in &turns[..head_count] {
+                    let e = format!("**{}**:\n{}", role, truncate(txt, 1100));
+                    if head_len + e.len() > 4000 && !head_entries.is_empty() {
+                        break;
+                    }
+                    head_len += e.len();
+                    head_entries.push(e);
+                }
+
+                let mut tail_entries: Vec<String> = vec![];
+                let mut tail_len = 0usize;
+                let mut tail_taken = 0usize;
+                for (role, txt) in turns[head_count..].iter().rev() {
+                    let e = format!("**{}**:\n{}", role, truncate(txt, 1500));
+                    if tail_len + e.len() > 8500 && !tail_entries.is_empty() {
+                        break;
+                    }
+                    tail_len += e.len();
+                    tail_entries.push(e);
+                    tail_taken += 1;
+                }
+                tail_entries.reverse();
+                let omitted = turns.len().saturating_sub(head_count + tail_taken);
+                let mut conv = head_entries.join("\n\n");
+                if omitted > 0 {
+                    conv.push_str(&format!("\n\n_[... {} middle messages condensed; verified files & stack are listed below ...]_ \n\n", omitted));
+                } else {
+                    conv.push_str("\n\n");
+                }
+                conv.push_str(&tail_entries.join("\n\n"));
+                parts.push(format!("### Conversation History (Opening Plan + Recent Turns)\n{}", conv));
+            }
+        }
+    }
+
+    let inv = build_ground_truth_inventory(store, thread, project_path);
+    if !inv.is_empty() {
+        parts.push(inv);
+    }
+
+    if parts.len() <= 1 {
+        return String::new();
+    }
+    parts.join("\n\n")
+}
+
+// ---------------------------------------------------------------------------------------------
 // Sending a turn
 // ---------------------------------------------------------------------------------------------
+
+pub const COMPACT_PROMPT: &str = "Compact this conversation into a thorough, lossless continuation brief so we can reset the context window in-place and continue seamlessly WITHOUT forgetting the plan, user answers, or already-built code/tools. \
+Do not use any tools. Do not address the user or add preamble. Aim for 600 to 1,000 words (preserve every concrete spec, dimension, file path, library, and user answer). Use this exact structure:\n\n\
+## Goal & Locked-In Plan\nWhat we are building and the exact architecture / tech stack already locked in (e.g., Three.js, React, Rust, etc.). State explicitly what NOT to rethink or replace.\n\n\
+## User Answers & Fixed Requirements (DO NOT RE-ASK)\nEvery concrete answer, dimension, hardware spec, preference, budget/free-vs-paid choice, or constraint the user ALREADY gave. Be exhaustive so the next turn NEVER re-asks answered questions.\n\n\
+## Already Built & Verified Artifacts\nExact file paths, packages/libraries installed, working components/features, and verified commands/URLs. Ground this in the `<verified-workspace-state>` provided below.\n\n\
+## Key Decisions & Rejected Approaches\nTechnical choices made and approaches/tools explicitly rejected or superseded (so the agent does not re-propose rejected tools).\n\n\
+## Current State & Exact Next Step\nPrecisely what is finished, what is in progress, and the immediate next action to take.\n\n\
+## Gotchas & Environment\nImportant environment quirks, failing commands, paths, or edge cases discovered.\n\n\
+At the very end, extract 1 to 6 durable facts into Keystone Memory so future sessions and model switches automatically recall the locked-in stack, architecture, user specs, and gotchas (never secrets). Use `\"kind\":\"invariant\",\"pinned\":true` for locked-in tech stack choices and fixed project requirements, and list relevant file paths in `files`:\n\
+<keystone-memories-json>\n\
+[{\"kind\":\"invariant|decision|gotcha\",\"title\":\"Short title\",\"body\":\"1-3 concrete sentences with exact stack/specs/files\",\"files\":[\"relative/path.ts\"],\"tags\":\"space separated\",\"pinned\":true}]\n\
+</keystone-memories-json>";
+
+/// Returns true when automatic in-place compaction should run before the next turn.
+pub fn should_auto_compact(store: &Store, thread: &Thread) -> bool {
+    let enabled = store
+        .get_setting("budget.auto_compact")
+        .map(|v| !matches!(v.as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
+    if !enabled || thread.turns < 3 || thread.ctx_tokens <= 0 {
+        return false;
+    }
+    let window = if thread.ctx_window > 0 { thread.ctx_window } else { 200_000 };
+    let soft_cfg = store.get_setting("budget.ctx").and_then(|s| s.parse::<i64>().ok()).unwrap_or(120_000);
+    let soft = soft_cfg.min((window as f64 * 0.75).round() as i64).max(20_000);
+    thread.ctx_tokens >= soft
+}
+
+/// Resolve the best memory scope for a thread: its explicit project_id, or a matching registered
+/// project inferred from edited/touched file roots (for `No workspace` threads), else `"global"`.
+fn resolve_memory_scope_for_thread(eng: &Engine, thread: &Thread, project_path: &str) -> (String, bool) {
+    if !thread.project_id.is_empty() {
+        return (thread.project_id.clone(), true);
+    }
+    let (roots, _) = infer_thread_roots_and_edits(&eng.store, thread, project_path);
+    if !roots.is_empty() {
+        let projects = eng.store.list_projects();
+        for root in &roots {
+            let norm_r = root.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+            for p in &projects {
+                let norm_p = p.path.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+                if norm_r == norm_p || norm_r.starts_with(&format!("{}/", norm_p)) {
+                    return (p.id.clone(), true);
+                }
+            }
+        }
+    }
+    // Truly unscoped general thread: store in global without auto-pinning so unrelated projects aren't polluted.
+    ("global".to_string(), false)
+}
+
+/// Silently compact a thread's context in-place (like Claude Code / Codex `/compact`):
+/// summarizes using the active cached session grounded in live workspace truth, promotes durable
+/// memories quietly, resets `cli_session` and `ctx_tokens`, stores a lossless continuity bridge
+/// (summary + ground-truth inventory + verbatim recent exchanges) in `seed` & `compact.bridge`,
+/// and emits one sleek `compact` divider event.
+fn compact_in_place_sync(
+    eng: &Arc<Engine>,
+    live: &Live,
+    thread: &Thread,
+    project: &Project,
+    seat: &Seat,
+    focus: &str,
+    auto: bool,
+) -> Result<(Thread, Value), String> {
+    let started = Instant::now();
+    let before_tokens = thread.ctx_tokens;
+    let detail = if before_tokens > 0 {
+        format!("{} context", crate::util::fmt_tokens(before_tokens))
+    } else {
+        "Summarizing thread".into()
+    };
+    live.set_phase(&eng.store, &thread.id, if auto { "Auto-compacting context" } else { "Compacting context" }, &detail);
+
+    let model = if !thread.last_model.is_empty() {
+        thread.last_model.clone()
+    } else if thread.model != "auto" && !thread.model.is_empty() {
+        thread.model.clone()
+    } else {
+        tiering::model_for(&eng.store, seat, "standard")
+            .or_else(|| seat.models.first().map(|m| m.id.clone()))
+            .unwrap_or_default()
+    };
+    // Use medium effort so compaction never lazily drops user specs or built artifacts.
+    let effort = if seat.kind == "chat" { String::new() } else { "medium".to_string() };
+
+    let inventory = build_ground_truth_inventory(&eng.store, thread, &project.path);
+    let mut compact_prompt = String::new();
+    // If a CLI seat has no cached cli_session (e.g. after switching seat/workspace), feed the full transcript
+    // so compaction never summarizes an empty session.
+    if !matches!(seat.id.as_str(), "openrouter" | "ollama") && thread.cli_session.is_empty() {
+        let fallback_ctx = build_continuity_seed(&eng.store, thread, &project.path, "compacting context");
+        if !fallback_ctx.is_empty() {
+            compact_prompt.push_str("<thread-history>\n");
+            compact_prompt.push_str(&fallback_ctx);
+            compact_prompt.push_str("\n</thread-history>\n\n");
+        }
+    }
+    compact_prompt.push_str(COMPACT_PROMPT);
+    if !inventory.is_empty() {
+        compact_prompt.push_str("\n\n<verified-workspace-state note=\"Ground truth scanned directly from disk right now. Make sure your summary accurately lists this tech stack and existing files.\">\n");
+        compact_prompt.push_str(&inventory);
+        compact_prompt.push_str("\n</verified-workspace-state>");
+    }
+    let focus_clean = focus.trim();
+    if !focus_clean.is_empty() {
+        compact_prompt.push_str(&format!("\n\nExtra focus requested by the user: {}", focus_clean));
+    }
+
+    // Run read-only with `persist: false` so zero fake user bubbles or raw JSON dumps appear in chat.
+    let mut plan_thread = thread.clone();
+    plan_thread.mode = "plan".into();
+    let bundle = guardrails::materialize_runtime(&eng.data_dir, &eng.store, project, &seat.id, true);
+    let mut sink = Sink {
+        eng,
+        live,
+        thread_id: &thread.id,
+        out: Outcome::default(),
+        tools: HashMap::new(),
+        root: project.path.clone(),
+        turn: eng.store.max_seq(&thread.id) + 1,
+        edited_files: vec![],
+        touched_files: vec![],
+        persist: false,
+    };
+
+    let proc = match seat.id.as_str() {
+        "claude" => run_claude(&mut sink, seat, &plan_thread, project, &model, &effort, &compact_prompt, &bundle).map(Some),
+        "codex" => run_codex(&mut sink, seat, &plan_thread, project, &model, &effort, &compact_prompt, &bundle, &[]).map(Some),
+        "antigravity" => run_antigravity(&mut sink, seat, &plan_thread, project, &model, &effort, &compact_prompt, &bundle).map(Some),
+        "gemini" => run_gemini(&mut sink, seat, &plan_thread, project, &model, &compact_prompt, &bundle).map(Some),
+        "copilot" => run_copilot(&mut sink, seat, &plan_thread, project, &model, &effort, &compact_prompt, &bundle).map(Some),
+        "openrouter" => run_openrouter(&mut sink, &plan_thread, project, &model, &effort, &compact_prompt, &bundle, &[]).map(|_| None),
+        "ollama" => run_ollama(&mut sink, &plan_thread, &model, &compact_prompt, &bundle, &[]).map(|_| None),
+        other => Err(format!("No adapter for seat '{}'", other)),
+    };
+
+    if live.cancelled.load(Ordering::SeqCst) {
+        return Err("Stopped.".into());
+    }
+    if let Err(e) = proc {
+        return Err(e);
+    }
+    let out = std::mem::take(&mut sink.out);
+    if !out.ok || out.final_text.trim().is_empty() {
+        return Err(out.error.unwrap_or_else(|| "Could not generate a compaction summary.".into()));
+    }
+
+    let mut head_sha_now = String::new();
+    let mut branch_now = String::new();
+    if !project.id.is_empty() {
+        if let Some((sha, br)) = git::head_info(&project.path) {
+            head_sha_now = sha;
+            branch_now = br;
+        }
+    }
+
+    let (mem_scope, allow_pin) = resolve_memory_scope_for_thread(eng, thread, &project.path);
+    let (mut clean_summary, extracted) = memory::split_handoff_memories(&out.final_text, &mem_scope, &head_sha_now, &thread.id);
+    let mut promoted: Vec<Value> = vec![];
+    for mut item in extracted {
+        if !allow_pin {
+            // Avoid pinning unscoped global memories so they don't appear in unrelated workspaces;
+            // they are still recalled automatically via FTS5 + file anchors.
+            item.pinned = false;
+            if item.kind == "invariant" {
+                item.kind = "decision".into();
+            }
+        }
+        if let Ok((mem, was_merged)) = memory::upsert_dedup(&eng.store, &item) {
+            promoted.push(json!({ "id": mem.id, "title": mem.title, "kind": mem.kind, "merged": was_merged }));
+        }
+    }
+    if !branch_now.is_empty() && !head_sha_now.is_empty() {
+        clean_summary.push_str(&format!("\n\n_Snapshot at compaction: branch `{}` @ `{}`._", branch_now, head_sha_now));
+    }
+
+    // Build the full lossless continuity bridge (structured summary + verified disk inventory + verbatim recent anchor).
+    let recent_anchor = build_recent_anchor(&eng.store, &thread.id, None, 4200);
+    let mut full_bridge = clean_summary.trim().to_string();
+    if !inventory.is_empty() {
+        full_bridge.push_str("\n\n");
+        full_bridge.push_str(&inventory);
+    }
+    if !recent_anchor.is_empty() {
+        full_bridge.push_str("\n\n");
+        full_bridge.push_str(&recent_anchor);
+    }
+
+    let after_tokens = est_tokens(full_bridge.len());
+    let mut t = eng.store.get_thread(&thread.id).unwrap_or_else(|| thread.clone());
+    t.cli_session.clear();
+    t.seed = full_bridge.clone();
+    t.ctx_tokens = after_tokens;
+    t.requests += out.requests.max(1);
+    t.tok_in += out.usage.input;
+    t.tok_cache_read += out.usage.cache_read;
+    t.tok_cache_write += out.usage.cache_write;
+    t.tok_out += out.usage.output;
+    t.cost_usd += out.cost_usd.unwrap_or(0.0);
+    if !head_sha_now.is_empty() {
+        t.last_git_sha = head_sha_now;
+        t.last_git_branch = branch_now;
+    }
+    t.updated_at = now_ms();
+    let _ = eng.store.save_thread(&t);
+    eng.store.mark_thread_reflected(&t.id, now_ms());
+
+    let ev_data = json!({
+        "summary": clean_summary.trim(),
+        "bridge": full_bridge,
+        "before_tokens": before_tokens,
+        "after_tokens": after_tokens,
+        "auto": auto,
+        "focus": focus_clean,
+        "promoted_memories": promoted,
+        "duration_ms": started.elapsed().as_millis() as i64,
+        "model": out.model.unwrap_or(model),
+    });
+    live.emit(&eng.store, &thread.id, "compact", ev_data.clone(), true);
+    Ok((t, ev_data))
+}
+
+/// Compact a thread's context in-place asynchronously (invoked by `/compact` or the Compact button).
+pub fn compact(eng: &Arc<Engine>, thread_id: &str, focus: &str) -> Result<Value, String> {
+    let thread = eng.store.get_thread(thread_id).ok_or("Thread not found")?;
+    if thread.turns == 0 {
+        return Err("Nothing to compact yet — send at least one message first.".into());
+    }
+    let mut project = if thread.project_id.is_empty() {
+        let scratch = eng.data_dir.join("scratch");
+        let _ = std::fs::create_dir_all(&scratch);
+        Project {
+            id: String::new(),
+            path: scratch.to_string_lossy().to_string(),
+            name: "General".into(),
+            created_at: 0,
+            opened_at: 0,
+            pinned: false,
+        }
+    } else {
+        eng.store.get_project(&thread.project_id).ok_or("Project not found")?
+    };
+    if !thread.worktree_path.is_empty() && Path::new(&thread.worktree_path).is_dir() {
+        project.path = thread.worktree_path.clone();
+    }
+    let seat = eng.seat(&thread.seat).ok_or_else(|| format!("Unknown seat: {}", thread.seat))?;
+    if !seat.installed || seat.kind == "tool" {
+        return Err(format!("{} isn't available on this machine. {}", seat.name, seat.note));
+    }
+
+    let live = eng.hub.live(&eng.store, thread_id);
+    if live.running.swap(true, Ordering::SeqCst) {
+        return Err("This thread is still working. Wait for it to finish before compacting.".into());
+    }
+    live.cancelled.store(false, Ordering::SeqCst);
+    eng.power.sync(eng);
+
+    let eng2 = eng.clone();
+    let tid = thread_id.to_string();
+    let focus_owned = focus.trim().to_string();
+    std::thread::spawn(move || {
+        let live = eng2.hub.live(&eng2.store, &tid);
+        let _guard = RunGuard(&live, &eng2);
+        if let Err(err) = compact_in_place_sync(&eng2, &live, &thread, &project, &seat, &focus_owned, false) {
+            if err != "Stopped." {
+                live.emit(&eng2.store, &tid, "error", json!({ "text": format!("Compaction failed: {}", err) }), true);
+            }
+        }
+    });
+
+    Ok(json!({ "ok": true, "compacting": true }))
+}
 
 pub const HANDOFF_PROMPT: &str = "We are about to continue this work in a fresh thread to keep the context small. \
 Write a handoff brief for the agent that will pick it up. It will have none of this conversation, so make the brief self-contained. \
@@ -2766,6 +4014,7 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
     if live.running.swap(true, Ordering::SeqCst) {
         return Err("This thread is still working. Stop it or wait for it to finish.".into());
     }
+    eng.predict.invalidate_thread(thread_id);
     live.cancelled.store(false, Ordering::SeqCst);
     eng.power.sync(eng);
 
@@ -2805,64 +4054,119 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
     // --- guardrails & runtime bundle (materialised cleanly under Keystone's data dir) ---
     let claude_lean = eng.setting_bool("claude.lean", false);
     let bundle = guardrails::materialize_runtime(&eng.data_dir, &eng.store, &project, &seat.id, claude_lean);
+    let will_auto_compact = !handoff && should_auto_compact(&eng.store, &thread);
+    let is_http_seat = matches!(seat.id.as_str(), "openrouter" | "ollama");
 
-    // --- prompt assembly (rules, memory & handoff brief on turn 0 or right after switching seats) ---
+    // Shared prompt assembler used for normal turns, manual /compact resumes, seat/workspace switches,
+    // and auto-compaction so Keystone Memory + continuity bridge + workspace truth NEVER diverge.
+    fn assemble_turn_prompt(
+        eng: &Engine,
+        t_cur: &Thread,
+        project: &Project,
+        seat: &Seat,
+        bundle: &RuntimeBundle,
+        user_text: &str,
+        slash_exp: Option<&crate::slash::SlashExpansion>,
+        attachments: &[Value],
+        handoff: bool,
+        recalled_out: &mut Vec<Value>,
+        mem_tok_out: &mut i64,
+    ) -> (String, bool) {
+        let is_http = matches!(seat.id.as_str(), "openrouter" | "ollama");
+        let first_turn = t_cur.turns == 0;
+        let fresh_after_reset = !first_turn && !is_http && t_cur.cli_session.is_empty();
+        let fresh_session = first_turn || fresh_after_reset;
+        let mut consumed_mid_seed = false;
+        let mut p = String::new();
+
+        if fresh_session && !handoff {
+            if !bundle.rules_prompt.is_empty() && !matches!(seat.id.as_str(), "claude" | "ollama" | "openrouter") {
+                p.push_str(&bundle.rules_prompt);
+                p.push_str("\n\n");
+            }
+            // Recall Keystone Memory on EVERY fresh session (turn 0, post-compact, post-seat-switch,
+            // post-workspace-switch, and post-handoff/fork) — never skip memory after a reset!
+            if !is_http && eng.setting_bool("memory.inject", true) {
+                let base_budget = eng.setting_i64("memory.budget", 600);
+                let budget = if fresh_after_reset { base_budget.max(1200) } else { base_budget };
+                let (resolved_scope, _) = resolve_memory_scope_for_thread(eng, t_cur, &project.path);
+                let scope = if resolved_scope == "global" { None } else { Some(resolved_scope.as_str()) };
+                let proj_path = if t_cur.project_id.is_empty() { None } else { Some(project.path.as_str()) };
+                let mut extra_files = memory::parse_files(&t_cur.touched_files);
+                for a in attachments {
+                    if let Some(name) = a.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        extra_files.push(name.to_string());
+                    }
+                }
+                let mut recall_query = String::new();
+                if !t_cur.title.trim().is_empty() {
+                    recall_query.push_str(t_cur.title.trim());
+                    recall_query.push('\n');
+                }
+                if !t_cur.seed.trim().is_empty() {
+                    recall_query.push_str(&truncate(t_cur.seed.trim(), 1200));
+                    recall_query.push('\n');
+                }
+                recall_query.push_str(user_text);
+
+                let r = memory::recall_smart(&eng.store, &recall_query, scope, proj_path, &extra_files, budget);
+                *mem_tok_out = r.tokens;
+                for d in &r.details {
+                    recalled_out.push(json!({
+                        "id": d.memory.id,
+                        "title": d.memory.title,
+                        "kind": d.memory.kind,
+                        "via": d.via,
+                        "stale": matches!(d.freshness.state.as_str(), "stale" | "missing_files"),
+                    }));
+                }
+                p.push_str(&r.block);
+            }
+
+            if !is_http {
+                let bridge_body = if !t_cur.seed.trim().is_empty() {
+                    if fresh_after_reset {
+                        consumed_mid_seed = true;
+                    }
+                    t_cur.seed.trim().to_string()
+                } else if fresh_after_reset {
+                    // Safety net: if a CLI session ever dropped/cleared on a turns > 0 thread without a seed,
+                    // automatically synthesize a lossless bridge so the agent NEVER launches blank!
+                    build_continuity_seed(&eng.store, t_cur, &project.path, "resuming fresh session")
+                } else {
+                    String::new()
+                };
+                if !bridge_body.trim().is_empty() {
+                    p.push_str(&format!(
+                        "<continuity-bridge note=\"Seamless in-place continuation of this thread. Treat the locked-in plan, user answers, and verified workspace artifacts below as ground truth. Do NOT re-ask already-answered requirements, do NOT rethink the agreed architecture, and do NOT propose rebuilding or switching tools for artifacts that already exist on disk.\">\n{}\n</continuity-bridge>\n\n",
+                        bridge_body.trim()
+                    ));
+                }
+            }
+        }
+        if !attachments.is_empty() && !handoff {
+            let mut lines = vec![];
+            for att in attachments {
+                let ap = s(att, "path");
+                if !ap.is_empty() {
+                    lines.push(format!("- {} ({})", ap, s(att, "mime")));
+                }
+            }
+            if !lines.is_empty() {
+                p.push_str("<attached-files note=\"Files attached by the user for this message. Inspect them if relevant.\">\n");
+                p.push_str(&lines.join("\n"));
+                p.push_str("\n</attached-files>\n\n");
+            }
+        }
+        if let Some(exp) = slash_exp {
+            p.push_str(&exp.prompt);
+        } else {
+            p.push_str(user_text);
+        }
+        (p, consumed_mid_seed)
+    }
+
     let first_turn = thread.turns == 0;
-    let switched_seat = !first_turn && thread.cli_session.is_empty() && !thread.seed.is_empty();
-    let fresh_session = first_turn || switched_seat;
-    let mut prompt = String::new();
-    let mut recalled: Vec<Value> = vec![];
-    let mut memory_tokens = 0;
-    if fresh_session && !handoff {
-        if !bundle.rules_prompt.is_empty() && !matches!(seat.id.as_str(), "claude" | "ollama" | "openrouter") {
-            prompt.push_str(&bundle.rules_prompt);
-            prompt.push_str("\n\n");
-        }
-        if first_turn && eng.setting_bool("memory.inject", true) {
-            let budget = eng.setting_i64("memory.budget", 600);
-            let scope = if thread.project_id.is_empty() { None } else { Some(thread.project_id.as_str()) };
-            let proj_path = if thread.project_id.is_empty() { None } else { Some(project.path.as_str()) };
-            let att_paths: Vec<String> = attachments.iter().filter_map(|a| a.get("name").and_then(|x| x.as_str()).map(|s| s.to_string())).collect();
-            let r = memory::recall_smart(&eng.store, &user_text, scope, proj_path, &att_paths, budget);
-            memory_tokens = r.tokens;
-            for d in &r.details {
-                recalled.push(json!({
-                    "id": d.memory.id,
-                    "title": d.memory.title,
-                    "kind": d.memory.kind,
-                    "via": d.via,
-                    "stale": matches!(d.freshness.state.as_str(), "stale" | "missing_files"),
-                }));
-            }
-            prompt.push_str(&r.block);
-        }
-        if !thread.seed.is_empty() {
-            prompt.push_str(&format!(
-                "<handoff-brief note=\"Summary of prior conversation on this work. Continue from here.\">\n{}\n</handoff-brief>\n\n",
-                thread.seed.trim()
-            ));
-        }
-    }
-    if !attachments.is_empty() && !handoff {
-        let mut lines = vec![];
-        for att in &attachments {
-            let p = s(att, "path");
-            if !p.is_empty() {
-                lines.push(format!("- {} ({})", p, s(att, "mime")));
-            }
-        }
-        if !lines.is_empty() {
-            prompt.push_str("<attached-files note=\"Files attached by the user for this message. Inspect them if relevant.\">\n");
-            prompt.push_str(&lines.join("\n"));
-            prompt.push_str("\n</attached-files>\n\n");
-        }
-    }
-    if let Some(ref exp) = slash_exp {
-        prompt.push_str(&exp.prompt);
-    } else {
-        prompt.push_str(&user_text);
-    }
-
     if first_turn && thread.title.is_empty() {
         let line = user_text
             .lines()
@@ -2872,36 +4176,64 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
             .trim();
         thread.title = if handoff { "Handoff".into() } else { line.chars().take(64).collect() };
     }
-    if switched_seat {
-        // Consume the temporary seat-switch seed so subsequent turns don't re-send it.
-        thread.seed.clear();
-    }
+
+    let mut recalled: Vec<Value> = vec![];
+    let mut memory_tokens = 0;
+    let (initial_prompt, initial_consumed_mid_seed) = if will_auto_compact {
+        (String::new(), false)
+    } else {
+        assemble_turn_prompt(
+            eng,
+            &thread,
+            &project,
+            &seat,
+            &bundle,
+            &user_text,
+            slash_exp.as_ref(),
+            &attachments,
+            handoff,
+            &mut recalled,
+            &mut memory_tokens,
+        )
+    };
     thread.updated_at = now_ms();
     let _ = eng.store.save_thread(&thread);
     if !project.id.is_empty() {
         eng.store.touch_project(&project.id);
     }
 
-    let mut ev = json!({
-        "text": if handoff { "Write a handoff brief for a fresh thread." } else { user_text.as_str() },
-        "model": model,
-        "effort": effort,
-        "handoff": handoff,
-    });
-    if !attachments.is_empty() {
-        ev["attachments"] = Value::Array(attachments.clone());
-    }
-    if !recalled.is_empty() {
-        ev["memories"] = Value::Array(recalled);
-        ev["memory_tokens"] = json!(memory_tokens);
-    }
-    if let Some(r) = &route {
-        ev["route"] = json!({ "tier": r.tier, "model": r.model, "effort": r.effort, "reasons": r.reasons, "held": r.held, "note": r.note });
-    }
-    if let Some(ref exp) = slash_exp {
-        ev["slash"] = json!(exp.badge);
-    }
-    let turn_seq = live.emit(&eng.store, thread_id, "user", ev, true);
+    let make_user_ev = |recalled_list: &[Value], mem_toks: i64| -> Value {
+        let mut ev = json!({
+            "text": if handoff { "Write a handoff brief for a fresh thread." } else { user_text.as_str() },
+            "model": model,
+            "effort": effort,
+            "handoff": handoff,
+        });
+        if !attachments.is_empty() {
+            ev["attachments"] = Value::Array(attachments.clone());
+        }
+        if !recalled_list.is_empty() {
+            ev["memories"] = Value::Array(recalled_list.to_vec());
+            ev["memory_tokens"] = json!(mem_toks);
+        }
+        if let Some(r) = &route {
+            ev["route"] = json!({ "tier": r.tier, "model": r.model, "effort": r.effort, "reasons": r.reasons, "held": r.held, "note": r.note });
+        }
+        if let Some(ref exp) = slash_exp {
+            ev["slash"] = json!(exp.badge);
+        }
+        ev
+    };
+
+    // Emit the user message immediately on normal turns; when auto-compacting, emit the compact
+    // divider first so the conversation timeline stays chronologically clean AND newly promoted
+    // memories from compaction are recalled onto the user turn!
+    let pre_turn_seq = if will_auto_compact {
+        0
+    } else {
+        live.emit(&eng.store, thread_id, "user", make_user_ev(&recalled, memory_tokens), true)
+    };
+    let user_ev_base = if will_auto_compact { Some(make_user_ev(&[], 0)) } else { None };
 
     let eng2 = eng.clone();
     let tid = thread_id.to_string();
@@ -2910,6 +4242,39 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
     std::thread::spawn(move || {
         let live = eng2.hub.live(&eng2.store, &tid);
         let _guard = RunGuard(&live, &eng2);
+
+        // Transparent Claude/Codex-style auto-compaction right before running the turn when over threshold.
+        let mut thread = thread;
+        let (prompt, turn_seq, consumed_mid_seed) = if will_auto_compact {
+            if let Ok((compacted, _)) = compact_in_place_sync(&eng2, &live, &thread, &project, &seat, "", true) {
+                thread = compacted;
+            }
+            let mut post_recalled: Vec<Value> = vec![];
+            let mut post_mem_tokens = 0i64;
+            let (p, consumed_seed) = assemble_turn_prompt(
+                &eng2,
+                &thread,
+                &project,
+                &seat,
+                &bundle,
+                &user_text,
+                slash_exp.as_ref(),
+                &attachments,
+                false,
+                &mut post_recalled,
+                &mut post_mem_tokens,
+            );
+            let mut uev = user_ev_base.unwrap_or_else(|| json!({ "text": user_text.as_str() }));
+            if !post_recalled.is_empty() {
+                uev["memories"] = Value::Array(post_recalled);
+                uev["memory_tokens"] = json!(post_mem_tokens);
+            }
+            let seq = live.emit(&eng2.store, &tid, "user", uev, true);
+            (p, seq, consumed_seed)
+        } else {
+            (initial_prompt, pre_turn_seq, initial_consumed_mid_seed)
+        };
+
         let started = Instant::now();
         let mut sink = Sink {
             eng: &eng2,
@@ -2994,6 +4359,11 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
         }
         if let Some(sid) = out.session.as_ref().filter(|x| !x.is_empty()) {
             t.cli_session = sid.clone();
+        }
+        // Only clear a mid-thread continuity seed AFTER the turn actually succeeds!
+        // If a turn fails or is cancelled, the seed stays intact for retry so context is never lost.
+        if consumed_mid_seed && out.ok && !is_http_seat {
+            t.seed.clear();
         }
         if out.saw_result {
             t.last_model = out.model.clone().filter(|m| !m.is_empty()).unwrap_or(model.clone());
@@ -3086,6 +4456,8 @@ pub fn send_with_attachments(eng: &Arc<Engine>, thread_id: &str, text: &str, han
                 let remaining = lock(&live.queue).clone();
                 live.emit(&eng2.store, &tid, "queue", json!({ "items": remaining }), false);
                 let _ = send_with_attachments(&eng2, &tid, &qm.text, false, qm.attachments);
+            } else if out.ok && !handoff {
+                crate::predict::spawn_for_turn_end(eng2.clone(), tid.clone());
             }
         }
     });
@@ -3168,6 +4540,14 @@ pub fn fork_thread(eng: &Engine, thread_id: &str, up_to_seq: i64, include_turn: 
             _ => {}
         }
     }
+    let proj_path = if !orig.worktree_path.is_empty() {
+        orig.worktree_path.clone()
+    } else if !orig.project_id.is_empty() {
+        eng.store.get_project(&orig.project_id).map(|p| p.path).unwrap_or_default()
+    } else {
+        eng.data_dir.join("scratch").to_string_lossy().to_string()
+    };
+    let inv = build_ground_truth_inventory(&eng.store, &orig, &proj_path);
     let seed = if transcript.trim().is_empty() {
         orig.seed.clone()
     } else {
@@ -3178,6 +4558,10 @@ pub fn fork_thread(eng: &Engine, thread_id: &str, up_to_seq: i64, include_turn: 
         }
         s_out.push_str("## Prior conversation before this fork\n\n");
         s_out.push_str(&truncate(transcript.trim(), 12_000));
+        if !inv.is_empty() {
+            s_out.push_str("\n\n");
+            s_out.push_str(&inv);
+        }
         s_out
     };
     let title = format!("{} (fork)", orig.title.trim_end_matches(" (fork)"));
@@ -3495,5 +4879,190 @@ mod antigravity_tests {
             Some("cargo test -p keystone-core".to_string())
         );
         assert_eq!(super::extract_partial_tool_hint(r#"{"file_path": "incomplete"#), None);
+    }
+
+    #[test]
+    fn auto_compact_threshold_respects_setting_and_turns() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let mut t = crate::store::Thread {
+            turns: 2,
+            ctx_tokens: 150_000,
+            ctx_window: 200_000,
+            ..Default::default()
+        };
+        assert!(!super::should_auto_compact(&store, &t)); // fewer than 3 turns
+        t.turns = 4;
+        assert!(super::should_auto_compact(&store, &t)); // >= 120k default threshold
+        t.ctx_tokens = 80_000;
+        assert!(!super::should_auto_compact(&store, &t)); // below 120k
+        t.ctx_tokens = 150_000;
+        store.set_setting("budget.auto_compact", "false").unwrap();
+        assert!(!super::should_auto_compact(&store, &t)); // explicitly disabled
+    }
+
+    #[test]
+    fn ground_truth_inventory_detects_stack_and_built_files_including_no_workspace() {
+        let dir = std::env::temp_dir().join(format!("ks_inv_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src").join("scene");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"card-dispenser","scripts":{"dev":"vite","build":"vite build"},"dependencies":{"three":"^0.172.0","react":"^19.0.0"},"devDependencies":{"vite":"^6.0.0","typescript":"^5.7.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("src").join("App.tsx"), "export default function App() { return null; }").unwrap();
+        let scene_file = src_dir.join("Dispenser.ts");
+        std::fs::write(&scene_file, "import * as THREE from 'three';").unwrap();
+
+        let store = crate::store::Store::open_memory().unwrap();
+        let t = store.create_thread("p_cards", "claude", "auto", "edit", "", "", "Card dispenser").unwrap();
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq: 1,
+                ts: 1,
+                kind: "tool".into(),
+                data: serde_json::json!({
+                    "name": "write_file",
+                    "summary": "src/scene/Dispenser.ts",
+                    "input": { "file_path": scene_file.to_string_lossy().to_string() },
+                    "status": "done"
+                }),
+            },
+        );
+
+        let inv = super::build_ground_truth_inventory(&store, &t, dir.to_str().unwrap());
+        assert!(inv.contains("card-dispenser"), "expected pkg name in inventory:\n{}", inv);
+        assert!(inv.contains("three"), "expected three dependency in inventory:\n{}", inv);
+        assert!(inv.contains("vite"), "expected vite dependency in inventory:\n{}", inv);
+        assert!(inv.contains("src/App.tsx"), "expected existing file on disk in inventory:\n{}", inv);
+        assert!(inv.contains("src/scene/Dispenser.ts"), "expected edited file in inventory:\n{}", inv);
+
+        // Also test a "No workspace" thread (project_id == "") whose scratch dir is empty,
+        // ensuring inferred absolute roots from tool events still detect the real Three.js project!
+        let scratch = std::env::temp_dir().join(format!("ks_inv_scratch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let t_general = store.create_thread("", "codex", "auto", "edit", "", "", "General card chat").unwrap();
+        store.insert_event(
+            &t_general.id,
+            &crate::store::Event {
+                seq: 1,
+                ts: 1,
+                kind: "tool".into(),
+                data: serde_json::json!({
+                    "name": "write_file",
+                    "summary": scene_file.to_string_lossy().to_string(),
+                    "input": { "file_path": scene_file.to_string_lossy().to_string() },
+                    "status": "done"
+                }),
+            },
+        );
+        let inv_general = super::build_ground_truth_inventory(&store, &t_general, scratch.to_str().unwrap());
+        assert!(inv_general.contains("three"), "No-workspace thread should infer project root & detect three:\n{}", inv_general);
+        assert!(inv_general.contains("src/App.tsx"), "No-workspace thread should list existing files:\n{}", inv_general);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn continuity_seed_preserves_opening_plan_answers_and_recent_turns() {
+        let dir = std::env::temp_dir().join(format!("ks_seed_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"dispenser-3d","dependencies":{"three":"^0.172.0"}}"#).unwrap();
+        std::fs::write(dir.join("src").join("main.ts"), "// threejs entry").unwrap();
+
+        let store = crate::store::Store::open_memory().unwrap();
+        let t = store.create_thread("p_cards", "codex", "auto", "edit", "", "", "Card dispenser").unwrap();
+        let mut seq = 1i64;
+        // Opening goal + user answers (must NEVER be chopped off on seat switch!)
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq,
+                ts: seq,
+                kind: "user".into(),
+                data: serde_json::json!({
+                    "text": "Build a Three.js 3D card dispenser previewer. Printer bed is 256x256mm Bambu P1S, cards are standard 63x88mm poker size, and this is a FREE home build (no coin slot)."
+                }),
+            },
+        );
+        seq += 1;
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq,
+                ts: seq,
+                kind: "text".into(),
+                data: serde_json::json!({
+                    "text": "Locked-in plan: Vite + Three.js interactive 3D simulator (not OpenSCAD), sized for 256x256mm bed and 63x88mm cards, free-play button trigger."
+                }),
+            },
+        );
+        seq += 1;
+
+        // Add 14 bulky middle turns (>20,000 chars total, way past the old 6,000-byte cutoff).
+        let filler = "Iterating on roller friction coefficient and feeder chute bevel geometry. ".repeat(18);
+        for i in 1..=14 {
+            store.insert_event(
+                &t.id,
+                &crate::store::Event {
+                    seq,
+                    ts: seq,
+                    kind: "user".into(),
+                    data: serde_json::json!({ "text": format!("Middle tweak #{}: {}", i, filler) }),
+                },
+            );
+            seq += 1;
+            store.insert_event(
+                &t.id,
+                &crate::store::Event {
+                    seq,
+                    ts: seq,
+                    kind: "text".into(),
+                    data: serde_json::json!({ "text": format!("Applied middle tweak #{}: {}", i, filler) }),
+                },
+            );
+            seq += 1;
+        }
+
+        // Latest turn
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq,
+                ts: seq,
+                kind: "user".into(),
+                data: serde_json::json!({ "text": "Now add the animated exit chute door in Three.js." }),
+            },
+        );
+        seq += 1;
+        store.insert_event(
+            &t.id,
+            &crate::store::Event {
+                seq,
+                ts: seq,
+                kind: "text".into(),
+                data: serde_json::json!({ "text": "Added the hinged chute door mesh in src/main.ts and wired the spring animation." }),
+            },
+        );
+
+        let seed = super::build_continuity_seed(&store, &t, dir.to_str().unwrap(), "switching agent");
+        assert!(seed.contains("256x256mm"), "opening bed size must survive seat switch:\n{}", seed);
+        assert!(seed.contains("63x88mm"), "opening card size must survive seat switch:\n{}", seed);
+        assert!(seed.contains("FREE home build"), "opening free/paid answer must survive:\n{}", seed);
+        assert!(seed.contains("three"), "ground-truth Three.js stack must be present:\n{}", seed);
+        assert!(seed.contains("src/main.ts"), "verified disk files must be present:\n{}", seed);
+        assert!(seed.contains("hinged chute door"), "most recent turn must survive:\n{}", seed);
+
+        let anchor = super::build_recent_anchor(&store, &t.id, None, 4200);
+        assert!(anchor.contains("Original Goal & Initial Plan"), "anchor should include original goal:\n{}", anchor);
+        assert!(anchor.contains("256x256mm"), "anchor should preserve original user answers:\n{}", anchor);
+        assert!(anchor.contains("hinged chute door"), "anchor should preserve recent exchange:\n{}", anchor);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

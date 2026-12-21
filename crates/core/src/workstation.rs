@@ -246,9 +246,13 @@ pub fn materialize_mcp_config_for(
             if !api_url.is_empty() {
                 env.insert("KEYSTONE_API_URL".into(), json!(api_url));
             }
+            let defer_mcp = client != "claude" && crate::openrouter::tools_defer_enabled(store);
             let mut entry = Map::new();
             entry.insert("command".into(), json!(cli.to_string_lossy()));
-            entry.insert("args".into(), json!(["mcp"]));
+            entry.insert(
+                "args".into(),
+                if defer_mcp { json!(["mcp", "--deferred"]) } else { json!(["mcp"]) },
+            );
             if !env.is_empty() {
                 entry.insert("env".into(), Value::Object(env));
             }
@@ -1599,6 +1603,23 @@ mod tests {
         );
         assert_eq!(v["mcpServers"]["notion"]["url"], "https://mcp.notion.com/mcp");
         assert_eq!(v["mcpServers"]["notion"]["tools"], json!(["*"]));
+
+        // Verify Copilot uses deferred MCP by default when Keystone MCP is included, while Claude keeps native mcp
+        if crate::guardrails::keystone_cli_path().is_some() {
+            let cop_cfg = materialize_mcp_config_for("copilot", &dir, &eng.store, "", true).unwrap();
+            let cv: Value = serde_json::from_str(&std::fs::read_to_string(&cop_cfg).unwrap()).unwrap();
+            assert_eq!(cv["mcpServers"]["keystone"]["args"], json!(["mcp", "--deferred"]));
+
+            let cl_cfg = materialize_mcp_config_for("claude", &dir, &eng.store, "", true).unwrap();
+            let clv: Value = serde_json::from_str(&std::fs::read_to_string(&cl_cfg).unwrap()).unwrap();
+            assert_eq!(clv["mcpServers"]["keystone"]["args"], json!(["mcp"]));
+
+            eng.store.set_setting("tools.defer", "false").unwrap();
+            let cop_off = materialize_mcp_config_for("copilot", &dir, &eng.store, "", true).unwrap();
+            let cv_off: Value = serde_json::from_str(&std::fs::read_to_string(&cop_off).unwrap()).unwrap();
+            assert_eq!(cv_off["mcpServers"]["keystone"]["args"], json!(["mcp"]));
+            let _ = eng.store.delete_setting("tools.defer");
+        }
 
         // Codex args never include the raw bearer token on the command line (uses env var)
         let (cargs, cenvs) = codex_mcp_args_and_env(&eng.store);

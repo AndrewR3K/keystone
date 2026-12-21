@@ -3,7 +3,8 @@ import { computed } from 'vue'
 import { setting, type Thread } from '../store'
 import { tokens } from '../format'
 
-const props = defineProps<{ thread: Thread }>()
+const props = defineProps<{ thread: Thread; interactive?: boolean }>()
+const emit = defineEmits<{ click: [e: MouseEvent] }>()
 
 const BLOCKS = 14
 
@@ -24,15 +25,27 @@ const m = computed(() => {
 
 const title = computed(() => {
   const t = props.thread
+  const autoOn = setting('budget.auto_compact', 'true') !== 'false'
   return (
     `Context: ${tokens(t.ctx_tokens)} of a ${tokens(m.value.window)} window. ` +
-    `Every new request re-sends it. The orange wedge marks ${tokens(m.value.soft)}, where a fresh thread becomes cheaper than carrying on.`
+    `The orange mark is ${tokens(m.value.soft)} (${autoOn ? 'auto-compacts in place here' : 'recommended compaction point'}).` +
+    (props.interactive ? ' Click to compact or toggle auto-compact.' : '')
   )
 })
 </script>
 
 <template>
-  <div v-tip.bottom="title" class="meter" :class="m.level" role="img" :aria-label="title">
+  <component
+    :is="interactive ? 'button' : 'div'"
+    :type="interactive ? 'button' : undefined"
+    v-tip.bottom="title"
+    class="meter"
+    :class="[m.level, { clickable: interactive }]"
+    :role="interactive ? undefined : 'img'"
+    :aria-haspopup="interactive ? 'menu' : undefined"
+    :aria-label="title"
+    @click="interactive && emit('click', $event)"
+  >
     <div class="blocks" aria-hidden="true">
       <span v-for="i in BLOCKS" :key="i" class="b" :class="{ on: i <= m.filled, mark: i - 1 === m.markAt }"></span>
     </div>
@@ -41,7 +54,7 @@ const title = computed(() => {
       <span class="sep"></span>
       {{ thread.turns }} {{ thread.turns === 1 ? 'turn' : 'turns' }}
     </span>
-  </div>
+  </component>
 </template>
 
 <style scoped>
@@ -50,6 +63,19 @@ const title = computed(() => {
   align-items: center;
   gap: 10px;
   white-space: nowrap;
+  border: 0;
+  background: transparent;
+  padding: 3px 6px;
+  border-radius: var(--r-sm);
+  font: inherit;
+  color: inherit;
+}
+.meter.clickable {
+  cursor: pointer;
+  transition: background-color var(--t-fast) ease;
+}
+.meter.clickable:hover {
+  background: var(--hover);
 }
 .blocks {
   display: flex;

@@ -30,7 +30,7 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
 
 export const api = {
   get: <T = any>(path: string, signal?: AbortSignal) => call<T>('GET', path, undefined, signal),
-  post: <T = any>(path: string, body: unknown = {}) => call<T>('POST', path, body),
+  post: <T = any>(path: string, body: unknown = {}, signal?: AbortSignal) => call<T>('POST', path, body, signal),
   put: <T = any>(path: string, body: unknown = {}) => call<T>('PUT', path, body),
   patch: <T = any>(path: string, body: unknown = {}) => call<T>('PATCH', path, body),
   del: <T = any>(path: string) => call<T>('DELETE', path, {}),

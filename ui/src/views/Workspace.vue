@@ -57,8 +57,75 @@ const atBottom = ref(true)
 const stopping = ref(false)
 const liveThoughts = ref(localStorage.getItem('ks.live_thoughts') !== '0')
 const livePhase = ref<{ label: string; detail: string; ts: number } | null>(null)
+type ActivityView = 'compact' | 'expanded' | 'clean'
+const savedActivityView = localStorage.getItem('ks.activity_view')
+const activityView = ref<ActivityView>(
+  savedActivityView === 'expanded' || savedActivityView === 'clean' || savedActivityView === 'compact' ? savedActivityView : 'compact',
+)
+const groupOpenOverrides = reactive<Record<string, boolean>>({})
 let lastSeq = 0
 let ctl: AbortController | null = null
+
+const ACTIVITY_VIEW_META: Record<ActivityView, { label: string; short: string; desc: string; icon: string }> = {
+  compact: {
+    label: 'Compact steps',
+    short: 'Compact',
+    desc: 'Auto-minimize finished tool & thought batches; stay open while running',
+    icon: 'collapse',
+  },
+  expanded: {
+    label: 'All steps',
+    short: 'All steps',
+    desc: 'Keep every tool call group expanded (each group can still be minimized)',
+    icon: 'layers',
+  },
+  clean: {
+    label: 'Text focus',
+    short: 'Text focus',
+    desc: 'Minimize all tool & thought activity to subtle 1-line pills between messages',
+    icon: 'chat',
+  },
+}
+
+function setActivityView(mode: ActivityView) {
+  activityView.value = mode
+  localStorage.setItem('ks.activity_view', mode)
+  for (const k of Object.keys(groupOpenOverrides)) delete groupOpenOverrides[k]
+  if (mode === 'clean') {
+    for (const it of items.value) {
+      if (it.kind === 'thinking') {
+        it.open = false
+        it.userToggled = false
+      } else if (it.kind === 'tool') {
+        it.open = false
+      }
+    }
+  }
+}
+
+function activityViewMenu(e: MouseEvent) {
+  const modes: ActivityView[] = ['compact', 'expanded', 'clean']
+  openMenu(e, [
+    ...modes.map((m) => ({
+      label: `${ACTIVITY_VIEW_META[m].label}${activityView.value === m ? '  ✓' : ''}`,
+      icon: ACTIVITY_VIEW_META[m].icon,
+      run: () => setActivityView(m),
+    })),
+    { sep: true },
+    {
+      label: 'Minimize all activity in thread',
+      icon: 'collapse',
+      disabled: !hasActivitySteps.value,
+      run: () => collapseAllActivity(),
+    },
+    {
+      label: 'Expand all activity in thread',
+      icon: 'layers',
+      disabled: !hasActivitySteps.value,
+      run: () => expandAllActivity(),
+    },
+  ])
+}
 
 function toggleLiveThoughts() {
   liveThoughts.value = !liveThoughts.value
@@ -152,6 +219,134 @@ function scrollDown(force = false, smooth = false) {
     if (force) atBottom.value = true
   })
 }
+
+interface PromptPrediction {
+  id: number
+  thread_id: string
+  turn_seq: number
+  text: string
+  provider: string
+  model: string
+  input_tokens: number
+  output_tokens: number
+  cost_usd: number
+  latency_ms: number
+  cached?: boolean
+}
+
+const prediction = ref<PromptPrediction | null>(null)
+const acceptedPrediction = ref<PromptPrediction | null>(null)
+let predictDismissedSeq = -1
+let predictReqTimer = 0
+let predictReqCtl: AbortController | null = null
+
+const predictEnabled = computed(() => setting('predict.enabled', 'true') !== 'false')
+
+function cancelPendingPredictionReq() {
+  window.clearTimeout(predictReqTimer)
+  predictReqTimer = 0
+  predictReqCtl?.abort()
+  predictReqCtl = null
+}
+
+function applyPrediction(raw: any) {
+  if (!predictEnabled.value) return
+  if (!raw || typeof raw.text !== 'string') return
+  const txt = raw.text.trim()
+  if (!txt) return
+  if (raw.thread_id && raw.thread_id !== state.threadId) return
+  if (running.value) return
+  if (typeof raw.turn_seq === 'number' && raw.turn_seq === predictDismissedSeq) return
+  prediction.value = {
+    id: Number(raw.id || 0),
+    thread_id: String(raw.thread_id || state.threadId || ''),
+    turn_seq: Number(raw.turn_seq || 0),
+    text: txt,
+    provider: String(raw.provider || ''),
+    model: String(raw.model || ''),
+    input_tokens: Number(raw.input_tokens || 0),
+    output_tokens: Number(raw.output_tokens || 0),
+    cost_usd: Number(raw.cost_usd || 0),
+    latency_ms: Number(raw.latency_ms || 0),
+    cached: !!raw.cached,
+  }
+}
+
+function schedulePredictionFetch(threadId: string) {
+  cancelPendingPredictionReq()
+  if (!threadId || !predictEnabled.value || document.hidden) return
+  predictReqTimer = window.setTimeout(async () => {
+    if (state.threadId !== threadId || running.value || prediction.value || document.hidden || !predictEnabled.value) return
+    const ac = new AbortController()
+    predictReqCtl = ac
+    try {
+      const r = await api.post(
+        `threads/${threadId}/predict`,
+        { active_file: activeCodeTab.value?.path || '' },
+        ac.signal,
+      )
+      if (ac.signal.aborted || state.threadId !== threadId || running.value) return
+      if (r?.prediction) applyPrediction(r.prediction)
+    } catch {
+      /* prediction is strictly best-effort */
+    } finally {
+      if (predictReqCtl === ac) predictReqCtl = null
+    }
+  }, 320)
+}
+
+const ghostSuffix = computed(() => {
+  if (!predictEnabled.value) return ''
+  if (running.value || slashOpen.value || loadingThread.value) return ''
+  if (!thread.value || !thread.value.turns) return ''
+  if (live.activeMode === 'gemini' || live.activeMode === 'openai') return ''
+  if (voiceState.dictating || voiceState.transcribing) return ''
+  const p = prediction.value
+  if (!p?.text || (p.thread_id && p.thread_id !== state.threadId)) return ''
+  const cur = text.value
+  if (cur.includes('\n') || cur.length >= p.text.length) return ''
+  if (!cur) return p.text
+  if (p.text.toLowerCase().startsWith(cur.toLowerCase())) {
+    return p.text.slice(cur.length)
+  }
+  return ''
+})
+
+function acceptPrediction() {
+  const p = prediction.value
+  const suffix = ghostSuffix.value
+  if (!p || !suffix) return
+  text.value = text.value ? text.value + suffix : p.text
+  acceptedPrediction.value = p
+  prediction.value = null
+  nextTick(() => {
+    autosize()
+    const el = input.value
+    if (el) {
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    }
+  })
+}
+
+function dismissPrediction(sendFeedback = true) {
+  const p = prediction.value
+  prediction.value = null
+  if (p) {
+    predictDismissedSeq = p.turn_seq
+    if (sendFeedback && p.id > 0) {
+      api.post('predict/feedback', { id: p.id, outcome: 'dismissed' }).catch(() => {})
+    }
+  }
+}
+
+watch(predictEnabled, (on) => {
+  if (!on) {
+    cancelPendingPredictionReq()
+    prediction.value = null
+    acceptedPrediction.value = null
+  }
+})
 
 // `fresh` marks items that arrive while you watch, so only they animate in (history does not).
 function apply(events: any[], fresh: boolean) {
@@ -265,8 +460,14 @@ function apply(events: any[], fresh: boolean) {
         }
         break
       }
+      case 'prediction': {
+        if (fresh && !running.value) {
+          applyPrediction(d)
+        }
+        break
+      }
       default:
-        items.value.push(reactive({ kind: ev.kind, seq: ev.seq, ts: ev.ts, fresh, ...d }) as Item)
+        items.value.push(reactive({ kind: ev.kind, seq: ev.seq, ts: ev.ts, open: false, fresh, ...d }) as Item)
         if (fresh && (ev.kind === 'status' || ev.kind === 'error') && d.text) {
           act('output:log', {
             ts: ev.ts || Date.now(),
@@ -274,6 +475,11 @@ function apply(events: any[], fresh: boolean) {
             source: seat.value?.name || 'agent',
             text: String(d.text),
           })
+        }
+        if (ev.kind === 'compact') {
+          livePhase.value = null
+          loadThreads()
+          void refreshStaleness()
         }
         if (ev.kind === 'turn_end') {
           stopping.value = false
@@ -303,6 +509,10 @@ function apply(events: any[], fresh: boolean) {
 
 async function openThread(id: string) {
   ctl?.abort()
+  cancelPendingPredictionReq()
+  prediction.value = null
+  acceptedPrediction.value = null
+  predictDismissedSeq = -1
   items.value = []
   byId.clear()
   lastSeq = 0
@@ -313,6 +523,7 @@ async function openThread(id: string) {
   pendingApprovals.value = []
   apprDenyNote.value = ''
   apprShowDenyNote.value = false
+  for (const k of Object.keys(groupOpenOverrides)) delete groupOpenOverrides[k]
   loadingThread.value = !!id
   if (!id) return
   const mine = new AbortController()
@@ -339,6 +550,11 @@ async function openThread(id: string) {
       if (first) {
         loadingThread.value = false
         scrollDown(true)
+        if (r.prediction) {
+          applyPrediction(r.prediction)
+        } else if (!r.thread.running && r.thread.turns > 0 && predictEnabled.value) {
+          schedulePredictionFetch(id)
+        }
       }
       first = false
     } catch (e: any) {
@@ -349,23 +565,203 @@ async function openThread(id: string) {
   }
 }
 watch(() => state.threadId, openThread, { immediate: true })
-onBeforeUnmount(() => ctl?.abort())
+onBeforeUnmount(() => {
+  ctl?.abort()
+  cancelPendingPredictionReq()
+})
 
-// Consecutive tool calls collapse into one group so the conversation stays readable.
-const groups = computed(() => {
-  const out: { kind: string; key: string; fresh?: boolean; item?: Item; tools?: Item[] }[] = []
-  for (const it of items.value) {
-    if (it.kind === 'tool') {
-      const last = out[out.length - 1]
-      if (last && last.kind === 'tools') last.tools!.push(it)
-      else out.push({ kind: 'tools', key: 'g' + it.seq, fresh: it.fresh, tools: [it] })
+interface WorkGroup {
+  kind: 'work'
+  key: string
+  fresh?: boolean
+  steps: Item[]
+  tools: Item[]
+  thoughts: Item[]
+  totalTokens: number
+  errors: number
+  running: boolean
+  isActiveTail: boolean
+  headline: string
+  liveDetail: string
+  badges: { label: string; count: number; kind: string }[]
+}
+
+type FeedGroup =
+  | WorkGroup
+  | { kind: string; key: string; fresh?: boolean; item?: Item; tools?: Item[] }
+
+/** Shorten verbose absolute CLI wrapper paths in the 1-line tool summary row (full command stays intact when expanded). */
+function prettyToolSummary(t: Item): string {
+  const raw = String(t.summary || '').trim()
+  if (!raw) return ''
+  if (t.name === 'shell' || t.name === 'Bash' || t.name === 'run_command') {
+    // Turn `& 'C:/Users/.../bin/keystone.exe' desktop click ...` into `keystone desktop click ...`
+    return raw
+      .replace(/^&\s*['"][^'"]*[/\\]([a-zA-Z0-9._-]+?)(?:\.exe|\.cmd|\.bat|\.ps1)?['"]\s*/i, '$1 ')
+      .replace(/^['"][A-Za-z]:[/\\][^'"]*[/\\]([a-zA-Z0-9._-]+?)(?:\.exe|\.cmd|\.bat|\.ps1)?['"]\s*/i, '$1 ')
+      .replace(/^[A-Za-z]:[/\\]\S*[/\\]([a-zA-Z0-9._-]+?)(?:\.exe|\.cmd|\.bat|\.ps1)(?=\s|$)/i, '$1')
+      .trim()
+  }
+  return raw
+}
+
+function classifyToolBucket(name: string): { key: string; singular: string; plural: string; badge: string } {
+  const n = name.toLowerCase()
+  if (['edit', 'write', 'write_file', 'edit_file', 'replace', 'notebookedit', 'create', 'str_replace_editor', 'file_change'].includes(n) || n.includes('replace_file')) {
+    return { key: 'edit', singular: 'file change', plural: 'file changes', badge: 'edit' }
+  }
+  if (['read', 'read_file', 'read_many_files', 'glob', 'grep', 'grep_search', 'list_files', 'ls', 'outline', 'read_symbol', 'read_lines'].includes(n) || n.includes('read_')) {
+    return { key: 'read', singular: 'read', plural: 'reads', badge: 'read' }
+  }
+  if (['shell', 'bash', 'run_command', 'run_shell_command'].includes(n)) {
+    return { key: 'shell', singular: 'command', plural: 'commands', badge: 'shell' }
+  }
+  if (n.includes('web_search') || n === 'websearch' || n.includes('web_fetch') || n === 'webfetch') {
+    return { key: 'web', singular: 'web lookup', plural: 'web lookups', badge: 'web' }
+  }
+  if (n.includes('browser_')) {
+    return { key: 'browser', singular: 'browser step', plural: 'browser steps', badge: 'browser' }
+  }
+  if (n.includes('desktop_')) {
+    return { key: 'desktop', singular: 'desktop step', plural: 'desktop steps', badge: 'desktop' }
+  }
+  return { key: 'tool', singular: 'tool call', plural: 'tool calls', badge: n.replace(/^mcp__[^_]+__/, '') || 'tool' }
+}
+
+function buildWorkGroup(steps: Item[], isActiveTail: boolean): WorkGroup {
+  const tools = steps.filter((s) => s.kind === 'tool')
+  const thoughts = steps.filter((s) => s.kind === 'thinking')
+  const totalTokens = tools.reduce((a, t) => a + (t.output_tokens || 0), 0)
+  const errors = tools.filter((t) => t.status === 'error').length
+  const isRun = steps.some((s) => (s.kind === 'tool' && s.status === 'running') || (s.kind === 'thinking' && s.streaming))
+
+  const bucketMap = new Map<string, { singular: string; plural: string; badge: string; count: number }>()
+  for (const t of tools) {
+    const b = classifyToolBucket(String(t.name || 'tool'))
+    const cur = bucketMap.get(b.key)
+    if (cur) cur.count++
+    else bucketMap.set(b.key, { singular: b.singular, plural: b.plural, badge: b.badge, count: 1 })
+  }
+
+  const parts: string[] = []
+  const badges: { label: string; count: number; kind: string }[] = []
+  for (const [k, info] of bucketMap.entries()) {
+    parts.push(`${info.count} ${info.count === 1 ? info.singular : info.plural}`)
+    badges.push({ label: info.badge, count: info.count, kind: k })
+  }
+  if (thoughts.length > 0) {
+    parts.push(`${thoughts.length} ${thoughts.length === 1 ? 'thought' : 'thoughts'}`)
+  }
+
+  let liveDetail = ''
+  const lastStep = steps[steps.length - 1]
+  if (lastStep?.kind === 'tool') {
+    const sum = prettyToolSummary(lastStep)
+    liveDetail = sum ? `${lastStep.name} · ${sum}` : String(lastStep.name || '')
+  } else if (lastStep?.kind === 'thinking') {
+    liveDetail = lastStep.streaming ? thoughtTail(lastStep.text) : thoughtHeadline(lastStep.text)
+  }
+
+  const first = steps[0]
+  return {
+    kind: 'work',
+    key: 'w:' + (first?.id || first?.seq || 0),
+    fresh: steps.some((s) => s.fresh),
+    steps,
+    tools,
+    thoughts,
+    totalTokens,
+    errors,
+    running: isRun,
+    isActiveTail,
+    headline: parts.join(' · ') || `${steps.length} steps`,
+    liveDetail,
+    badges: badges.slice(0, 4),
+  }
+}
+
+// Group consecutive agent work steps (tool calls + interleaved thoughts) between messages so
+// long runs can be minimized in one click without burying conversation text.
+const groups = computed<FeedGroup[]>(() => {
+  const raw = items.value
+  const out: FeedGroup[] = []
+  let i = 0
+  while (i < raw.length) {
+    const it = raw[i]
+    if (it.kind === 'tool' || it.kind === 'thinking') {
+      const run: Item[] = []
+      while (i < raw.length && (raw[i].kind === 'tool' || raw[i].kind === 'thinking')) {
+        run.push(raw[i])
+        i++
+      }
+      // Keep a lone thought (with no tools) as a single native think-card unless in Text focus mode.
+      const hasTools = run.some((x) => x.kind === 'tool')
+      if (!hasTools && run.length === 1 && activityView.value !== 'clean') {
+        const lone = run[0]
+        out.push({ kind: 'thinking', key: 'thinking:' + (lone.id || lone.seq), fresh: lone.fresh, item: lone })
+      } else {
+        const isActiveTail = i === raw.length
+        out.push(buildWorkGroup(run, isActiveTail))
+      }
     } else {
       out.push({ kind: it.kind, key: it.kind + ':' + (it.id || it.seq), fresh: it.fresh, item: it })
+      i++
     }
   }
   return out
 })
 const running = computed(() => !!thread.value?.running)
+
+function isWorkOpen(g: WorkGroup): boolean {
+  if (g.key in groupOpenOverrides) return groupOpenOverrides[g.key]
+  if (activityView.value === 'expanded') return true
+  if (activityView.value === 'clean') return false
+  // Compact mode: stay open while actively streaming at the tail of a live turn (or single-step runs),
+  // then auto-collapse cleanly once the assistant writes text or the turn finishes.
+  if (running.value && g.isActiveTail) return true
+  return false
+}
+
+function toggleWorkGroup(g: WorkGroup) {
+  groupOpenOverrides[g.key] = !isWorkOpen(g)
+}
+
+const hasActivitySteps = computed(() =>
+  groups.value.some((g) => g.kind === 'work' || g.kind === 'thinking'),
+)
+
+const hasExpandedActivity = computed(() =>
+  groups.value.some((g) => {
+    if (g.kind === 'work') return isWorkOpen(g as WorkGroup)
+    if (g.kind === 'thinking') return !!g.item?.open
+    return false
+  }),
+)
+
+function collapseAllActivity() {
+  for (const g of groups.value) {
+    if (g.kind === 'work') groupOpenOverrides[g.key] = false
+  }
+  for (const it of items.value) {
+    if (it.kind === 'thinking') {
+      it.open = false
+      it.userToggled = true
+    } else if (it.kind === 'tool') {
+      it.open = false
+    }
+  }
+}
+
+function expandAllActivity() {
+  for (const g of groups.value) {
+    if (g.kind === 'work') groupOpenOverrides[g.key] = true
+  }
+}
+
+function toggleAllActivity() {
+  if (hasExpandedActivity.value) collapseAllActivity()
+  else expandAllActivity()
+}
 
 // What the agent is doing right now, and for how long.
 const now = ref(Date.now())
@@ -994,9 +1390,9 @@ function applySlashCommand(cmd: SlashCmd) {
   }
   if (cmd.mode === 'action') {
     text.value = ''
-    if (cmd.name === '/handoff') {
-      if (thread.value && !thread.value.running) void handoff(thread.value)
-      else toast('Open an idle thread first to create a handoff brief.', 'info')
+    if (cmd.name === '/compact' || cmd.name === '/handoff') {
+      if (thread.value && !thread.value.running && thread.value.turns > 0) void compactThread(thread.value)
+      else toast('Send at least one message first to compact context.', 'info')
     } else if (cmd.name === '/memory') {
       go('memory')
     } else if (cmd.name === '/clear') {
@@ -1243,6 +1639,19 @@ async function send() {
   if ((!rawBody && !atts.length && !clips.length) || sending.value) return
   slashDismissed.value = true
 
+  // Track predicted-prompt telemetry (accepted vs edited) without blocking send.
+  const prevAccepted = acceptedPrediction.value
+  const prevShown = prediction.value
+  cancelPendingPredictionReq()
+  prediction.value = null
+  acceptedPrediction.value = null
+  if (prevAccepted && prevAccepted.id > 0) {
+    const exact = rawBody.toLowerCase() === prevAccepted.text.trim().toLowerCase()
+    api.post('predict/feedback', { id: prevAccepted.id, outcome: exact ? 'accepted' : 'edited' }).catch(() => {})
+  } else if (prevShown && prevShown.id > 0 && rawBody.toLowerCase() === prevShown.text.trim().toLowerCase()) {
+    api.post('predict/feedback', { id: prevShown.id, outcome: 'accepted' }).catch(() => {})
+  }
+
   // --- Client-handled instant slash commands (never block or pollute thread context!) ---
   if (rawBody.startsWith('/')) {
     const sp = rawBody.search(/\s/)
@@ -1256,10 +1665,10 @@ async function send() {
       return
     }
     // Instant local UI actions
-    if (cmdWord === '/handoff' || cmdWord === '/compact') {
+    if (cmdWord === '/compact' || cmdWord === '/handoff') {
       text.value = ''
-      if (thread.value && !thread.value.running) void handoff(thread.value)
-      else toast('Open an idle thread to create a handoff brief.', 'info')
+      if (thread.value && !thread.value.running && thread.value.turns > 0) void compactThread(thread.value, restArgs)
+      else toast('Send at least one message first to compact context.', 'info')
       return
     }
     if (cmdWord === '/memory') {
@@ -1411,6 +1820,26 @@ function onKey(e: KeyboardEvent) {
       }
     }
   }
+  if (!slashOpen.value && ghostSuffix.value) {
+    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault()
+      acceptPrediction()
+      return
+    }
+    if (e.key === 'ArrowRight' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const el = input.value
+      if (el && el.selectionStart === el.value.length && el.selectionEnd === el.value.length) {
+        e.preventDefault()
+        acceptPrediction()
+        return
+      }
+    }
+    if (e.key === 'Escape' && !running.value) {
+      e.preventDefault()
+      dismissPrediction(true)
+      return
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     send()
@@ -1435,27 +1864,75 @@ async function stop() {
     toast(e.message, 'error')
   }
 }
-// A handoff spends one more request at the thread's full context, so it asks first.
-async function handoff(t: Thread | null = thread.value) {
-  if (!t || t.running) return
-  const ok = await confirm({
-    title: 'Hand off this thread?',
-    body: `The agent writes a short brief of where things stand. That is one more request at the current ${tokens(t.ctx_tokens)} context. A fresh thread then opens with the brief and a near-empty context.`,
-    confirmLabel: 'Write the brief',
-  })
-  if (!ok) return
+const autoCompactOn = computed(() => setting('budget.auto_compact', 'true') !== 'false')
+
+// Seamless in-place context compaction (like Claude Code / Codex `/compact` — zero modals, stays in thread).
+async function compactThread(t: Thread | null = thread.value, focus = '') {
+  if (!t || t.running || t.turns === 0) return
   if (t.id !== state.threadId) {
     selectThread(t.id)
     await nextTick()
   }
   try {
-    await api.post(`threads/${t.id}/handoff`)
+    await api.post(`threads/${t.id}/compact`, focus ? { focus } : {})
     if (thread.value?.id === t.id) thread.value.running = true
     atBottom.value = true
   } catch (e: any) {
     toast(e.message, 'error')
   }
 }
+
+async function forkThreadNow(t: Thread | null = thread.value) {
+  if (!t || t.running || t.turns === 0) return
+  try {
+    const r = await api.post(`threads/${t.id}/fork`, { seq: Number.MAX_SAFE_INTEGER, include_turn: true })
+    await loadThreads()
+    if (r?.thread?.id) selectThread(r.thread.id)
+    toast('Forked into a fresh thread', 'success', { duration: 1800 })
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+function compactMenu(e: MouseEvent) {
+  const t = thread.value
+  if (!t) return
+  openMenu(e.currentTarget as HTMLElement, [
+    {
+      label: 'Compact context now',
+      icon: 'collapse',
+      hint: '/compact',
+      disabled: t.running || t.turns === 0,
+      run: () => void compactThread(t),
+    },
+    {
+      label: `Auto-compact at threshold${autoCompactOn.value ? '  ✓' : ''}`,
+      icon: 'sparkles',
+      run: async () => {
+        const next = !autoCompactOn.value
+        await saveSettings({ 'budget.auto_compact': next })
+        toast(next ? 'Auto-compact enabled' : 'Auto-compact paused', 'success', { duration: 1800 })
+      },
+    },
+    { sep: true },
+    {
+      label: 'Fork into a new thread',
+      icon: 'fork',
+      disabled: t.running || t.turns === 0,
+      run: () => void forkThreadNow(t),
+    },
+  ])
+}
+
+const compactHot = computed(() => overBudget.value || staleness.value?.level === 'stale')
+const compactTip = computed(() => {
+  const t = thread.value
+  const base = 'Compact context in place (/compact) — summarizes history and resets tokens without leaving this chat.'
+  if (staleness.value && staleness.value.level !== 'fresh' && staleness.value.reasons.length) {
+    return `${staleness.value.reasons[0]}\n${base}`
+  }
+  return t ? `${base} (${tokens(t.ctx_tokens)} active)` : base
+})
 function newThread(projId = '') {
   startNewChat(projId)
   focusComposer()
@@ -1560,7 +2037,6 @@ interface ThreadStaleness {
   ctx_ratio: number
 }
 const staleness = ref<ThreadStaleness | null>(null)
-const staleDismissed = ref('')
 async function refreshStaleness() {
   const id = state.threadId
   if (!id || !thread.value || thread.value.turns === 0) {
@@ -1577,15 +2053,6 @@ async function refreshStaleness() {
 watch(() => [state.threadId, thread.value?.turns, running.value], () => {
   if (!running.value) void refreshStaleness()
 }, { immediate: true })
-watch(() => state.threadId, () => {
-  staleDismissed.value = ''
-})
-const showStaleBar = computed(() => {
-  const st = staleness.value
-  if (!st || st.level === 'fresh' || !st.reasons.length || running.value) return false
-  if (staleDismissed.value === state.threadId) return false
-  return true
-})
 
 // ---------------------------------------------------------------- sidebar (workspaces, pinned, resize)
 const sideOpen = computed(() => panels.wsSide)
@@ -1766,7 +2233,8 @@ function threadMenu(e: MouseEvent | HTMLElement, t: Thread) {
         workspacePickerMenu({ currentTarget: anchor } as unknown as MouseEvent, t)
       },
     },
-    { label: 'Hand off to a fresh thread', icon: 'handoff', disabled: t.turns === 0 || t.running, run: () => handoff(t) },
+    { label: 'Compact context', icon: 'collapse', disabled: t.turns === 0 || t.running, run: () => compactThread(t) },
+    { label: 'Fork to new thread', icon: 'fork', disabled: t.turns === 0 || t.running, run: () => forkThreadNow(t) },
     { sep: true },
     { label: 'Copy title', icon: 'copy', run: () => copyText(t.title || 'New chat') },
     t.cli_session ? { label: 'Copy CLI session id', icon: 'terminal', run: () => copyText(t.cli_session, 'Session id copied') } : null,
@@ -1874,11 +2342,13 @@ function asstMenu(e: MouseEvent, it: Item) {
     { label: 'Quote in message', icon: 'enter', run: () => useStarter('> ' + (picked || it.text).trim().split('\n').join('\n> ') + '\n\n') },
   ])
 }
-function toolMenu(e: MouseEvent, t: Item, group: Item[]) {
+function toolMenu(e: MouseEvent, t: Item, group: Item[], workGroup?: WorkGroup) {
   const allOpen = group.every((x) => x.open)
   openMenu(e, [
-    { label: t.open ? 'Collapse' : 'Expand', icon: 'chevron', run: () => (t.open = !t.open) },
-    group.length > 1 ? { label: allOpen ? 'Collapse all in this group' : 'Expand all in this group', icon: 'down', run: () => group.forEach((x) => (x.open = !allOpen)) } : null,
+    { label: t.open ? 'Collapse output' : 'Expand output', icon: 'chevron', run: () => (t.open = !t.open) },
+    group.length > 1 ? { label: allOpen ? 'Collapse all outputs in group' : 'Expand all outputs in group', icon: 'down', run: () => group.forEach((x) => (x.open = !allOpen)) } : null,
+    workGroup ? { label: 'Minimize this activity group', icon: 'collapse', run: () => (groupOpenOverrides[workGroup.key] = false) } : null,
+    { label: 'Minimize all activity in thread', icon: 'collapse', run: () => collapseAllActivity() },
     { sep: true },
     { label: 'Copy summary', icon: 'copy', disabled: !t.summary, run: () => copyText(t.summary) },
     { label: 'Copy input', icon: 'copy', disabled: !t.input, run: () => copyText(t.input) },
@@ -2234,7 +2704,8 @@ onMounted(() => {
     onAct('project:add', () => openProjectPicker('open')),
     onAct('project:create', () => openProjectPicker('create')),
     onAct('project:reveal', () => project.value && reveal(project.value.id)),
-    onAct('thread:handoff', () => handoff()),
+    onAct('thread:handoff', () => compactThread()),
+    onAct('thread:compact', () => compactThread()),
     onAct('thread:rename', () => startRename(state.threads.find((t) => t.id === state.threadId))),
     onAct('changes:toggle', () => toggleWsChanges()),
     onAct('sidebar:toggle', toggleSide),
@@ -2514,16 +2985,27 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
         </button>
         <span class="grow"></span>
         <button
+          v-if="hasActivitySteps"
+          type="button"
+          class="icon-btn"
+          :class="{ active: !hasExpandedActivity }"
+          v-tip.bottom="hasExpandedActivity ? 'Minimize all tool & thought steps' : 'Expand all tool & thought steps'"
+          :aria-label="hasExpandedActivity ? 'Minimize all activity' : 'Expand all activity'"
+          @click="toggleAllActivity"
+        >
+          <Icon :name="hasExpandedActivity ? 'collapse' : 'layers'" :size="14" />
+        </button>
+        <button
           v-if="thread && thread.turns > 0"
           type="button"
           class="icon-btn"
-          :class="{ 'docked-handoff-hot': overBudget || staleness?.level === 'stale' }"
+          :class="{ 'docked-handoff-hot': compactHot }"
           :disabled="running"
-          v-tip.bottom="'Hand off & distill into a fresh thread (' + tokens(thread.ctx_tokens) + ' context)'"
-          aria-label="Hand off thread"
-          @click="handoff()"
+          v-tip.bottom="compactTip"
+          aria-label="Compact context"
+          @click="compactThread()"
         >
-          <Icon name="handoff" :size="14" />
+          <Icon name="collapse" :size="14" />
         </button>
         <button
           type="button"
@@ -2572,27 +3054,42 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
           <button class="icon-btn" aria-label="Chat actions" aria-haspopup="menu" @click="threadMenu($event.currentTarget as HTMLElement, thread)"><Icon name="more" /></button>
         </div>
         <div class="bar-right">
-          <BudgetMeter :thread="thread" />
-          <button v-tip.bottom="'Summarise this thread, promote durable decisions/gotchas to Memory, and continue in a fresh small context'" class="btn sm" :class="{ primary: overBudget || staleness?.level === 'stale' }" :disabled="running" @click="handoff()">
-            <Icon name="handoff" :size="14" /> Hand off
+          <div v-if="hasActivitySteps" class="act-ctl">
+            <button
+              type="button"
+              class="pill sm-pill act-mode-btn"
+              aria-haspopup="menu"
+              v-tip.bottom="ACTIVITY_VIEW_META[activityView].desc"
+              @click="activityViewMenu"
+            >
+              <Icon :name="ACTIVITY_VIEW_META[activityView].icon" :size="12" />
+              <span>{{ ACTIVITY_VIEW_META[activityView].short }}</span>
+              <Icon name="down" :size="11" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn act-fold-btn"
+              v-tip.bottom="hasExpandedActivity ? 'Minimize all tool calls & thoughts in this chat' : 'Expand all tool calls & thoughts in this chat'"
+              :aria-label="hasExpandedActivity ? 'Minimize all activity' : 'Expand all activity'"
+              @click="toggleAllActivity"
+            >
+              <Icon :name="hasExpandedActivity ? 'collapse' : 'layers'" :size="14" />
+            </button>
+          </div>
+          <BudgetMeter :thread="thread" interactive @click="compactMenu" />
+          <button
+            type="button"
+            v-tip.bottom="compactTip"
+            class="btn sm compact-btn"
+            :class="{ hot: compactHot }"
+            :disabled="running"
+            @click="compactThread()"
+          >
+            <span v-if="compactHot" class="compact-dot" aria-hidden="true"></span>
+            <Icon name="collapse" :size="13" /> Compact
           </button>
         </div>
       </header>
-
-      <!-- Stale context bar (visible in both full Workspace & docked Code+Chat when branch/files/budget drifted) -->
-      <div v-if="showStaleBar && staleness" class="stale-bar" :class="staleness.level" role="status">
-        <Icon name="warn" :size="14" />
-        <span class="stale-msg truncate" v-tip="staleness.reasons.join(' · ')">
-          <strong>{{ staleness.level === 'stale' ? 'Context may be stale:' : 'Heads up:' }}</strong>
-          {{ staleness.reasons[0] }}
-        </span>
-        <button type="button" class="btn sm primary" :disabled="running" @click="handoff()">
-          <Icon name="handoff" :size="12" /> Hand off &amp; distill
-        </button>
-        <button type="button" class="icon-btn" aria-label="Dismiss stale warning" @click="staleDismissed = state.threadId">
-          <Icon name="x" :size="13" />
-        </button>
-      </div>
 
       <div v-if="!isBlankCanvas" class="stream-wrap">
         <div ref="scroller" class="stream" @scroll.passive="onScroll">
@@ -2709,32 +3206,137 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
                 </div>
               </div>
 
-              <!-- tools -->
-              <div v-else-if="g.kind === 'tools'" class="tools panel" :class="{ 'item-in': g.fresh }">
-                <div v-for="t in g.tools" :key="t.id" class="tool" :class="t.status">
-                  <button class="tool-row" :aria-expanded="!!t.open" @click="t.open = !t.open" @contextmenu="toolMenu($event, t, g.tools!)">
-                    <span v-if="t.status === 'running'" class="spin st-spin"></span>
-                    <span v-else class="st" :class="t.status"></span>
-                    <span class="tname">{{ t.name }}</span>
-                    <span class="tsum mono truncate">{{ t.summary }}</span>
-                    <span v-if="t.output_tokens" v-tip="'Tokens this result added to context. They are re-sent on every later request in the thread.'" class="ttok num small" :class="{ heavy: t.output_tokens > 4000 }">
-                      +{{ tokens(t.output_tokens) }}
-                    </span>
-                    <Icon name="chevron" :size="14" class="twist" :class="{ open: t.open }" />
-                  </button>
-                  <Transition name="expand">
-                    <div v-if="t.open" class="tool-fold">
-                      <div class="tool-body">
-                        <pre v-if="t.input" class="tin">{{ t.input }}</pre>
-                        <pre v-if="t.output">{{ t.output }}</pre>
-                        <p v-else-if="t.status !== 'running'" class="faint small">No output.</p>
+              <!-- collapsible agent work activity group (tool calls + interleaved thoughts) -->
+              <div
+                v-else-if="g.kind === 'work'"
+                class="work-group panel"
+                :class="{
+                  open: isWorkOpen(g as WorkGroup),
+                  clean: activityView === 'clean' && !isWorkOpen(g as WorkGroup),
+                  live: (g as WorkGroup).running,
+                  'has-err': (g as WorkGroup).errors > 0,
+                  'item-in': g.fresh,
+                }"
+              >
+                <button
+                  type="button"
+                  class="work-head"
+                  :aria-expanded="isWorkOpen(g as WorkGroup)"
+                  @click="toggleWorkGroup(g as WorkGroup)"
+                >
+                  <span v-if="(g as WorkGroup).running" class="spin st-spin"></span>
+                  <span v-else class="st" :class="(g as WorkGroup).errors > 0 ? 'error' : 'ok'"></span>
+                  <span class="work-headline">{{ (g as WorkGroup).headline }}</span>
+                  <span v-if="(g as WorkGroup).errors > 0" class="work-err-badge small num">
+                    {{ (g as WorkGroup).errors }} failed
+                  </span>
+                  <span
+                    v-if="!isWorkOpen(g as WorkGroup) && (g as WorkGroup).liveDetail"
+                    class="work-preview mono truncate"
+                  >
+                    {{ (g as WorkGroup).liveDetail }}
+                  </span>
+                  <span class="grow"></span>
+                  <span
+                    v-if="(g as WorkGroup).totalTokens > 0"
+                    v-tip="'Tokens these tool results added to context'"
+                    class="ttok num small"
+                    :class="{ heavy: (g as WorkGroup).totalTokens > 4000 }"
+                  >
+                    +{{ tokens((g as WorkGroup).totalTokens) }}
+                  </span>
+                  <span class="work-toggle-lbl small">{{ isWorkOpen(g as WorkGroup) ? 'Minimize' : 'Show' }}</span>
+                  <Icon name="chevron" :size="14" class="twist" :class="{ open: isWorkOpen(g as WorkGroup) }" />
+                </button>
+
+                <Transition name="expand">
+                  <div v-if="isWorkOpen(g as WorkGroup)" class="work-fold">
+                    <div class="work-body">
+                      <template v-for="step in (g as WorkGroup).steps" :key="step.kind + ':' + (step.id || step.seq)">
+                        <!-- interleaved thought inside work drawer -->
+                        <div
+                          v-if="step.kind === 'thinking'"
+                          class="work-think"
+                          :class="{ live: step.streaming, open: !!step.open }"
+                        >
+                          <div class="think-head-row">
+                            <button
+                              type="button"
+                              class="think-head work-think-head"
+                              :aria-expanded="!!step.open"
+                              @click="toggleThought(step)"
+                            >
+                              <Icon name="brain" :size="13" class="think-ic" />
+                              <span class="think-lbl">{{ step.streaming ? 'Thinking' : 'Thought' }}</span>
+                              <span v-if="thoughtDuration(step)" class="think-dur num small">{{ thoughtDuration(step) }}</span>
+                              <span
+                                v-if="!step.open && (step.streaming ? thoughtTail(step.text) : thoughtHeadline(step.text))"
+                                class="think-preview truncate"
+                              >
+                                {{ step.streaming ? thoughtTail(step.text) : thoughtHeadline(step.text) }}
+                              </span>
+                              <Icon name="chevron" :size="12" class="twist" :class="{ open: !!step.open }" />
+                            </button>
+                            <button
+                              v-if="step.open && step.text"
+                              type="button"
+                              class="icon-btn think-copy"
+                              v-tip="'Copy train of thought'"
+                              aria-label="Copy thought"
+                              @click.stop="copyText(step.text, 'Thought copied')"
+                            >
+                              <Icon name="copy" :size="12" />
+                            </button>
+                          </div>
+                          <div v-if="step.open" class="think-body" :class="{ live: step.streaming }">
+                            <Markdown :text="step.text" :project-id="project?.id || ''" />
+                            <span v-if="step.streaming" class="caret"></span>
+                          </div>
+                        </div>
+
+                        <!-- tool call row inside work drawer -->
+                        <div v-else class="tool" :class="step.status">
+                          <button
+                            type="button"
+                            class="tool-row"
+                            :aria-expanded="!!step.open"
+                            @click="step.open = !step.open"
+                            @contextmenu="toolMenu($event, step, (g as WorkGroup).tools, g as WorkGroup)"
+                          >
+                            <span v-if="step.status === 'running'" class="spin st-spin"></span>
+                            <span v-else class="st" :class="step.status"></span>
+                            <span class="tname">{{ step.name }}</span>
+                            <span class="tsum mono truncate">{{ prettyToolSummary(step) }}</span>
+                            <span
+                              v-if="step.output_tokens"
+                              v-tip="'Tokens this result added to context. They are re-sent on every later request in the thread.'"
+                              class="ttok num small"
+                              :class="{ heavy: step.output_tokens > 4000 }"
+                            >
+                              +{{ tokens(step.output_tokens) }}
+                            </span>
+                            <Icon name="chevron" :size="14" class="twist" :class="{ open: step.open }" />
+                          </button>
+                          <Transition name="expand">
+                            <div v-if="step.open" class="tool-fold">
+                              <div class="tool-body">
+                                <pre v-if="step.input" class="tin">{{ step.input }}</pre>
+                                <pre v-if="step.output">{{ step.output }}</pre>
+                                <p v-else-if="step.status !== 'running'" class="faint small">No output.</p>
+                              </div>
+                            </div>
+                          </Transition>
+                        </div>
+                      </template>
+                      <div v-if="(g as WorkGroup).tools.length > 1 && (g as WorkGroup).totalTokens > 0" class="tools-foot small faint num">
+                        <span>{{ (g as WorkGroup).tools.length }} tool calls added about {{ tokens((g as WorkGroup).totalTokens) }} tokens to context</span>
+                        <button type="button" class="work-foot-min" @click="toggleWorkGroup(g as WorkGroup)">
+                          <Icon name="collapse" :size="11" /> Minimize
+                        </button>
                       </div>
                     </div>
-                  </Transition>
-                </div>
-                <div v-if="g.tools!.length > 1 && toolTotal(g.tools!) > 0" class="tools-foot small faint num">
-                  {{ g.tools!.length }} tool calls added about {{ tokens(toolTotal(g.tools!)) }} tokens to context
-                </div>
+                  </div>
+                </Transition>
               </div>
 
               <p v-else-if="g.kind === 'status'" class="status small faint">{{ g.item!.text }}</p>
@@ -2750,6 +3352,48 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
                 <span>{{ tokens(g.item!.usage.output) }} out</span>
                 <span v-if="g.item!.cost_usd !== undefined" v-tip="'API-equivalent value reported by the CLI. Subscription seats are not billed per token.'">{{ money(g.item!.cost_usd) }}</span>
                 <span>{{ duration(g.item!.duration_ms) }}</span>
+              </div>
+
+              <!-- sleek Claude/Codex-style inline context compaction divider -->
+              <div v-else-if="g.kind === 'compact'" class="compact-div" :class="{ open: !!g.item!.open, 'item-in': g.fresh }">
+                <div class="compact-line">
+                  <span class="compact-rule"></span>
+                  <button
+                    type="button"
+                    class="compact-pill"
+                    :aria-expanded="!!g.item!.open"
+                    @click="g.item!.open = !g.item!.open"
+                  >
+                    <Icon name="collapse" :size="12" />
+                    <span>{{ g.item!.auto ? 'Context auto-compacted' : 'Context compacted' }}</span>
+                    <span v-if="g.item!.before_tokens > 0" class="compact-tok num">
+                      {{ tokens(g.item!.before_tokens) }} → {{ tokens(g.item!.after_tokens || 0) }}
+                    </span>
+                    <span v-if="g.item!.promoted_memories?.length" class="compact-mem">
+                      · {{ g.item!.promoted_memories.length }} {{ g.item!.promoted_memories.length === 1 ? 'note' : 'notes' }} saved
+                    </span>
+                    <Icon name="chevron" :size="12" class="twist" :class="{ open: !!g.item!.open }" />
+                  </button>
+                  <span class="compact-rule"></span>
+                </div>
+                <Transition name="expand">
+                  <div v-if="g.item!.open" class="compact-fold">
+                    <div class="compact-body panel">
+                      <div class="compact-body-head small muted">
+                        <span>Compacted summary (carried into next turns)</span>
+                        <span v-if="g.item!.focus" class="chip">Focus: {{ g.item!.focus }}</span>
+                        <span class="grow"></span>
+                        <button v-if="g.item!.promoted_memories?.length" type="button" class="btn sm quiet" @click="go('memory')">
+                          <Icon name="memory" :size="12" /> Memory
+                        </button>
+                        <button type="button" class="icon-btn" v-tip="'Copy compacted summary'" aria-label="Copy summary" @click="copyText(g.item!.summary, 'Summary copied')">
+                          <Icon name="copy" :size="12" />
+                        </button>
+                      </div>
+                      <Markdown :text="g.item!.summary" :project-id="project?.id || ''" />
+                    </div>
+                  </div>
+                </Transition>
               </div>
 
               <div v-else-if="g.kind === 'handoff'" class="handoff panel" :class="{ 'item-in': g.fresh }">
@@ -3229,15 +3873,32 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
               <button v-if="voiceState.dictating" type="button" class="btn sm primary" @click="toggleDictation"><Icon name="check" :size="12" /> Done</button>
               <button v-if="voiceState.dictating" type="button" class="btn sm quiet" @click="cancelDictation">Cancel</button>
             </div>
-            <textarea
-              ref="input"
-              v-model="text"
-              rows="1"
-              :placeholder="live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note / code snippet into this live voice session…' : running ? 'Queue a follow-up, or type /btw <question> for an instant side-answer…' : thread?.turns ? 'Reply or type / for commands (/btw, /goal, /grill-me, /craft, /schedule…)' : project ? 'Describe a task, or type / for skills (/craft, /goal, /grill-me, /babysit, /schedule)…' : 'Ask anything, type / for commands, or choose a workspace above…'"
-              aria-label="Message"
-              @keydown="onKey"
-              @paste="onPaste"
-            ></textarea>
+            <div class="composer-input-wrap" :class="{ 'has-ghost': !!ghostSuffix }">
+              <div v-if="ghostSuffix" class="ghost-layer" aria-hidden="true">
+                <span class="ghost-typed">{{ text }}</span><span class="ghost-suffix">{{ ghostSuffix }}</span><button
+                  type="button"
+                  class="ghost-tab"
+                  tabindex="-1"
+                  :title="`Accept suggestion (Tab) · ${prediction?.provider || 'ai'}${prediction?.latency_ms ? ' · ' + prediction.latency_ms + 'ms' : ''}`"
+                  @mousedown.prevent="acceptPrediction()"
+                >Tab</button><button
+                  type="button"
+                  class="ghost-dismiss"
+                  tabindex="-1"
+                  title="Dismiss suggestion (Esc)"
+                  @mousedown.prevent="dismissPrediction(true)"
+                >×</button>
+              </div>
+              <textarea
+                ref="input"
+                v-model="text"
+                rows="1"
+                :placeholder="ghostSuffix ? '' : live.activeMode === 'gemini' || live.activeMode === 'openai' ? 'Speak aloud, or type a note / code snippet into this live voice session…' : running ? 'Queue a follow-up, or type /btw <question> for an instant side-answer…' : thread?.turns ? 'Reply or type / for commands (/btw, /goal, /grill-me, /craft, /schedule…)' : project ? 'Describe a task, or type / for skills (/craft, /goal, /grill-me, /babysit, /schedule)…' : 'Ask anything, type / for commands, or choose a workspace above…'"
+                aria-label="Message"
+                @keydown="onKey"
+                @paste="onPaste"
+              ></textarea>
+            </div>
             <input ref="fileInput" type="file" multiple hidden accept="image/*,video/*,audio/*,.pdf,.html,.svg,.txt,.md,.json,.csv" @change="onPickFiles" />
             <div class="controls">
               <button v-tip="'Attach image, video, PDF or file'" class="icon-btn" :disabled="uploading" aria-label="Attach file" @click="fileInput?.click()">
@@ -4341,9 +5002,164 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   color: var(--ink-2);
 }
 .tools-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 5px 12px;
   border-top: 1px solid var(--line);
   background: var(--sunken);
+}
+.work-foot-min {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.work-foot-min:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* Collapsible agent work activity drawer (tools + interleaved thoughts) */
+.act-ctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.act-mode-btn {
+  color: var(--ink-2);
+}
+.act-fold-btn {
+  width: 26px;
+  height: 26px;
+  color: var(--ink-3);
+}
+.act-fold-btn:hover {
+  color: var(--ink);
+}
+.work-group {
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  border-color: var(--line);
+  overflow: hidden;
+  transition:
+    border-color var(--t-fast) ease,
+    background-color var(--t-fast) ease;
+}
+.work-group.open {
+  background: var(--surface);
+}
+.work-group.live {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+}
+.work-group.clean {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--line) 70%, transparent);
+  border-style: dashed;
+}
+.work-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 10px 5px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.work-head:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.work-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.work-group.open > .work-head {
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--sunken) 65%, transparent);
+}
+.work-headline {
+  flex: none;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.work-group.clean .work-headline {
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.work-err-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bad-wash);
+  color: var(--bad);
+  font-weight: 600;
+  font-size: 11px;
+}
+.work-preview {
+  flex: 1 1 80px;
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+.work-toggle-lbl {
+  flex: none;
+  color: var(--ink-3);
+  font-weight: 500;
+  opacity: 0;
+  transition: opacity var(--t-fast) ease;
+}
+.work-head:hover .work-toggle-lbl,
+.work-head:focus-visible .work-toggle-lbl,
+.work-group.open > .work-head .work-toggle-lbl {
+  opacity: 1;
+}
+.work-fold {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.work-fold > .work-body {
+  min-height: 0;
+  overflow: hidden;
+}
+.work-body > .tool,
+.work-body > .work-think {
+  border-top: 1px solid var(--line);
+}
+.work-body > :first-child {
+  border-top: 0;
+}
+.work-think {
+  background: color-mix(in srgb, var(--sunken) 40%, transparent);
+}
+.work-think-head {
+  padding: 5px 10px 5px 12px;
+  border-radius: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .expand-enter-active,
+  .expand-leave-active,
+  .twist {
+    transition: none !important;
+  }
 }
 .status {
   text-align: center;
@@ -4376,6 +5192,92 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   color: var(--ink-3);
   padding-bottom: 10px;
   border-bottom: 1px dashed var(--line);
+}
+.compact-btn {
+  position: relative;
+}
+.compact-btn.hot {
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--line-strong));
+  color: var(--ink);
+}
+.compact-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warn);
+  flex: none;
+}
+/* Claude/Codex-style inline compaction divider */
+.compact-div {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0;
+}
+.compact-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.compact-rule {
+  flex: 1 1 0;
+  height: 1px;
+  background: var(--line);
+}
+.compact-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) ease,
+    border-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.compact-pill:hover {
+  background: var(--hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.compact-tok {
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+.compact-mem {
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+.compact-fold {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.compact-fold > .compact-body {
+  min-height: 0;
+  overflow: hidden;
+}
+.compact-body {
+  padding: 10px 14px;
+  font-size: 13px;
+  color: var(--ink-2);
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+}
+.compact-body-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
 }
 .handoff {
   display: flex;
@@ -4590,7 +5492,24 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
+.composer-input-wrap {
+  position: relative;
+  display: grid;
+}
+.composer-input-wrap > textarea,
+.composer-input-wrap > .ghost-layer {
+  grid-area: 1 / 1;
+  width: 100%;
+  padding: 4px 6px 8px;
+  font: inherit;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  box-sizing: border-box;
+}
 .composer textarea {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   border: 0;
@@ -4600,6 +5519,89 @@ onBeforeUnmount(() => offs.forEach((f) => f()))
   padding: 4px 6px 8px;
   line-height: 1.5;
   max-height: 260px;
+  caret-color: var(--ink);
+}
+.ghost-layer {
+  position: relative;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+  margin: 0;
+  border: 0;
+  color: transparent;
+  overflow: hidden;
+}
+.ghost-typed {
+  color: transparent;
+}
+.ghost-suffix {
+  color: var(--ink-3);
+  opacity: 0.78;
+  animation: ghost-in 150ms var(--ease-out) both;
+}
+@keyframes ghost-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 0.78;
+  }
+}
+.ghost-tab {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: 1px;
+  margin-left: 7px;
+  padding: 0 5px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 1px 0 var(--line);
+  transition:
+    border-color var(--t-fast) ease,
+    color var(--t-fast) ease,
+    background-color var(--t-fast) ease;
+}
+.ghost-tab:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+.ghost-dismiss {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: 1px;
+  margin-left: 3px;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.52;
+  transition:
+    opacity var(--t-fast) ease,
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.ghost-dismiss:hover {
+  opacity: 1;
+  background: var(--hover);
+  color: var(--ink);
 }
 .controls {
   display: flex;

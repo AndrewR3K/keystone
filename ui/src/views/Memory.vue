@@ -426,7 +426,7 @@ function editorKey(e: KeyboardEvent) {
 const inject = computed(() => settingBool('memory.inject', true))
 const budget = ref(setting('memory.budget', '600'))
 const dreamAuto = computed(() => settingBool('memory.dream_auto', true))
-const dreamCooldown = ref(setting('memory.dream_cooldown_hours', '6'))
+const dreamCooldown = ref(setting('memory.dream_cooldown_hours', '1'))
 
 async function saveBudget() {
   const v = Math.min(4000, Math.max(100, Math.round(Number(budget.value) || 600)))
@@ -444,9 +444,9 @@ async function setDreamAuto(on: boolean) {
   toast(on ? 'Auto-Dream on idle enabled' : 'Auto-Dream paused', 'success', { duration: 1600 })
 }
 async function saveDreamCooldown() {
-  const v = Math.min(168, Math.max(1, Math.round(Number(dreamCooldown.value) || 6)))
+  const v = Math.min(168, Math.max(1, Math.round(Number(dreamCooldown.value) || 1)))
   dreamCooldown.value = String(v)
-  if (String(v) === setting('memory.dream_cooldown_hours', '6')) return
+  if (String(v) === setting('memory.dream_cooldown_hours', '1')) return
   await saveSettings({ 'memory.dream_cooldown_hours': v })
   toast('Auto-Dream cooldown saved', 'success', { duration: 1600 })
 }
@@ -560,7 +560,7 @@ onBeforeUnmount(() => {
               }}
             </h3>
             <p v-if="!q && filterView !== 'stale' && filterView !== 'archived'">
-              Write a note here, hand off a long thread to auto-distill decisions &amp; gotchas, or click <strong>Reflect / Dream</strong> to consolidate recent threads.
+              Write a note here, compact a long thread to auto-save durable decisions &amp; gotchas, or click <strong>Reflect / Dream</strong> to consolidate recent threads.
             </p>
             <div class="empty-act">
               <button v-if="q" class="btn" @click="q = ''">Clear search</button>

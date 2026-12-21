@@ -299,6 +299,23 @@ CREATE TABLE IF NOT EXISTS memory_reflections(
   started_at INTEGER NOT NULL,
   finished_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS memory_reflections_scope ON memory_reflections(scope, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS prompt_predictions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id TEXT NOT NULL,
+  turn_seq INTEGER NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  suggestion TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL DEFAULT 'shown',
+  created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS prompt_predictions_recent ON prompt_predictions(created_at DESC);
+CREATE INDEX IF NOT EXISTS prompt_predictions_outcome ON prompt_predictions(project_id, outcome, created_at DESC);
 "#;
 
 const THREAD_COLS: &str = "id, project_id, title, seat, model, last_model, tier, mode, cli_session, pinned, \
@@ -638,15 +655,22 @@ impl Store {
 
     pub fn list_unreflected_threads(&self, project_id: Option<&str>, min_turns: i64, limit: i64) -> Vec<Thread> {
         let c = self.conn();
-        let (sql, arg): (String, Option<&str>) = match project_id.filter(|s| !s.is_empty() && *s != "global") {
-            Some(pid) => (
+        let (sql, arg): (String, Option<&str>) = match project_id {
+            Some("global") => (
+                format!(
+                    "SELECT {} FROM threads WHERE project_id='' AND turns>=?1 AND updated_at > reflected_at ORDER BY updated_at DESC LIMIT ?2",
+                    THREAD_COLS
+                ),
+                None,
+            ),
+            Some(pid) if !pid.is_empty() => (
                 format!(
                     "SELECT {} FROM threads WHERE project_id=?1 AND turns>=?2 AND updated_at > reflected_at ORDER BY updated_at DESC LIMIT ?3",
                     THREAD_COLS
                 ),
                 Some(pid),
             ),
-            None => (
+            _ => (
                 format!(
                     "SELECT {} FROM threads WHERE turns>=?1 AND updated_at > reflected_at ORDER BY updated_at DESC LIMIT ?2",
                     THREAD_COLS
@@ -790,6 +814,183 @@ impl Store {
 
     pub fn delete_automation(&self, id: &str) -> Res<()> {
         self.conn().execute("DELETE FROM automations WHERE id=?1", [id]).map(|_| ()).map_err(e)
+    }
+
+    // ---- predicted next prompts telemetry & style calibration ------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_prediction(
+        &self,
+        thread_id: &str,
+        turn_seq: i64,
+        project_id: &str,
+        suggestion: &str,
+        provider: &str,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cost_usd: f64,
+        latency_ms: i64,
+        outcome: &str,
+    ) -> Res<i64> {
+        let c = self.conn();
+        let now = now_ms();
+        c.execute(
+            "INSERT INTO prompt_predictions(thread_id, turn_seq, project_id, suggestion, provider, model, input_tokens, output_tokens, cost_usd, latency_ms, outcome, created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![thread_id, turn_seq, project_id, suggestion, provider, model, input_tokens, output_tokens, cost_usd, latency_ms, outcome, now],
+        )
+        .map_err(e)?;
+        let id = c.last_insert_rowid();
+        // Keep the telemetry table bounded to the most recent 500 predictions so SQLite stays lean forever.
+        let _ = c.execute(
+            "DELETE FROM prompt_predictions WHERE id NOT IN (SELECT id FROM prompt_predictions ORDER BY id DESC LIMIT 500)",
+            [],
+        );
+        Ok(id)
+    }
+
+    pub fn update_prediction_outcome(&self, id: i64, outcome: &str) -> Res<()> {
+        let norm = match outcome.trim().to_ascii_lowercase().as_str() {
+            "accepted" | "edited" | "dismissed" | "shown" | "skipped" => outcome.trim().to_ascii_lowercase(),
+            _ => return Err("Invalid prediction outcome".into()),
+        };
+        self.conn()
+            .execute("UPDATE prompt_predictions SET outcome=?1 WHERE id=?2", params![norm, id])
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    pub fn prediction_stats(&self) -> Value {
+        let c = self.conn();
+        let row = c.query_row(
+            "SELECT \
+               COUNT(*), \
+               SUM(CASE WHEN outcome != 'skipped' AND suggestion != '' THEN 1 ELSE 0 END), \
+               SUM(CASE WHEN outcome = 'accepted' THEN 1 ELSE 0 END), \
+               SUM(CASE WHEN outcome = 'edited' THEN 1 ELSE 0 END), \
+               SUM(CASE WHEN outcome = 'dismissed' THEN 1 ELSE 0 END), \
+               COALESCE(SUM(input_tokens), 0), \
+               COALESCE(SUM(output_tokens), 0), \
+               COALESCE(SUM(cost_usd), 0.0), \
+               COALESCE(AVG(CASE WHEN latency_ms > 0 THEN latency_ms END), 0.0) \
+             FROM prompt_predictions",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, f64>(7)?,
+                    r.get::<_, f64>(8)?,
+                ))
+            },
+        );
+        let (total, shown, accepted, edited, dismissed, tok_in, tok_out, cost_usd, avg_ms) =
+            row.unwrap_or((0, 0, 0, 0, 0, 0, 0, 0.0, 0.0));
+        let decided = accepted + edited + dismissed;
+        let denom = if decided > 0 { decided } else { shown };
+        let accept_rate = if denom > 0 {
+            ((accepted + edited) as f64 / denom as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        serde_json::json!({
+            "total": total,
+            "shown": shown,
+            "accepted": accepted,
+            "edited": edited,
+            "dismissed": dismissed,
+            "accept_rate": accept_rate,
+            "input_tokens": tok_in,
+            "output_tokens": tok_out,
+            "cost_usd": cost_usd,
+            "avg_latency_ms": avg_ms.round() as i64,
+        })
+    }
+
+    pub fn reset_prediction_stats(&self) -> Res<()> {
+        self.conn().execute("DELETE FROM prompt_predictions", []).map(|_| ()).map_err(e)
+    }
+
+    /// Return recent short user messages (project-scoped first, then global) for phrasing calibration.
+    pub fn recent_user_prompts(&self, project_id: &str, exclude_thread: &str, limit: usize) -> Vec<String> {
+        let c = self.conn();
+        let mut out: Vec<String> = vec![];
+        let push_from_sql = |sql: &str, p1: Option<&str>, dest: &mut Vec<String>| {
+            let Ok(mut st) = c.prepare(sql) else { return };
+            let rows: Vec<String> = match p1 {
+                Some(v) => st.query_map([v], |r| r.get::<_, String>(0)).ok().map(|it| it.flatten().collect()).unwrap_or_default(),
+                None => st.query_map([], |r| r.get::<_, String>(0)).ok().map(|it| it.flatten().collect()).unwrap_or_default(),
+            };
+            for raw in rows {
+                if dest.len() >= limit {
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                if v.get("handoff").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                if txt.len() < 4 || txt.len() > 140 || txt.contains('\n') || txt.contains("```") {
+                    continue;
+                }
+                let clean = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !dest.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+                    dest.push(clean);
+                }
+            }
+        };
+        if !project_id.is_empty() {
+            push_from_sql(
+                "SELECT e.data FROM events e JOIN threads t ON t.id = e.thread_id \
+                 WHERE e.kind = 'user' AND t.project_id = ?1 \
+                 ORDER BY e.ts DESC LIMIT 40",
+                Some(project_id),
+                &mut out,
+            );
+        }
+        if out.len() < limit {
+            push_from_sql(
+                "SELECT e.data FROM events e WHERE e.kind = 'user' AND e.thread_id != ?1 \
+                 ORDER BY e.ts DESC LIMIT 40",
+                Some(exclude_thread),
+                &mut out,
+            );
+        }
+        out.truncate(limit);
+        out
+    }
+
+    /// Return recent user-accepted predictions for positive style reinforcement.
+    pub fn recent_accepted_predictions(&self, project_id: &str, limit: usize) -> Vec<String> {
+        let c = self.conn();
+        let sql = if project_id.is_empty() {
+            "SELECT suggestion FROM prompt_predictions WHERE outcome IN ('accepted','edited') AND suggestion != '' ORDER BY id DESC LIMIT 12"
+        } else {
+            "SELECT suggestion FROM prompt_predictions WHERE outcome IN ('accepted','edited') AND suggestion != '' ORDER BY CASE WHEN project_id = ?1 THEN 0 ELSE 1 END, id DESC LIMIT 12"
+        };
+        let Ok(mut st) = c.prepare(sql) else { return vec![] };
+        let rows: Vec<String> = if project_id.is_empty() {
+            st.query_map([], |r| r.get::<_, String>(0)).ok().map(|it| it.flatten().collect()).unwrap_or_default()
+        } else {
+            st.query_map([project_id], |r| r.get::<_, String>(0)).ok().map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+        let mut out = vec![];
+        for s in rows {
+            let t = s.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
     }
 
     pub fn delete_thread(&self, id: &str) -> Res<()> {

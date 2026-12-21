@@ -259,22 +259,29 @@ fn pick_dream_seat(eng: &Engine) -> Option<(crate::seats::Seat, String)> {
     Some((chosen, model))
 }
 
-fn thread_digest(store: &Store, thread_id: &str) -> String {
+pub fn thread_digest(store: &Store, thread_id: &str) -> String {
     let events = store.events_after(thread_id, 0);
     let mut lines: Vec<String> = vec![];
+    let mut first_assistant = String::new();
     let mut last_assistant = String::new();
     for ev in &events {
         match ev.kind.as_str() {
             "user" => {
                 if let Some(t) = ev.data.get("text").and_then(|x| x.as_str()) {
                     if !ev.data.get("handoff").and_then(|x| x.as_bool()).unwrap_or(false) {
-                        lines.push(format!("User: {}", truncate(t.trim(), 260)));
+                        lines.push(format!("User: {}", truncate(t.trim(), 340)));
                     }
                 }
             }
             "text" => {
                 if let Some(t) = ev.data.get("text").and_then(|x| x.as_str()) {
-                    last_assistant = t.trim().to_string();
+                    let clean = t.trim();
+                    if !clean.is_empty() {
+                        if first_assistant.is_empty() {
+                            first_assistant = clean.to_string();
+                        }
+                        last_assistant = clean.to_string();
+                    }
                 }
             }
             "error" => {
@@ -285,13 +292,24 @@ fn thread_digest(store: &Store, thread_id: &str) -> String {
             _ => {}
         }
     }
-    if lines.len() > 6 {
-        lines = lines.split_off(lines.len() - 6);
+    let mut out: Vec<String> = vec![];
+    if lines.len() > 7 {
+        // Always keep opening user goal + initial plan/answers so Dreaming never loses foundational specs!
+        out.extend(lines[..2].iter().cloned());
+        if !first_assistant.is_empty() {
+            out.push(format!("Initial plan/reply: {}", truncate(&first_assistant, 380)));
+        }
+        out.push("...(middle turns condensed)...".into());
+        out.extend(lines[lines.len() - 5..].iter().cloned());
+    } else {
+        out.extend(lines);
     }
-    if !last_assistant.is_empty() {
-        lines.push(format!("Final answer: {}", truncate(&last_assistant, 480)));
+    if !last_assistant.is_empty() && last_assistant != first_assistant {
+        out.push(format!("Latest answer: {}", truncate(&last_assistant, 520)));
+    } else if !first_assistant.is_empty() && out.iter().all(|l| !l.starts_with("Initial plan")) {
+        out.push(format!("Assistant answer: {}", truncate(&first_assistant, 520)));
     }
-    truncate(&lines.join("\n"), 1800)
+    truncate(&out.join("\n"), 2600)
 }
 
 fn build_dream_prompt(
@@ -364,10 +382,10 @@ fn build_dream_prompt(
 
     p.push_str(
         "## Rules\n\
-         1. Only CREATE a memory if it is genuinely reusable across future sessions: architecture invariants, non-obvious gotchas, build/test quirks, or key decisions (NEVER ephemeral progress, NEVER secrets/tokens).\n\
+         1. CREATE a memory for every genuinely durable fact worth preserving across future turns, model switches, or sessions: locked-in tech stacks/frameworks (e.g. Three.js vs OpenSCAD), concrete user-answered specs/constraints (dimensions, hardware, budget/free-vs-paid, preferences), already-built artifacts/paths, architecture invariants, non-obvious gotchas, build/test quirks, or rejected approaches (NEVER ephemeral progress, NEVER secrets/tokens).\n\
          2. MERGE overlapping or redundant active memories into one crisp canonical note.\n\
          3. For STALE memories: if recent commits clearly invalidate them or anchored files were deleted, ARCHIVE or UPDATE them; if still valid, VERIFY them.\n\
-         4. Keep each memory concise (1–3 sentences, 1 fact per note). Max 6 creates.\n\
+         4. Keep each memory concise (1–3 concrete sentences, 1 topic per note). Max 6 creates. Use `kind: \"invariant\"` + `pinned: true` for locked-in workspace stack choices and fixed project specs.\n\
          5. Output strict JSON with this exact schema:\n\
          {\n\
            \"summary\": \"1-2 sentence overview of what was consolidated\",\n\
@@ -462,7 +480,7 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
         .into_iter()
         .filter(|m| m.scope == scope)
         .collect();
-    let unreflected = eng.store.list_unreflected_threads(if scope == "global" { None } else { Some(scope) }, 2, 6);
+    let unreflected = eng.store.list_unreflected_threads(Some(scope), 2, 6);
     let threads_scanned = unreflected.len() as i64;
 
     if unreflected.is_empty() && h.stale_count == 0 && active_memories.len() <= 3 && h.merged_count == 0 && h.expired_count == 0 {
@@ -579,10 +597,18 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
             if title.len() < 3 || body.len() < 10 || looks_like_secret(title) || looks_like_secret(body) {
                 continue;
             }
-            let kind = normalize_memory_kind(item.get("kind").and_then(|v| v.as_str()).unwrap_or("decision")).to_string();
+            let mut kind = normalize_memory_kind(item.get("kind").and_then(|v| v.as_str()).unwrap_or("decision")).to_string();
             let files = normalize_csv_paths(item.get("files").and_then(|v| v.as_str()).unwrap_or(""));
             let tags = item.get("tags").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            let pinned = item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) || kind == "invariant";
+            let mut pinned = item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) || kind == "invariant";
+            if scope == "global" {
+                // Keep unscoped `No workspace` memories searchable via FTS + file anchors without
+                // auto-pinning them into unrelated registered projects.
+                pinned = false;
+                if kind == "invariant" {
+                    kind = "decision".into();
+                }
+            }
             let reason = item.get("reason").and_then(|v| v.as_str()).unwrap_or("Distilled during reflection");
             if let Ok((mem, was_merged)) = upsert_dedup(
                 &eng.store,
@@ -792,8 +818,27 @@ fn execute_dream_inner(eng: &Arc<Engine>, scope: &str, trigger: &str, hygiene_on
     )
 }
 
+/// Decide whether a scope (registered project or `"global"` `No workspace` chats) has enough
+/// quiet, unreflected activity or stale memories to run an idle Auto-Dream pass.
+pub fn should_auto_dream_scope(unreflected: &[crate::store::Thread], stale_cnt: usize, now: i64) -> bool {
+    const QUIET_MS: i64 = 3 * 60 * 1000; // Wait 3 min after last turn so we don't fire mid-chat.
+    if stale_cnt >= 2 {
+        return true;
+    }
+    if unreflected.is_empty() {
+        return false;
+    }
+    let newest_ts = unreflected.iter().map(|t| t.updated_at).max().unwrap_or(0);
+    if newest_ts > 0 && now.saturating_sub(newest_ts) < QUIET_MS {
+        return false;
+    }
+    // Fire after a single substantive session (4+ turns) OR 2+ shorter unreflected threads.
+    unreflected.iter().any(|t| t.turns >= 4) || unreflected.len() >= 2
+}
+
 /// Idle Auto-Dream tick (called from Keystone's 30s background scheduler).
-/// Only runs when agents are completely idle, cooldown elapsed, and meaningful new activity accumulated.
+/// Runs when agents are completely idle, cooldown elapsed, and either a substantive thread (4+ turns),
+/// 2+ shorter threads, or stale memories accumulated — covering BOTH projects and `No workspace` chats.
 pub fn maybe_auto_dream(eng: &Arc<Engine>) {
     if !eng.setting_bool("memory.dream_auto", true) {
         return;
@@ -801,7 +846,7 @@ pub fn maybe_auto_dream(eng: &Arc<Engine>) {
     if eng.dream.is_running() || !eng.hub.running_ids().is_empty() {
         return;
     }
-    let cooldown_hours = eng.setting_i64("memory.dream_cooldown_hours", 6).clamp(1, 168);
+    let cooldown_hours = eng.setting_i64("memory.dream_cooldown_hours", 1).clamp(1, 168);
     let cooldown_ms = cooldown_hours * 3_600_000;
     let now = now_ms();
 
@@ -815,7 +860,7 @@ pub fn maybe_auto_dream(eng: &Arc<Engine>) {
         if last_ts > 0 && now - last_ts < cooldown_ms {
             continue;
         }
-        let unreflected = eng.store.list_unreflected_threads(Some(&p.id), 2, 4);
+        let unreflected = eng.store.list_unreflected_threads(Some(&p.id), 2, 6);
         let active = eng
             .store
             .list_memories_filtered(Some(&p.id), false)
@@ -827,9 +872,23 @@ pub fn maybe_auto_dream(eng: &Arc<Engine>) {
             .filter(|m| matches!(evaluate_freshness(m, Some(&p.path)).state.as_str(), "stale" | "missing_files"))
             .count();
 
-        if unreflected.len() >= 3 || stale_cnt >= 2 {
+        if should_auto_dream_scope(&unreflected, stale_cnt, now) {
             let _ = start_dream_async(eng, p.id.clone(), "auto_idle".into(), false);
-            return; // At most one project dream per idle cycle.
+            return; // At most one scope dream per idle cycle.
+        }
+    }
+
+    // Also reflect `No workspace` ("global") threads so standalone chats build memory automatically too!
+    let last_global = eng
+        .store
+        .list_reflections(Some("global"), 1)
+        .first()
+        .map(|r| r.started_at)
+        .unwrap_or(0);
+    if last_global == 0 || now - last_global >= cooldown_ms {
+        let unreflected_global = eng.store.list_unreflected_threads(Some("global"), 2, 6);
+        if should_auto_dream_scope(&unreflected_global, 0, now) {
+            let _ = start_dream_async(eng, "global".into(), "auto_idle".into(), false);
         }
     }
 }
@@ -892,5 +951,64 @@ mod tests {
         let fenced = "Here is the result:\n```json\n{\"summary\":\"ok\",\"create\":[]}\n```";
         let v = extract_json_object(fenced).unwrap();
         assert_eq!(v["summary"], "ok");
+    }
+
+    #[test]
+    fn auto_dream_triggers_on_single_substantive_thread_and_global_scope() {
+        let s = Store::open_memory().unwrap();
+        let now = now_ms();
+
+        // Create one project thread and one "No workspace" (project_id == "") thread.
+        let mut t_proj = s.create_thread("p_cards", "claude", "auto", "edit", "", "", "Workspace build").unwrap();
+        t_proj.turns = 5;
+        t_proj.updated_at = now - 5 * 60 * 1000;
+        s.save_thread(&t_proj).unwrap();
+
+        let mut t_global = s.create_thread("", "codex", "auto", "edit", "", "", "Standalone card dispenser").unwrap();
+        t_global.turns = 4;
+        t_global.updated_at = now - 5 * 60 * 1000;
+        s.save_thread(&t_global).unwrap();
+
+        // Global unreflected query must ONLY return No-workspace threads (never leak project threads).
+        let g_unref = s.list_unreflected_threads(Some("global"), 2, 6);
+        assert_eq!(g_unref.len(), 1);
+        assert_eq!(g_unref[0].id, t_global.id);
+        assert!(should_auto_dream_scope(&g_unref, 0, now));
+
+        // Project unreflected query triggers on a single 4+ turn idle thread.
+        let p_unref = s.list_unreflected_threads(Some("p_cards"), 2, 6);
+        assert_eq!(p_unref.len(), 1);
+        assert!(should_auto_dream_scope(&p_unref, 0, now));
+
+        // Active thread updated 10s ago waits for the quiet window before auto-dreaming.
+        let mut t_active = t_global.clone();
+        t_active.updated_at = now - 10_000;
+        assert!(!should_auto_dream_scope(&[t_active], 0, now));
+
+        // Thread digest preserves BOTH opening goal/specs AND latest turns on long threads.
+        for i in 1..=9 {
+            let txt = if i == 1 {
+                "Use Three.js (not OpenSCAD), Bambu P1S 256x256mm bed, 63x88mm cards, free home version."
+            } else {
+                "Tweaking roller gear clearance."
+            };
+            s.insert_event(
+                &t_global.id,
+                &crate::store::Event { seq: i * 2 - 1, ts: i, kind: "user".into(), data: json!({ "text": txt }) },
+            );
+            s.insert_event(
+                &t_global.id,
+                &crate::store::Event {
+                    seq: i * 2,
+                    ts: i,
+                    kind: "text".into(),
+                    data: json!({ "text": if i == 1 { "Locked in Vite + Three.js architecture." } else { "Updated gear mesh." } }),
+                },
+            );
+        }
+        let digest = thread_digest(&s, &t_global.id);
+        assert!(digest.contains("256x256mm"), "digest must preserve opening specs:\n{}", digest);
+        assert!(digest.contains("Three.js"), "digest must preserve opening stack:\n{}", digest);
+        assert!(digest.contains("Updated gear mesh"), "digest must preserve latest answer:\n{}", digest);
     }
 }

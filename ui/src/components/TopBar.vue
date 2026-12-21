@@ -226,7 +226,7 @@ function contextMenu(e: MouseEvent) {
     openMenu(e.currentTarget as HTMLElement, [
       { heading: t.title || 'Current thread' },
       { label: 'Rename thread', icon: 'edit', kbd: 'F2', run: () => act('thread:rename') },
-      { label: 'Hand off to fresh thread', icon: 'handoff', disabled: t.turns === 0 || t.running, run: () => act('thread:handoff') },
+      { label: 'Compact context', icon: 'collapse', disabled: t.turns === 0 || t.running, run: () => act('thread:compact') },
       { label: 'Copy title', icon: 'copy', run: () => copyText(t.title || 'New thread') },
       t.cli_session ? { label: 'Copy CLI session id', icon: 'terminal', run: () => copyText(t.cli_session, 'Session id copied') } : null,
       { sep: true },
@@ -245,7 +245,7 @@ function moreMenu(e: MouseEvent) {
     contextItems.push(
       { label: 'New thread', icon: 'new-thread', kbd: kbd('alt+n'), run: () => act('thread:new') },
       t ? { label: 'Rename thread', icon: 'edit', kbd: 'F2', run: () => act('thread:rename') } : null,
-      t ? { label: 'Hand off thread', icon: 'handoff', disabled: t.turns === 0 || t.running, run: () => act('thread:handoff') } : null,
+      t ? { label: 'Compact context', icon: 'collapse', disabled: t.turns === 0 || t.running, run: () => act('thread:compact') } : null,
     )
   } else if (state.view === 'code' && project.value) {
     contextItems.push({ label: 'Go to file', icon: 'search', kbd: kbd('mod+p'), run: () => act('code:quick-open') })

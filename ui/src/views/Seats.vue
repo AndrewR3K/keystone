@@ -37,7 +37,7 @@ import {
 } from '../store'
 import { hasWindowControls, hideToTray, quitApp } from '../window'
 import { toast, openMenu, copyText, confirm, act, onAct, theme, setTheme, overlays, kbd, setBrowserDock, type Theme } from '../ui'
-import { TIER_LABEL } from '../format'
+import { TIER_LABEL, tokens } from '../format'
 import { limitGroupFor, resetText, limitsAge } from '../limits'
 import {
   voiceState,
@@ -360,9 +360,19 @@ async function saveBudget() {
   toast('Context budget saved', 'success', { duration: 1600 })
 }
 const lean = computed(() => settingBool('claude.lean', false))
+const autoCompact = computed(() => settingBool('budget.auto_compact', true))
+const toolsDefer = computed(() => settingBool('tools.defer', true))
 async function setLean(on: boolean) {
   await saveSettings({ 'claude.lean': on })
   toast(on ? 'Lean mode is on for new Claude Code turns' : 'Lean mode is off', 'success', { duration: 2200 })
+}
+async function setAutoCompact(on: boolean) {
+  await saveSettings({ 'budget.auto_compact': on })
+  toast(on ? 'Auto-compact enabled (compacts in place automatically)' : 'Auto-compact paused (use /compact anytime)', 'success', { duration: 2200 })
+}
+async function setToolsDefer(on: boolean) {
+  await saveSettings({ 'tools.defer': on })
+  toast(on ? 'Tool deferral enabled (lazy-loads specialized schemas on demand)' : 'Tool deferral off (all tool schemas loaded upfront)', 'success', { duration: 2200 })
 }
 
 // ---- image generation (shared across UI, MCP & all agent CLIs) ---------------------------
@@ -461,6 +471,162 @@ async function saveMediaLocal() {
 }
 onMounted(() => loadMediaStatus())
 
+// ---- Predicted Next Prompts (Codex-style inline ghost text) ------------------------------
+interface PredictStats {
+  total: number
+  shown: number
+  accepted: number
+  edited: number
+  dismissed: number
+  accept_rate: number
+  input_tokens: number
+  output_tokens: number
+  cost_usd: number
+  avg_latency_ms: number
+}
+interface PredictStatus {
+  enabled: boolean
+  provider: string
+  model: string
+  active_provider: string
+  active_model: string
+  available: {
+    gemini: boolean
+    openai: boolean
+    openrouter: boolean
+    ollama: string | null
+    cli: boolean
+    heuristic: boolean
+  }
+  stats: PredictStats
+}
+const predictStatus = ref<PredictStatus | null>(null)
+const predictModelDraft = ref('')
+const predictResetting = ref(false)
+const predictEnabled = computed(() => setting('predict.enabled', 'true') !== 'false')
+const predictProvider = computed(() => setting('predict.provider', 'auto') || 'auto')
+
+const predictProviderOptions = computed(() => {
+  const av = predictStatus.value?.available
+  return [
+    {
+      value: 'auto',
+      label: 'Auto (fastest & cheapest)',
+      hint: 'Direct ultra-fast API -> local Ollama ($0) -> light CLI ($0) -> 0-tok heuristics',
+    },
+    {
+      value: 'gemini',
+      label: 'Gemini Flash-Lite (direct API)',
+      hint: av?.gemini ? 'Ready · ~220 ms · ~$0.00008/call · 0 thinking tokens' : 'Add Gemini API key in Voice & live',
+    },
+    {
+      value: 'openai',
+      label: 'OpenAI Nano (direct API)',
+      hint: av?.openai ? 'Ready · ~260 ms · ~$0.00008/call' : 'Add OpenAI API key in Voice & live',
+    },
+    {
+      value: 'openrouter',
+      label: 'OpenRouter (direct API)',
+      hint: av?.openrouter ? 'Ready · Flash-Lite w/ reasoning disabled · ~$0.00008/call' : 'Add OpenRouter API key in Agents & seats',
+    },
+    {
+      value: 'ollama',
+      label: 'Local Ollama ($0)',
+      hint: av?.ollama ? `Ready · auto-picked ${av.ollama}` : 'Start Ollama & pull a fast <=9B model',
+    },
+    {
+      value: 'cli',
+      label: 'Subscription CLI (light seat)',
+      hint: av?.cli ? 'Ready · uses your signed-in CLI light model ($0 extra)' : 'Install & sign in to a CLI seat',
+    },
+    {
+      value: 'heuristic',
+      label: 'Local heuristics only (0 tokens)',
+      hint: 'Zero API calls · browser comments, context overflow & closing offers',
+    },
+  ]
+})
+
+const predictActiveLabel = computed(() => {
+  const st = predictStatus.value
+  if (!st) return 'Checking…'
+  if (!predictEnabled.value) return 'Off'
+  const names: Record<string, string> = {
+    gemini: 'Gemini API',
+    openai: 'OpenAI API',
+    openrouter: 'OpenRouter',
+    ollama: 'Ollama',
+    cli: 'Light CLI',
+    heuristic: 'Local 0-tok',
+  }
+  const p = names[st.active_provider] || st.active_provider
+  const m = st.active_model && st.active_model !== 'local-0tok' ? ` · ${st.active_model}` : ''
+  return `${p}${m}`
+})
+
+const predictAcceptLabel = computed(() => {
+  const s = predictStatus.value?.stats
+  if (!s || (!s.shown && !s.accepted && !s.edited && !s.dismissed)) return '—'
+  return `${Math.round(s.accept_rate * 100)}%`
+})
+
+const predictCostLabel = computed(() => {
+  const c = predictStatus.value?.stats?.cost_usd || 0
+  if (c <= 0) return '$0'
+  if (c < 0.0001) return '<$0.0001'
+  if (c < 0.01) return `$${c.toFixed(4)}`
+  return `$${c.toFixed(2)}`
+})
+
+async function loadPredictStatus() {
+  try {
+    const r: PredictStatus = await api.get('predict/status')
+    predictStatus.value = r
+    predictModelDraft.value = r.model || setting('predict.model', '')
+  } catch {
+    /* ignore */
+  }
+}
+
+async function setPredictEnabled(on: boolean) {
+  await saveSettings({ 'predict.enabled': on })
+  await loadPredictStatus()
+  toast(on ? 'Predicted next prompts enabled' : 'Predicted next prompts turned off', 'success', { duration: 1500 })
+}
+
+async function setPredictProvider(val: string) {
+  await saveSettings({ 'predict.provider': val })
+  await loadPredictStatus()
+  toast('Prediction backend updated', 'success', { duration: 1500 })
+}
+
+async function savePredictModel() {
+  const clean = predictModelDraft.value.trim()
+  if (clean === setting('predict.model', '')) return
+  await saveSettings({ 'predict.model': clean })
+  await loadPredictStatus()
+  toast(clean ? `Prediction model set to ${clean}` : 'Using default fastest prediction model', 'success', { duration: 1600 })
+}
+
+async function resetPredictStats() {
+  predictResetting.value = true
+  try {
+    const r = await api.post('predict/reset')
+    if (r?.status) predictStatus.value = r.status
+    else await loadPredictStatus()
+    toast('Prediction stats cleared', 'success', { duration: 1500 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not reset prediction stats', 'error')
+  } finally {
+    predictResetting.value = false
+  }
+}
+
+onMounted(() => void loadPredictStatus())
+watch(activeTab, (tab) => {
+  if (tab === 'models') void loadPredictStatus()
+})
+
 // ---- guardrails & default skills ---------------------------------------------------------
 interface GuardItem {
   id: string
@@ -499,6 +665,137 @@ const guardRules = computed(() => (guardData.value?.items || []).filter((x) => x
 const defaultSkills = computed(() => (guardData.value?.items || []).filter((x) => x.kind === 'skill'))
 const browserGuard = computed(() => guardRules.value.find((x) => x.id === 'inapp_browser' || x.key.includes('browser')))
 const computerGuard = computed(() => guardRules.value.find((x) => x.id === 'computer_use' || x.key === 'guard.computer_use'))
+const webGuard = computed(() => guardRules.value.find((x) => x.id === 'web_search' || x.key === 'guard.web_search'))
+
+// ---- Secure Web Search & Fetch (shared across all model seats) ---------------------------
+interface WebAuditEntry {
+  id: string
+  ts: number
+  kind: string
+  target: string
+  domain: string
+  provider: string
+  seat: string
+  ok: boolean
+  results: number
+  bytes: number
+  blocked_reason: string
+}
+interface WebStatus {
+  enabled: boolean
+  provider: string
+  active_provider: string
+  safe_search: string
+  https_only: boolean
+  require_approval_fetch: boolean
+  allowed_domains: string[]
+  blocked_domains: string[]
+  searxng_url: string
+  keys: Record<string, { configured: boolean; source: string }>
+  audit: WebAuditEntry[]
+}
+const webStatus = ref<WebStatus | null>(null)
+const webSaving = ref(false)
+const webTesting = ref(false)
+const webForm = reactive({
+  allowedDomains: '',
+  blockedDomains: '',
+  searxngUrl: '',
+  tavilyKey: '',
+  braveKey: '',
+  exaKey: '',
+  serperKey: '',
+})
+const WEB_PROVIDER_OPTS = [
+  { value: 'auto', label: 'Auto (best configured)', hint: 'Configured API -> SearXNG -> Built-in DuckDuckGo' },
+  { value: 'duckduckgo', label: 'Built-in DuckDuckGo (zero API key)', hint: 'Privacy-first keyless search + Wikipedia fallback' },
+  { value: 'tavily', label: 'Tavily Search API', hint: 'AI-optimized search snippets (needs API key)' },
+  { value: 'brave', label: 'Brave Search API', hint: 'Independent web index (needs API key)' },
+  { value: 'exa', label: 'Exa Search API', hint: 'Neural & semantic search (needs API key)' },
+  { value: 'serper', label: 'Serper (Google Search API)', hint: 'Google organic results (needs API key)' },
+  { value: 'searxng', label: 'Self-hosted SearXNG', hint: 'Private metasearch instance URL' },
+]
+const WEB_SAFE_SEARCH_OPTS = [
+  { value: 'strict', label: 'Strict', hint: 'Filter explicit results' },
+  { value: 'moderate', label: 'Moderate (Recommended)', hint: 'Balanced filtering' },
+  { value: 'off', label: 'Off', hint: 'Unfiltered results' },
+]
+const webProviderBadge = computed(() => {
+  const st = webStatus.value
+  if (!st) return 'Checking…'
+  if (!st.enabled) return 'Disabled'
+  const labels: Record<string, string> = {
+    duckduckgo: 'Ready · DuckDuckGo (keyless)',
+    tavily: 'Ready · Tavily',
+    brave: 'Ready · Brave Search',
+    exa: 'Ready · Exa',
+    serper: 'Ready · Serper',
+    searxng: 'Ready · SearXNG',
+  }
+  return labels[st.active_provider] || 'Ready'
+})
+async function loadWebStatus() {
+  try {
+    const r: WebStatus = await api.get('web/status')
+    webStatus.value = r
+    webForm.allowedDomains = (r.allowed_domains || []).join(', ')
+    webForm.blockedDomains = (r.blocked_domains || []).join(', ')
+    webForm.searxngUrl = r.searxng_url || ''
+  } catch {
+    /* ignore */
+  }
+}
+async function updateWebConfig(patch: Record<string, any>, msg = 'Web search setting saved') {
+  webSaving.value = true
+  try {
+    webStatus.value = await api.post('web/config', patch)
+    if (webStatus.value) {
+      webForm.allowedDomains = (webStatus.value.allowed_domains || []).join(', ')
+      webForm.blockedDomains = (webStatus.value.blocked_domains || []).join(', ')
+      webForm.searxngUrl = webStatus.value.searxng_url || ''
+    }
+    toast(msg, 'success', { duration: 1800 })
+  } catch (e: any) {
+    toast(e?.message || 'Could not save web search setting', 'error')
+  } finally {
+    webSaving.value = false
+  }
+}
+async function saveWebDomains() {
+  await updateWebConfig(
+    {
+      allowed_domains: webForm.allowedDomains,
+      blocked_domains: webForm.blockedDomains,
+    },
+    'Web domain security policy saved',
+  )
+}
+async function saveWebProviderKeys() {
+  const patch: Record<string, any> = { searxng_url: webForm.searxngUrl.trim() }
+  if (webForm.tavilyKey.trim()) patch.tavily_api_key = webForm.tavilyKey.trim()
+  if (webForm.braveKey.trim()) patch.brave_api_key = webForm.braveKey.trim()
+  if (webForm.exaKey.trim()) patch.exa_api_key = webForm.exaKey.trim()
+  if (webForm.serperKey.trim()) patch.serper_api_key = webForm.serperKey.trim()
+  await updateWebConfig(patch, 'Search provider credentials saved')
+  webForm.tavilyKey = ''
+  webForm.braveKey = ''
+  webForm.exaKey = ''
+  webForm.serperKey = ''
+}
+async function testWebSearch() {
+  webTesting.value = true
+  try {
+    const r = await api.post('web/search', { query: 'Rust programming language official site', max_results: 3, seat: 'settings-test' })
+    await loadWebStatus()
+    toast(`Found ${r.count ?? r.results?.length ?? 0} results via ${r.provider || 'web'}`, 'success')
+  } catch (e: any) {
+    await loadWebStatus()
+    toast(e?.message || 'Web search test failed', 'error')
+  } finally {
+    webTesting.value = false
+  }
+}
+onMounted(() => void loadWebStatus())
 
 // ---- OpenRouter configuration & live catalog browser -------------------------------------
 const orForm = reactive({
@@ -1706,15 +2003,35 @@ function openDockedBrowser() {
               <section class="s-group">
                 <div class="s-group-head">
                   <div>
-                    <h3>Context budget &amp; Claude Code</h3>
-                    <p class="small muted">Thresholds where the thread meter warns and recommends a handoff.</p>
+                    <h3>Context compaction &amp; Claude Code</h3>
+                    <p class="small muted">Controls seamless in-place context compaction (like Claude Code / Codex) without splitting threads.</p>
                   </div>
                 </div>
                 <div class="panel s-surface">
+                  <label class="s-row s-row-switch s-row-click">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Auto-compact context in place</span>
+                      <p class="small muted">Automatically summarizes and resets the context window inside the same thread once it passes the threshold below — zero popups or duplicate threads.</p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input class="switch" type="checkbox" role="switch" :checked="autoCompact" @change="setAutoCompact(($event.target as HTMLInputElement).checked)" />
+                    </div>
+                  </label>
+
+                  <label class="s-row s-row-switch s-row-click">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Defer specialized tool schemas (lazy tool loading)</span>
+                      <p class="small muted">Loads only core tools upfront and hydrates browser, desktop, web, image, and specialized MCP schemas on demand via <code>tool_search</code> — cutting 3k–6k prompt tokens per turn on OpenRouter, Ollama, Codex, and Copilot (Claude Code defers MCP natively).</p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input class="switch" type="checkbox" role="switch" :checked="toolsDefer" @change="setToolsDefer(($event.target as HTMLInputElement).checked)" />
+                    </div>
+                  </label>
+
                   <div class="s-row">
                     <div class="s-row-info">
-                      <label class="s-row-title" for="b-ctx">Context token warning</label>
-                      <p class="small muted">Every request resends prior thread context. Saved automatically when you leave the field.</p>
+                      <label class="s-row-title" for="b-ctx">Auto-compact threshold</label>
+                      <p class="small muted">Context token level that triggers automatic in-place compaction (and marks the orange wedge on the thread meter).</p>
                     </div>
                     <div class="s-row-ctrl">
                       <input
@@ -1733,8 +2050,8 @@ function openDockedBrowser() {
 
                   <div class="s-row">
                     <div class="s-row-info">
-                      <label class="s-row-title" for="b-turns">Turn count warning</label>
-                      <p class="small muted">Suggests handing off to a fresh summary thread after this many turns.</p>
+                      <label class="s-row-title" for="b-turns">Turn count hint</label>
+                      <p class="small muted">Highlights the Compact button after this many turns in a thread.</p>
                     </div>
                     <div class="s-row-ctrl">
                       <input
@@ -1760,6 +2077,103 @@ function openDockedBrowser() {
                       <input class="switch" type="checkbox" role="switch" :checked="lean" @change="setLean(($event.target as HTMLInputElement).checked)" />
                     </div>
                   </label>
+                </div>
+              </section>
+
+              <section class="s-group">
+                <div class="s-group-head">
+                  <div>
+                    <h3>Predicted next prompts</h3>
+                    <p class="small muted">
+                      Pre-warms your most likely follow-up on turn end as inline ghost text (<kbd>Tab</kbd> or <kbd>→</kbd> to accept, <kbd>Esc</kbd> to dismiss). Uses ~600 input tokens with zero thinking overhead and caches per turn.
+                    </p>
+                  </div>
+                  <div class="s-group-actions">
+                    <span class="chip" :class="predictEnabled ? 'good' : ''">{{ predictActiveLabel }}</span>
+                  </div>
+                </div>
+                <div class="panel s-surface">
+                  <label class="s-row s-row-switch s-row-click">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Inline ghost-text predictions</span>
+                      <p class="small muted">Shows a single high-confidence predicted prompt inside the chat composer, calibrated to your phrasing style and live git/browser context.</p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input
+                        class="switch"
+                        type="checkbox"
+                        role="switch"
+                        :checked="predictEnabled"
+                        @change="setPredictEnabled(($event.target as HTMLInputElement).checked)"
+                      />
+                    </div>
+                  </label>
+
+                  <div class="s-row">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Prediction backend</span>
+                      <p class="small muted">Auto picks the fastest ultra-cheap direct API first (~220 ms, &lt;$0.0001/call), then local Ollama ($0), then your signed-in CLI light seat ($0).</p>
+                    </div>
+                    <div class="s-row-ctrl s-picker-ctrl">
+                      <Picker
+                        :model-value="predictProvider"
+                        label="Prediction backend"
+                        heading="Predicted next prompt backend"
+                        :options="predictProviderOptions"
+                        style="width: 100%"
+                        @update:model-value="setPredictProvider"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="s-row">
+                    <div class="s-row-info">
+                      <label class="s-row-title" for="pred-model">Custom model override (optional)</label>
+                      <p class="small muted">Leave blank to use the fastest low-cost model for the active backend (e.g. <span class="mono">gemini-3.5-flash-lite</span>, <span class="mono">gpt-4.1-nano</span>, or a small local Ollama model).</p>
+                    </div>
+                    <div class="s-row-ctrl s-picker-ctrl">
+                      <input
+                        id="pred-model"
+                        v-model="predictModelDraft"
+                        class="field mono"
+                        style="width: 100%"
+                        placeholder="Default fastest model"
+                        @blur="savePredictModel"
+                        @keydown.enter="($event.target as HTMLInputElement).blur()"
+                      />
+                    </div>
+                  </div>
+
+                  <div v-if="predictStatus" class="s-row predict-stats-row">
+                    <div class="predict-metrics">
+                      <div class="pm-cell">
+                        <span class="pm-val num">{{ predictAcceptLabel }}</span>
+                        <span class="pm-lbl small faint">Accept rate</span>
+                      </div>
+                      <div class="pm-cell">
+                        <span class="pm-val num">{{ predictStatus.stats.avg_latency_ms ? predictStatus.stats.avg_latency_ms + ' ms' : '—' }}</span>
+                        <span class="pm-lbl small faint">Avg latency</span>
+                      </div>
+                      <div class="pm-cell">
+                        <span class="pm-val num">{{ tokens((predictStatus.stats.input_tokens || 0) + (predictStatus.stats.output_tokens || 0)) }}</span>
+                        <span class="pm-lbl small faint">Tokens ({{ predictStatus.stats.shown || 0 }} shown)</span>
+                      </div>
+                      <div class="pm-cell">
+                        <span class="pm-val num">{{ predictCostLabel }}</span>
+                        <span class="pm-lbl small faint">Est. cost</span>
+                      </div>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <button
+                        type="button"
+                        class="btn sm quiet"
+                        :disabled="predictResetting || !predictStatus.stats.total"
+                        @click="resetPredictStats"
+                      >
+                        Reset stats
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </section>
 
@@ -2703,6 +3117,224 @@ function openDockedBrowser() {
                         <span class="chip" :class="h.ok ? 'good' : 'warn'">{{ h.action }}</span>
                         <span class="truncate grow">{{ h.summary }}</span>
                         <span v-if="h.error" class="faint truncate">{{ h.error }}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="s-group">
+                <div class="s-group-head">
+                  <div>
+                    <h3>Secure web search &amp; page fetch</h3>
+                    <p class="small muted">
+                      Built-in SSRF-hardened, secret-leak-checked, prompt-injection-sanitized web search &amp; page reading shared across Claude, Codex, Gemini, Antigravity, Copilot, OpenRouter, and Ollama.
+                    </p>
+                  </div>
+                  <div class="s-group-actions">
+                    <span class="chip" :class="webStatus?.enabled ? 'good' : ''">{{ webProviderBadge }}</span>
+                    <button type="button" class="btn sm" :class="{ busy: webTesting }" :disabled="webTesting || !webStatus?.enabled" @click="testWebSearch">
+                      <span v-if="webTesting" class="spin sm"></span><Icon v-else name="search" :size="12" /> Test search
+                    </button>
+                  </div>
+                </div>
+
+                <div class="panel s-surface">
+                  <div v-if="webGuard" class="s-row s-row-switch">
+                    <div class="s-row-info">
+                      <div class="guard-title">
+                        <strong class="s-row-title">{{ webGuard.title }}</strong>
+                        <span class="chip good">{{ ENFORCE_LABEL[webGuard.enforcement] }}</span>
+                      </div>
+                      <p class="small muted">
+                        Blocks localhost, RFC1918 private LANs, cloud metadata (<span class="mono">169.254.169.254</span>), DNS rebinding on redirects, outbound API-key leaks, and hidden-DOM / invisible Unicode prompt injections.
+                      </p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input
+                        class="switch"
+                        type="checkbox"
+                        role="switch"
+                        :aria-label="webGuard.title"
+                        :checked="webGuard.effective"
+                        @change="setGuardrail(webGuard, ($event.target as HTMLInputElement).checked).then(loadWebStatus)"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="s-row">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Search backend</span>
+                      <p class="small muted">Works out of the box with zero API keys via DuckDuckGo, or automatically upgrades to Tavily, Brave, Exa, Serper, or your own SearXNG server.</p>
+                    </div>
+                    <div class="s-row-ctrl s-picker-ctrl">
+                      <Picker
+                        :model-value="webStatus?.provider || 'auto'"
+                        label="Search provider"
+                        heading="Web search backend"
+                        :options="WEB_PROVIDER_OPTS"
+                        style="width: 100%"
+                        @update:model-value="updateWebConfig({ provider: $event })"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="s-row">
+                    <div class="s-row-info">
+                      <span class="s-row-title">Safe search filter</span>
+                      <p class="small muted">Applied to built-in DuckDuckGo, Brave, and SearXNG queries.</p>
+                    </div>
+                    <div class="s-row-ctrl s-picker-ctrl">
+                      <Picker
+                        :model-value="webStatus?.safe_search || 'moderate'"
+                        label="Safe search"
+                        heading="Safe search level"
+                        :options="WEB_SAFE_SEARCH_OPTS"
+                        style="width: 100%"
+                        @update:model-value="updateWebConfig({ safe_search: $event })"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="s-row s-row-switch">
+                    <div class="s-row-info">
+                      <strong class="s-row-title">Require HTTPS (block cleartext HTTP)</strong>
+                      <p class="small muted">Recommended. Refuses unencrypted <span class="mono">http://</span> page fetches and redirect downgrades.</p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input
+                        class="switch"
+                        type="checkbox"
+                        role="switch"
+                        aria-label="Require HTTPS"
+                        :checked="webStatus?.https_only ?? true"
+                        @change="updateWebConfig({ https_only: ($event.target as HTMLInputElement).checked })"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="s-row s-row-switch">
+                    <div class="s-row-info">
+                      <strong class="s-row-title">Ask for approval before fetching external URLs</strong>
+                      <p class="small muted">When enabled, <span class="mono">web_fetch</span> / <span class="mono">WebFetch</span> pauses for an interactive Approval Card in Request Review and Auto modes.</p>
+                    </div>
+                    <div class="s-row-ctrl">
+                      <input
+                        class="switch"
+                        type="checkbox"
+                        role="switch"
+                        aria-label="Ask for approval before fetching external URLs"
+                        :checked="webStatus?.require_approval_fetch ?? false"
+                        @change="updateWebConfig({ require_approval_fetch: ($event.target as HTMLInputElement).checked })"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="s-row s-row-stack">
+                    <div class="v-grid">
+                      <div>
+                        <label class="lbl" for="web-allow-domains">Allowed domains (optional allowlist)</label>
+                        <input
+                          id="web-allow-domains"
+                          v-model="webForm.allowedDomains"
+                          class="field wide mono"
+                          placeholder="Leave blank for any public domain (e.g. docs.rs, mdn.mozilla.org)"
+                          @keydown.enter="saveWebDomains"
+                        />
+                      </div>
+                      <div>
+                        <label class="lbl" for="web-block-domains">Blocked domains (always denied)</label>
+                        <input
+                          id="web-block-domains"
+                          v-model="webForm.blockedDomains"
+                          class="field wide mono"
+                          placeholder="e.g. pastebin.com, internal.example.com"
+                          @keydown.enter="saveWebDomains"
+                        />
+                      </div>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 8px; margin-top: 8px">
+                      <button type="button" class="btn sm primary" :disabled="webSaving" @click="saveWebDomains">Save domain policy</button>
+                      <span class="small faint">Comma-separated domains. Subdomains inherit automatically; blocked list always overrides allowlist.</span>
+                    </div>
+                  </div>
+
+                  <div class="s-row s-row-stack">
+                    <details class="v-local">
+                      <summary class="small muted">
+                        <Icon name="chevron" :size="13" class="twist v-adv-chev" />
+                        <span>Optional: Pro search API keys (Tavily, Brave, Exa, Serper) &amp; self-hosted SearXNG</span>
+                        <span v-if="webStatus?.keys?.tavily?.configured" class="chip good">Tavily</span>
+                        <span v-if="webStatus?.keys?.brave?.configured" class="chip good">Brave</span>
+                        <span v-if="webStatus?.keys?.exa?.configured" class="chip good">Exa</span>
+                        <span v-if="webStatus?.keys?.serper?.configured" class="chip good">Serper</span>
+                        <span v-if="webStatus?.searxng_url" class="chip good">SearXNG</span>
+                      </summary>
+                      <div class="v-local-body">
+                        <div class="v-grid">
+                          <div>
+                            <label class="lbl" for="web-tavily-key">
+                              Tavily API key
+                              <span v-if="webStatus?.keys?.tavily?.configured" class="chip good" style="margin-left: 6px">{{ webStatus.keys.tavily.source }}</span>
+                            </label>
+                            <div style="display: flex; gap: 6px">
+                              <input id="web-tavily-key" v-model="webForm.tavilyKey" type="password" class="field wide mono" placeholder="tvly-..." />
+                              <button v-if="webStatus?.keys?.tavily?.source === 'saved'" type="button" class="btn sm quiet" @click="updateWebConfig({ tavily_api_key: '' }, 'Tavily key removed')">Clear</button>
+                            </div>
+                          </div>
+                          <div>
+                            <label class="lbl" for="web-brave-key">
+                              Brave Search API key
+                              <span v-if="webStatus?.keys?.brave?.configured" class="chip good" style="margin-left: 6px">{{ webStatus.keys.brave.source }}</span>
+                            </label>
+                            <div style="display: flex; gap: 6px">
+                              <input id="web-brave-key" v-model="webForm.braveKey" type="password" class="field wide mono" placeholder="BSA..." />
+                              <button v-if="webStatus?.keys?.brave?.source === 'saved'" type="button" class="btn sm quiet" @click="updateWebConfig({ brave_api_key: '' }, 'Brave key removed')">Clear</button>
+                            </div>
+                          </div>
+                          <div>
+                            <label class="lbl" for="web-exa-key">
+                              Exa API key
+                              <span v-if="webStatus?.keys?.exa?.configured" class="chip good" style="margin-left: 6px">{{ webStatus.keys.exa.source }}</span>
+                            </label>
+                            <div style="display: flex; gap: 6px">
+                              <input id="web-exa-key" v-model="webForm.exaKey" type="password" class="field wide mono" placeholder="exa-..." />
+                              <button v-if="webStatus?.keys?.exa?.source === 'saved'" type="button" class="btn sm quiet" @click="updateWebConfig({ exa_api_key: '' }, 'Exa key removed')">Clear</button>
+                            </div>
+                          </div>
+                          <div>
+                            <label class="lbl" for="web-serper-key">
+                              Serper API key
+                              <span v-if="webStatus?.keys?.serper?.configured" class="chip good" style="margin-left: 6px">{{ webStatus.keys.serper.source }}</span>
+                            </label>
+                            <div style="display: flex; gap: 6px">
+                              <input id="web-serper-key" v-model="webForm.serperKey" type="password" class="field wide mono" placeholder="serper key..." />
+                              <button v-if="webStatus?.keys?.serper?.source === 'saved'" type="button" class="btn sm quiet" @click="updateWebConfig({ serper_api_key: '' }, 'Serper key removed')">Clear</button>
+                            </div>
+                          </div>
+                        </div>
+                        <div style="margin-top: 8px">
+                          <label class="lbl" for="web-searxng-url">Self-hosted SearXNG base URL</label>
+                          <input id="web-searxng-url" v-model="webForm.searxngUrl" class="field wide mono" placeholder="https://search.example.com" />
+                        </div>
+                        <div style="display: flex; align-items: center; gap: 8px; margin-top: 8px">
+                          <button type="button" class="btn sm primary" :disabled="webSaving" @click="saveWebProviderKeys">Save search providers</button>
+                          <span class="small faint">Keys stay encrypted/private in Keystone's local SQLite store and are never sent to agent models.</span>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+
+                  <div v-if="webStatus?.audit?.length" class="s-row s-row-stack">
+                    <span class="lbl">Recent web searches &amp; fetches</span>
+                    <div class="cu-log">
+                      <div v-for="entry in webStatus.audit.slice(0, 8)" :key="entry.id" class="cu-log-row small">
+                        <span class="chip" :class="entry.ok ? 'good' : 'warn'">{{ entry.kind }}</span>
+                        <span class="chip">{{ entry.seat }}</span>
+                        <span class="truncate grow mono">{{ entry.target }}</span>
+                        <span v-if="entry.blocked_reason" class="faint truncate">{{ entry.blocked_reason }}</span>
+                        <span v-else-if="entry.kind === 'search'" class="faint">{{ entry.results }} hits · {{ entry.provider }}</span>
+                        <span v-else class="faint">{{ Math.round(entry.bytes / 1024) }} KB</span>
                       </div>
                     </div>
                   </div>
@@ -4427,6 +5059,45 @@ function openDockedBrowser() {
 
 .turning {
   animation: seats-spin 0.8s linear infinite;
+}
+
+.predict-stats-row {
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.predict-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(92px, 1fr));
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .predict-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.pm-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm, 6px);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.pm-val {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.2;
+}
+.pm-lbl {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @keyframes seats-spin {

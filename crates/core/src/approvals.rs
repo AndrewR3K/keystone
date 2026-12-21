@@ -370,6 +370,9 @@ fn classify_segment(seg: &str) -> Risk {
         }
         return Risk::Moderate;
     }
+    if bin == "keystone" && sub == "web" && matches!(sub2.as_str(), "search" | "fetch") {
+        return Risk::SafeRead;
+    }
     if matches!(
         bin.as_str(),
         "vite" | "tsc" | "vue-tsc" | "vitest" | "jest" | "mocha" | "pytest" | "mypy" | "ruff"
@@ -515,8 +518,34 @@ pub fn is_read_only_tool(tool_name: &str) -> bool {
         tool_name.to_ascii_lowercase().as_str(),
         "read" | "read_file" | "read_many_files" | "glob" | "grep" | "grep_search" | "list_files"
             | "ls" | "find_by_name" | "view_file" | "view_file_outline" | "view_code_item"
-            | "memory_search" | "memory_verify" | "websearch" | "web_search"
-            | "todoread" | "tasklist" | "taskget" | "toolsearch"
+            | "memory_search" | "memory_verify" | "websearch" | "web_search" | "mcp__keystone__web_search"
+            | "google_web_search" | "todoread" | "tasklist" | "taskget" | "toolsearch"
+            | "tool_search" | "mcp__keystone__tool_search"
+    )
+}
+
+pub fn is_keystone_memory_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "memory_search"
+            | "memory_list"
+            | "memory_save"
+            | "memory_update"
+            | "memory_verify"
+            | "memory_delete"
+            | "mcp__keystone__memory_search"
+            | "mcp__keystone__memory_list"
+            | "mcp__keystone__memory_save"
+            | "mcp__keystone__memory_update"
+            | "mcp__keystone__memory_verify"
+            | "mcp__keystone__memory_delete"
+    )
+}
+
+pub fn is_web_fetch_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "webfetch" | "web_fetch" | "mcp__keystone__web_fetch"
     )
 }
 
@@ -636,6 +665,25 @@ impl ApprovalHub {
         // Read-only tools are always allowed (unless escalated).
         if !is_escalated && kind == "tool" && is_read_only_tool(tool_name) {
             return Verdict::Allow("read_only_tool");
+        }
+
+        // Secure web_fetch: read-only once SSRF/DNS/domain/secret checks pass, unless the user
+        // opted into per-fetch approval in Settings -> Web Search.
+        if !is_escalated && kind == "tool" && is_web_fetch_tool(tool_name) {
+            let require_appr = store
+                .get_setting("web.require_approval_fetch")
+                .map(|v| matches!(v.as_str(), "true" | "1" | "yes"))
+                .unwrap_or(false);
+            if mode == "turbo" || !require_appr {
+                return Verdict::Allow("safe_web_fetch");
+            }
+            return Verdict::Ask("Web security settings require your approval before fetching external URLs.".into());
+        }
+
+        // Keystone's local SQLite memory tools are secret-checked, non-destructive (soft-archived on delete),
+        // and safe across Plan, Request Review, Auto, and Turbo modes so agents can proactively save context.
+        if kind == "tool" && is_keystone_memory_tool(tool_name) {
+            return Verdict::Allow("keystone_memory");
         }
 
         // Plan mode blocks mutations and shell execution (except pure read commands).
@@ -1117,6 +1165,13 @@ mod tests {
 
         // Turbo allows everything
         assert!(matches!(hub.evaluate(&store, "t1", "p1", "turbo", "command", "Bash", "npm install axios", false), Verdict::Allow(_)));
+
+        // Keystone local memory tools run frictionlessly across Plan, Request Review, Auto, and Turbo
+        for mode in ["plan", "review", "auto", "turbo"] {
+            assert!(matches!(hub.evaluate(&store, "t1", "p1", mode, "tool", "memory_save", "", false), Verdict::Allow(_)));
+            assert!(matches!(hub.evaluate(&store, "t1", "p1", mode, "tool", "mcp__keystone__memory_save", "", false), Verdict::Allow(_)));
+            assert!(matches!(hub.evaluate(&store, "t1", "p1", mode, "tool", "memory_update", "", false), Verdict::Allow(_)));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -155,7 +155,25 @@ pub fn extract_file_paths(text: &str) -> Vec<String> {
             .and_then(|f| f.rsplit_once('.'))
             .map(|(stem, ext)| !stem.is_empty() && (1..=10).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()))
             .unwrap_or(false);
-        if has_ext && (s.contains('/') || s.ends_with(".rs") || s.ends_with(".ts") || s.ends_with(".vue") || s.ends_with(".js") || s.ends_with(".py") || s.ends_with(".json") || s.ends_with(".toml") || s.ends_with(".md")) {
+        if has_ext
+            && (s.contains('/')
+                || s.ends_with(".rs")
+                || s.ends_with(".ts")
+                || s.ends_with(".tsx")
+                || s.ends_with(".jsx")
+                || s.ends_with(".vue")
+                || s.ends_with(".js")
+                || s.ends_with(".html")
+                || s.ends_with(".css")
+                || s.ends_with(".py")
+                || s.ends_with(".scad")
+                || s.ends_with(".stl")
+                || s.ends_with(".json")
+                || s.ends_with(".toml")
+                || s.ends_with(".yaml")
+                || s.ends_with(".yml")
+                || s.ends_with(".md"))
+        {
             if !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
                 out.push(s);
             }
@@ -321,7 +339,7 @@ pub fn evaluate_thread_staleness(store: &Store, thread: &Thread, project_path: O
         reasons.push(format!("Context window is heavily loaded ({}k / {}k tokens, {} turns)", thread.ctx_tokens / 1000, window / 1000, thread.turns));
     } else if thread.ctx_tokens > soft || thread.turns > soft_turns {
         severity = severity.max(1);
-        reasons.push(format!("Context past handoff mark ({}k tokens, {} turns)", thread.ctx_tokens / 1000, thread.turns));
+        reasons.push(format!("Context past compact threshold ({}k tokens, {} turns)", thread.ctx_tokens / 1000, thread.turns));
     }
 
     // 2) Git branch switch & commit/file drift
@@ -678,7 +696,7 @@ pub fn split_handoff_memories(raw: &str, scope: &str, git_sha: &str, source_thre
 
     let mut out: Vec<MemoryInput> = vec![];
     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(json_clean) {
-        for item in arr.into_iter().take(5) {
+        for item in arr.into_iter().take(8) {
             let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             if title.len() < 3 || body.len() < 10 || looks_like_secret(&body) || looks_like_secret(&title) {

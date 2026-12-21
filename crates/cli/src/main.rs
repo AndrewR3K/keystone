@@ -11,7 +11,7 @@
 //!   keystone mcp                         MCP server on stdio (memory + sliced reads)
 
 use keystone_core::util::{fmt_tokens, which};
-use keystone_core::{audit, browser, computer, design_system, filter, guardrails, lighthouse, mcp, media, optimizer, outline, server, updater, Engine};
+use keystone_core::{audit, browser, computer, design_system, filter, git, guardrails, lighthouse, mcp, media, memory, optimizer, outline, server, store, updater, web, Engine};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -32,11 +32,13 @@ fn usage() -> ! {
          keystone hook pre-tool|post-edit     Native guardrail and auto-format hook handler\n  \
          keystone design [scan|show]          Learn or inspect the project's editable Style System (DESIGN.md)\n  \
          keystone browser <subcmd>            Control Keystone's in-app browser (open, tabs, read, eval, comments, lighthouse, close)\n  \
+         keystone web <search|fetch|status>   SSRF-hardened web search & safe page reader for all agents\n  \
+         keystone memory <save|search|list>   Persist or query Keystone Memory from any CLI agent\n  \
          keystone desktop <subcmd>            Native Computer Use (screenshot, inspect, click-element, mouse, type, key, windows, launch, clipboard, wait)\n  \
          keystone image <subcmd>              Generate or edit images via CLI/API models (generate, status)\n  \
          keystone update [check|download|apply|config]  Check, download, or apply live updates from GitHub Releases\n  \
          keystone seats                       List detected agent CLIs\n  \
-         keystone mcp                         MCP server on stdio",
+         keystone mcp [--deferred]            MCP server on stdio (--deferred loads specialized tools lazily via tool_search)",
         keystone_core::VERSION,
         DEFAULT_PORT
     );
@@ -984,6 +986,176 @@ fn cmd_design(args: &[String]) {
     }
 }
 
+fn cmd_web(args: &[String]) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let eng = engine();
+    let res = match sub {
+        "status" => Ok(web::status(&eng, None)),
+        "search" => {
+            let mut query_parts = vec![];
+            let mut domains = vec![];
+            let mut max_results: Option<u64> = None;
+            let mut freshness: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--domain" | "--domains" | "-d" => {
+                        if let Some(v) = rest.get(i + 1) {
+                            domains.extend(web::parse_domain_list(v));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--max" | "--max-results" | "-n" => {
+                        if let Some(v) = rest.get(i + 1).and_then(|x| x.parse::<u64>().ok()) {
+                            max_results = Some(v);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--freshness" | "-f" => {
+                        if let Some(v) = rest.get(i + 1) {
+                            freshness = Some(v.clone());
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    a if !a.starts_with("--") => query_parts.push(a.to_string()),
+                    _ => {}
+                }
+                i += 1;
+            }
+            let query = query_parts.join(" ");
+            if query.trim().is_empty() {
+                eprintln!("Usage: keystone web search \"<query>\" [--domain example.com] [--max 6] [--freshness day|week|month|year]");
+                std::process::exit(2);
+            }
+            let mut payload = serde_json::json!({
+                "query": query,
+                "domains": domains,
+                "seat": "cli",
+            });
+            if let Some(n) = max_results {
+                payload["max_results"] = serde_json::json!(n);
+            }
+            if let Some(f) = freshness {
+                payload["freshness"] = serde_json::json!(f);
+            }
+            web::call_remote_or_local(&eng, "search", payload)
+        }
+        "fetch" => {
+            let Some(url) = rest.iter().find(|a| !a.starts_with("--")).cloned() else {
+                eprintln!("Usage: keystone web fetch <https://...> [--max-chars 12000]");
+                std::process::exit(2);
+            };
+            let mut payload = serde_json::json!({ "url": url, "seat": "cli" });
+            if let Some(mc) = opt(rest, "--max-chars").and_then(|v| v.parse::<u64>().ok()) {
+                payload["max_chars"] = serde_json::json!(mc);
+            }
+            web::call_remote_or_local(&eng, "fetch", payload)
+        }
+        other => Err(format!("Unknown web subcommand: {} (use search, fetch, or status)", other)),
+    };
+    match res {
+        Ok(v) => println!("{}", serde_json_pretty(&v)),
+        Err(e) => {
+            eprintln!("keystone web: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_memory(args: &[String]) {
+    let Some(sub) = args.first().map(|s| s.as_str()) else {
+        eprintln!("Usage: keystone memory <save|search|list>");
+        std::process::exit(2);
+    };
+    let rest = &args[1..];
+    let eng = engine();
+    let cwd = std::env::current_dir().ok();
+    let matched_proj = cwd.as_ref().and_then(|c| {
+        let norm_c = c.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+        eng.store.list_projects().into_iter().find(|p| {
+            let norm_p = p.path.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+            norm_c == norm_p || norm_c.starts_with(&format!("{}/", norm_p))
+        })
+    });
+
+    match sub {
+        "save" => {
+            let title = opt(rest, "--title").unwrap_or_default();
+            let body = opt(rest, "--body").unwrap_or_default();
+            if title.trim().is_empty() || body.trim().is_empty() {
+                eprintln!("Usage: keystone memory save --title \"...\" --body \"...\" [--kind invariant|decision|gotcha|working|note] [--files \"a.ts,b.ts\"] [--tags \"...\"] [--pinned] [--global]");
+                std::process::exit(2);
+            }
+            if memory::looks_like_secret(&title) || memory::looks_like_secret(&body) {
+                eprintln!("keystone memory: refused to save secret/token material.");
+                std::process::exit(1);
+            }
+            let force_global = flag(rest, "--global");
+            let scope = if force_global {
+                "global".to_string()
+            } else {
+                matched_proj.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| "global".into())
+            };
+            let git_sha = matched_proj
+                .as_ref()
+                .filter(|_| scope != "global")
+                .and_then(|p| git::head_info(&p.path))
+                .map(|(sha, _)| sha)
+                .unwrap_or_default();
+            let mut kind = opt(rest, "--kind").unwrap_or_else(|| "decision".into());
+            let mut pinned = flag(rest, "--pinned");
+            if scope == "global" && !force_global {
+                pinned = false;
+                if kind == "invariant" {
+                    kind = "decision".into();
+                }
+            }
+            match memory::upsert_dedup(
+                &eng.store,
+                &store::MemoryInput {
+                    scope,
+                    kind,
+                    title,
+                    body,
+                    tags: opt(rest, "--tags").unwrap_or_default(),
+                    pinned,
+                    files: opt(rest, "--files").unwrap_or_default(),
+                    git_sha,
+                    confidence: Some(1.0),
+                    expires_at: 0,
+                    source_thread: String::new(),
+                },
+            ) {
+                Ok((m, merged)) => println!("{}", serde_json_pretty(&serde_json::json!({ "ok": true, "merged": merged, "memory": m }))),
+                Err(e) => {
+                    eprintln!("keystone memory: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "search" => {
+            let query: Vec<String> = rest.iter().filter(|a| !a.starts_with("--")).cloned().collect();
+            let q = query.join(" ");
+            let scope = matched_proj.as_ref().map(|p| p.id.as_str());
+            let hits = eng.store.search_memories(&memory::fts_query(&q), scope, 12);
+            println!("{}", serde_json_pretty(&serde_json::json!({ "count": hits.len(), "memories": hits })));
+        }
+        "list" => {
+            let scope = if flag(rest, "--all") { None } else { matched_proj.as_ref().map(|p| p.id.as_str()) };
+            let notes = eng.store.list_memories_filtered(scope, false);
+            println!("{}", serde_json_pretty(&serde_json::json!({ "count": notes.len(), "memories": notes })));
+        }
+        other => {
+            eprintln!("Unknown memory subcommand: {} (use save, search, or list)", other);
+            std::process::exit(2);
+        }
+    }
+}
+
 fn cmd_seats() {
     let eng = engine();
     for s in eng.seats(true) {
@@ -1018,11 +1190,13 @@ fn main() {
         "hook" => cmd_hook(rest),
         "design" => cmd_design(rest),
         "browser" => cmd_browser(rest),
+        "web" => cmd_web(rest),
+        "memory" => cmd_memory(rest),
         "desktop" => cmd_desktop(rest),
         "image" => cmd_image(rest),
         "update" => cmd_update(rest),
         "seats" => cmd_seats(),
-        "mcp" => mcp::serve_stdio(&engine()),
+        "mcp" => mcp::serve_stdio_with_options(&engine(), flag(rest, "--deferred")),
         "--version" | "-V" | "version" => println!("keystone {}", keystone_core::VERSION),
         _ => usage(),
     }

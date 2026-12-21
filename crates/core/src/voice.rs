@@ -32,6 +32,10 @@ pub const SECRET_KEYS: &[&str] = &[
     "voice.openai_api_key",
     "openrouter.api_key",
     "update.github_token",
+    "web.tavily_api_key",
+    "web.brave_api_key",
+    "web.exa_api_key",
+    "web.serper_api_key",
 ];
 
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;

@@ -391,14 +391,14 @@ pub fn catalog(data_dir: &Path, store: &Store, project: Option<&Project>) -> Vec
 
     // Thread / app quick actions
     list.push(SlashCommand {
-        name: "/handoff".into(),
-        insert: "/handoff".into(),
-        args: "".into(),
+        name: "/compact".into(),
+        insert: "/compact ".into(),
+        args: "[optional focus]".into(),
         category: "Thread".into(),
-        description: "Summarize this thread into a clean handoff brief and continue in a fresh low-context thread.".into(),
-        icon: "handoff".into(),
+        description: "Compact this thread's context in place (like Claude Code / Codex) without starting a new thread.".into(),
+        icon: "collapse".into(),
         mode: "action".into(),
-        aliases: vec!["/compact".into()],
+        aliases: vec!["/handoff".into()],
         source: "Built-in".into(),
     });
     list.push(SlashCommand {
