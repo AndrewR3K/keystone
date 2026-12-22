@@ -282,8 +282,27 @@ pub fn npm_managed(path: &Path, pkg: &str) -> bool {
     bin_dir.parent().map(|prefix| prefix.join("lib").join("node_modules").join(&rel).is_dir()).unwrap_or(false)
 }
 
+/// Detect a crash/missing-binary message mistakenly printed by `--version` (e.g. broken npm optional deps).
+fn looks_broken_output(s: &str) -> bool {
+    let lc = s.to_ascii_lowercase();
+    (lc.contains("enoent") && (lc.contains("spawn") || lc.contains("vendor") || lc.contains("node_modules")))
+        || lc.contains("error: spawn")
+        || lc.contains("module_not_found")
+        || lc.contains("cannot find module")
+        || lc.contains("dyld: library not loaded")
+}
+
 /// Fill in what Keystone can do about a seat: install it, remove it, or point at its docs.
 fn decorate(mut seat: Seat, store: &Store, npm: Option<&Path>) -> Seat {
+    if seat.installed && looks_broken_output(&seat.version) {
+        seat.installed = false;
+        seat.version.clear();
+        seat.note = format!(
+            "This copy of {} looks incomplete or broken (missing native binary). Click Set up to repair it.",
+            seat.name
+        );
+        seat.auth = Auth::default();
+    }
     seat.hidden = store.get_setting(&format!("seat.{}.hidden", seat.id)).map(|v| v == "1" || v == "true").unwrap_or(false);
     seat.docs_url = docs_url(&seat.id).to_string();
     seat.actions = crate::setup::actions_for(&seat);
@@ -315,7 +334,7 @@ fn decorate(mut seat: Seat, store: &Store, npm: Option<&Path>) -> Seat {
         }
         return seat;
     };
-    seat.install.command = format!("npm install -g {}", pkg);
+    seat.install.command = format!("npm install -g --include=optional {}", pkg);
     seat.uninstall.command = format!("npm uninstall -g {}", pkg);
     if npm.is_none() {
         // Still offer automated guided-terminal setup even when Node.js/npm isn't installed yet
@@ -1224,6 +1243,16 @@ mod auth_tests {
         assert_eq!(parse_status_line("\u{1b}[32m✓ Login successful!\u{1b}[0m\nLogged in as someone@example.com\n").detail, "Signed in");
         assert_eq!(parse_status_line("Not logged in").state, "none");
         assert_eq!(parse_status_line("").state, "unknown");
+    }
+
+    #[test]
+    fn detects_broken_codex_enoent_version_output() {
+        assert!(looks_broken_output(
+            "Error: spawn /Users/me/.nvm/versions/node/v22.20.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/codex ENOENT"
+        ));
+        assert!(looks_broken_output("Error: Cannot find module './dist/cli.js'"));
+        assert!(!looks_broken_output("codex-cli 0.42.0"));
+        assert!(!looks_broken_output("2.1.50 (Claude Code)"));
     }
 
     #[test]

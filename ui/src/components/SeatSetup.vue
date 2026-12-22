@@ -52,9 +52,10 @@ const HINTS: Record<string, string> = {
   'antigravity:login-device': 'Open the link shown below in any browser and paste the authorization code back into the terminal.',
   'gemini:install': 'Installs Node.js (if needed) and Gemini CLI automatically. When it finishes, click Sign in.',
   'gemini:login': 'This is Gemini\'s own first screen. Choose how to sign in with the arrow keys and Enter. With "Sign in with Google" you finish in your browser, and Keystone closes this terminal once you are signed in.',
+  'gemini:logout': 'Clears cached Gemini CLI Google credentials (~/.gemini/oauth_creds.json and google_accounts.json).',
   'copilot:install': 'Installs Node.js (if needed) and GitHub Copilot CLI automatically. When it finishes, click Sign in.',
   'copilot:login': 'Your browser opens to sign in with GitHub. Answer any prompt in the terminal below to finish.',
-  'copilot:open': 'This is the Copilot CLI itself. Type /user to see the account, /logout to sign out, /exit to leave.',
+  'copilot:open': 'This is the Copilot CLI itself. Type /user switch to change accounts, /logout to sign out, /exit to leave.',
   'ollama:install': "Runs Ollama's own installer. Your system may ask for permission.",
   'ollama:pull': 'Downloading from ollama.com. Closing this dialog stops the download; it picks up where it left off next time.',
   'ollama:test': 'Sends one short message to the local model. The first answer is slow while the model loads.',
@@ -92,7 +93,9 @@ const steps = computed<Step[]>(() => {
     title: 'Install',
     done: s.installed,
     locked: false,
-    detail: s.installed ? [s.version, s.path].filter(Boolean).join(', ') : s.install.available ? '' : s.install.reason,
+    detail: s.installed
+      ? [s.version, s.path].filter(Boolean).join(', ')
+      : s.note || (s.install.available ? '' : s.install.reason),
   }
   const test: Step = {
     key: 'test',
@@ -160,10 +163,24 @@ function ago(ms: number) {
 // ---- running a step -------------------------------------------------------------------------
 let alive = true
 let autoAdvancing = false
+let switchPending = false
+
+async function switchAccount() {
+  if (starting.value || !has('logout') || !has('login')) return
+  const ok = await confirm({
+    title: `Switch ${seat.value.name} account?`,
+    body: `This signs ${seat.value.name} out on this computer and immediately opens sign-in so you can choose a different account.`,
+    confirmLabel: 'Switch account',
+  })
+  if (!ok) return
+  switchPending = true
+  await run('logout', '', { skipConfirm: true })
+}
 
 async function run(action: string, model = '', opts: { skipConfirm?: boolean } = {}) {
   if (starting.value) return
   if (action === 'logout' && !opts.skipConfirm) {
+    switchPending = false
     const ok = await confirm({
       title: `Sign out of ${seat.value.name}?`,
       body: 'This signs the CLI out on this computer, for every app that uses it. You can sign in again from here.',
@@ -202,6 +219,7 @@ async function run(action: string, model = '', opts: { skipConfirm?: boolean } =
     if (action === 'test') testFailed.value = false
     session.value = { ...r.session, exited: false, code: null, wasOk: signedIn.value, announced: false }
   } catch (e: any) {
+    if (action === 'logout') switchPending = false
     toast(e.message, 'error')
   } finally {
     starting.value = ''
@@ -291,6 +309,14 @@ async function onExit(code: number | null) {
   if (s.action === 'logout' && code === 0) {
     testedAt.value = 0
     localStorage.removeItem('ks.setup.tested.' + props.seatId)
+    if (switchPending && alive) {
+      switchPending = false
+      window.setTimeout(() => {
+        if (alive && has('login')) void run('login', '', { skipConfirm: true })
+      }, 350)
+    }
+  } else if (s.action === 'logout') {
+    switchPending = false
   }
 }
 
@@ -443,14 +469,17 @@ function openDocs() {
             </template>
 
             <!-- Sign in -->
-            <div v-if="st.key === 'signin' && !st.locked" class="su-actions">
+            <div v-if="st.key === 'signin' && !st.locked" class="su-actions wrap">
               <button v-if="has('login')" class="btn sm" :class="{ primary: current === 'signin', busy: starting === 'login' }" :disabled="!!starting" @click="run('login')">
                 <Icon name="key" :size="14" /> {{ st.done ? 'Sign in again' : 'Sign in' }}
               </button>
+              <button v-if="has('logout') && has('login') && (st.done || seat.auth.state === 'unknown')" class="btn sm" :disabled="!!starting" @click="switchAccount">
+                <Icon name="refresh" :size="14" /> Switch account
+              </button>
               <button v-if="has('login-device') && !st.done" v-tip="'For when a browser can\'t open on this computer'" class="btn sm quiet" :disabled="!!starting" @click="run('login-device')">Use a one-time code</button>
-              <button v-if="has('open')" class="btn sm quiet" :disabled="!!starting" @click="run('open')"><Icon name="terminal" :size="14" /> Open the CLI</button>
+              <button v-if="has('open')" class="btn sm quiet" :disabled="!!starting" @click="run('open')"><Icon name="terminal" :size="14" /> {{ props.seatId === 'copilot' ? 'Open CLI (switch / logout)' : 'Open the CLI' }}</button>
               <span class="grow"></span>
-              <button v-if="has('logout') && st.done" class="btn sm quiet" :disabled="!!starting" @click="run('logout')">Sign out</button>
+              <button v-if="has('logout') && (st.done || seat.auth.state === 'unknown')" class="btn sm quiet" :disabled="!!starting" @click="run('logout')">Sign out</button>
             </div>
 
             <!-- Ollama: server -->

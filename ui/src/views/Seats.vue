@@ -286,7 +286,7 @@ function seatMenu(e: MouseEvent, s: Seat) {
     { label: 'Copy version', icon: 'copy', disabled: !s.version, run: () => copyText(s.version) },
     !s.installed && s.install.command ? { label: 'Copy install command', icon: 'terminal', run: () => copyText(s.install.command, 'Command copied') } : null,
     { sep: true },
-    canSetUp(s) ? { label: s.installed ? 'Sign-in and test' : 'Set up', icon: s.installed ? 'key' : 'download', run: () => (setupFor.value = s.id) } : null,
+    canSetUp(s) ? { label: s.installed ? 'Switch account / test' : 'Set up', icon: s.installed ? 'key' : 'download', run: () => (setupFor.value = s.id) } : null,
     s.docs_url ? { label: 'Open install guide', icon: 'external', run: () => openDocs(s) } : null,
     { label: setting(`seat.${s.id}.path`) ? 'Change custom path' : 'Set path by hand', icon: 'edit', run: () => editPath(s) },
     { label: 'Check again', icon: 'refresh', run: refresh },
@@ -1887,8 +1887,8 @@ function openDockedBrowser() {
                         <button v-if="canSetUp(s) && seatNeed(s)" type="button" class="btn sm primary" :class="{ busy: state.setup[s.id]?.state === 'running' }" @click="setupFor = s.id">
                           <Icon :name="s.installed ? 'key' : 'download'" :size="13" /> {{ s.installed ? 'Finish setup' : 'Set up' }}
                         </button>
-                        <button v-else-if="canSetUp(s)" type="button" v-tip="'Sign in or out, and send a test message'" class="btn sm" @click="setupFor = s.id">
-                          <Icon name="key" :size="13" /> Sign-in &amp; test
+                        <button v-else-if="canSetUp(s)" type="button" v-tip="'Switch account, sign out, or send a test message'" class="btn sm" @click="setupFor = s.id">
+                          <Icon name="key" :size="13" /> Account &amp; test
                         </button>
                         <button v-else-if="!s.installed && s.docs_url" type="button" class="btn sm" @click="openDocs(s)">
                           <Icon name="external" :size="13" /> Install guide

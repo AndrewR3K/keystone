@@ -207,7 +207,12 @@ pub fn start(eng: &Arc<Engine>, seat_id: &str, action: &str) -> Result<Job, Stri
     std::thread::spawn(move || {
         let log_eng = eng2.clone();
         let log_id = id.clone();
-        let res = run_logged(&npm, &[verb.as_str(), "-g", pkg], TIMEOUT, move |line| log_eng.setup.append(&log_id, line));
+        let npm_args: Vec<&str> = if verb == "install" {
+            vec!["install", "-g", "--include=optional", pkg]
+        } else {
+            vec![verb.as_str(), "-g", pkg]
+        };
+        let res = run_logged(&npm, &npm_args, TIMEOUT, move |line| log_eng.setup.append(&log_id, line));
         let now = eng2.seats(true).into_iter().find(|s| s.id == id);
         let installed = now.as_ref().map(|s| s.installed).unwrap_or(false);
         let (ok, message) = match (res, verb.as_str()) {
@@ -268,14 +273,14 @@ pub fn bootstrap_install_command(seat_id: &str, pkg: &str) -> String {
     }
     if cfg!(windows) {
         format!(
-            "winget install --id OpenJS.NodeJS.LTS -e --accept-package-agreements --accept-source-agreements; $env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH','User') + ';C:\\Program Files\\nodejs'; npm install -g {}",
+            "winget install --id OpenJS.NodeJS.LTS -e --accept-package-agreements --accept-source-agreements; $env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH','User') + ';C:\\Program Files\\nodejs'; npm install -g --include=optional {}",
             pkg
         )
     } else if find_tool("brew").is_some() {
-        format!("brew install node && npm install -g {}", pkg)
+        format!("brew install node && npm install -g --include=optional {}", pkg)
     } else {
         format!(
-            "export FNM_DIR=\"$HOME/.local/share/fnm\" && curl -fsSL https://fnm.vercel.app/install | bash -s -- --install-dir \"$FNM_DIR\" --skip-shell --force-install && export PATH=\"$FNM_DIR:$PATH\" && eval \"$(\"$FNM_DIR/fnm\" env --shell bash)\" && fnm install --lts && npm install -g {}",
+            "export FNM_DIR=\"$HOME/.local/share/fnm\" && curl -fsSL https://fnm.vercel.app/install | bash -s -- --install-dir \"$FNM_DIR\" --skip-shell --force-install && export PATH=\"$FNM_DIR:$PATH\" && eval \"$(\"$FNM_DIR/fnm\" env --shell bash)\" && fnm install --lts && npm install -g --include=optional {}",
             pkg
         )
     }
@@ -292,7 +297,7 @@ pub fn actions_for(seat: &Seat) -> Vec<String> {
         (_, false) => &[],
         ("claude", true) => &["login", "logout", "test"],
         ("codex", true) => &["login", "login-device", "logout", "test"],
-        ("gemini", true) => &["login", "test"],
+        ("gemini", true) => &["login", "logout", "test"],
         ("copilot", true) => &["login", "open", "test"],
         _ => &[],
     };
@@ -326,7 +331,7 @@ pub fn terminal_command(seat: &Seat, action: &str, model: &str) -> Result<TermCm
             (OLLAMA_INSTALL_WINDOWS.to_string(), OLLAMA_INSTALL_UNIX.to_string())
         } else if let Some(pkg) = npm_package(&seat.id) {
             let cmd = if find_tool("npm").is_some() {
-                format!("npm install -g {}", pkg)
+                format!("npm install -g --include=optional {}", pkg)
             } else {
                 bootstrap_install_command(&seat.id, pkg)
             };
@@ -343,6 +348,24 @@ pub fn terminal_command(seat: &Seat, action: &str, model: &str) -> Result<TermCm
             }
         } else {
             TermCmd { program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), unix_cmd.clone()], display: unix_cmd }
+        });
+    }
+    if seat.id == "gemini" && action == "logout" {
+        return Ok(if cfg!(windows) {
+            let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let ps_cmd = "Remove-Item -Force -ErrorAction SilentlyContinue \"$env:USERPROFILE\\.gemini\\oauth_creds.json\",\"$env:USERPROFILE\\.gemini\\google_accounts.json\"; Write-Output 'Signed out of Gemini CLI.'";
+            TermCmd {
+                program: Path::new(&sys).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"),
+                args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd].iter().map(|s| s.to_string()).collect(),
+                display: "Remove cached Gemini CLI credentials".into(),
+            }
+        } else {
+            let sh_cmd = "rm -f \"$HOME/.gemini/oauth_creds.json\" \"$HOME/.gemini/google_accounts.json\" && echo 'Signed out of Gemini CLI.'";
+            TermCmd {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), sh_cmd.into()],
+                display: "rm -f ~/.gemini/oauth_creds.json ~/.gemini/google_accounts.json".into(),
+            }
         });
     }
     let bin = match seat.id.as_str() {
@@ -567,7 +590,7 @@ mod term_tests {
         // Nothing to run for a missing CLI login, an unknown step, or another seat's step.
         assert!(terminal_command(&seat("claude", false), "login", "").is_err());
         assert!(terminal_command(&seat("claude", true), "rm -rf", "").is_err());
-        assert!(terminal_command(&seat("gemini", true), "logout", "").is_err());
+        assert!(terminal_command(&seat("gemini", true), "logout", "").is_ok());
         assert!(terminal_command(&seat("ollama", true), "start", "").is_err());
     }
 
