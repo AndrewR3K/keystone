@@ -155,12 +155,35 @@ impl Tok {
         let cw5 = (self.cw - self.cw1h).max(0) as f64;
         self.inp as f64 + cw5 * 1.25 + self.cw1h as f64 * 2.0 + self.cr as f64 * 0.1 + self.out as f64 * 5.0
     }
-    fn cost(&self, prices: &[Price], model: &str) -> Option<f64> {
-        let m = model.to_lowercase();
-        let pr = prices.iter().find(|x| m.contains(&x.pattern.to_lowercase()))?;
+    fn cost(&self, prices: &[Price], live: &[crate::pricing::LiveModelEntry], model: &str) -> Option<f64> {
+        let m = model.trim().to_lowercase();
+        if m.is_empty() {
+            return None;
+        }
+        let slug = crate::pricing::norm_slug(&m);
         let cw5 = (self.cw - self.cw1h).max(0) as f64;
-        let w1h = if pr.cache_write_1h > 0.0 { pr.cache_write_1h } else { pr.cache_write };
-        Some((self.inp as f64 * pr.input + cw5 * pr.cache_write + self.cw1h as f64 * w1h + self.cr as f64 * pr.cache_read + self.out as f64 * pr.output) / 1e6)
+        if let Some(pr) = prices.iter().find(|x| {
+            let pat = x.pattern.trim().to_lowercase();
+            if pat.is_empty() {
+                return false;
+            }
+            let pat_slug = crate::pricing::norm_slug(&pat);
+            m.contains(&pat) || (!slug.is_empty() && !pat_slug.is_empty() && slug.contains(&pat_slug))
+        }) {
+            let w1h = if pr.cache_write_1h > 0.0 { pr.cache_write_1h } else { pr.cache_write };
+            return Some((self.inp as f64 * pr.input + cw5 * pr.cache_write + self.cw1h as f64 * w1h + self.cr as f64 * pr.cache_read + self.out as f64 * pr.output) / 1e6);
+        }
+        if !slug.is_empty() {
+            if let Some(e) = live.iter().find(|e| {
+                e.input_per_m >= 0.0
+                    && e.output_per_m >= 0.0
+                    && !e.id.ends_with(":free")
+                    && crate::pricing::norm_slug(&e.id) == slug
+            }) {
+                return Some((self.inp as f64 * e.input_per_m + self.cw as f64 * e.cache_write_per_m + self.cr as f64 * e.cache_read_per_m + self.out as f64 * e.output_per_m) / 1e6);
+            }
+        }
+        None
     }
     fn json(&self) -> Value {
         let denom = (self.inp + self.cw + self.cr) as f64;
@@ -181,9 +204,9 @@ struct Acc {
 }
 
 impl Acc {
-    fn add(&mut self, t: &Tok, prices: &[Price], model: &str) {
+    fn add(&mut self, t: &Tok, prices: &[Price], live: &[crate::pricing::LiveModelEntry], model: &str) {
         self.tok.add(t);
-        match t.cost(prices, model) {
+        match t.cost(prices, live, model) {
             Some(c) => self.cost += c,
             None => self.unpriced_weight += t.weight(),
         }
@@ -767,6 +790,7 @@ fn top_tier(model: &str) -> bool {
 /// Build the audit report for the last `days` days. `provider` is "all", "claude" or "codex".
 pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     let prices = load_prices(eng);
+    let live = crate::pricing::load_live_catalog(&eng.store);
     let cutoff = days_ago(days.max(1) - 1);
     let pf = if provider == "claude" || provider == "codex" { provider } else { "" };
     let c = eng.store.conn();
@@ -787,13 +811,13 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
         });
         if let Ok(rows) = rows {
             for (prov, model, t) in rows.flatten() {
-                total.add(&t, &prices, &model);
-                by_provider.entry(prov.clone()).or_default().add(&t, &prices, &model);
+                total.add(&t, &prices, &live, &model);
+                by_provider.entry(prov.clone()).or_default().add(&t, &prices, &live, &model);
                 if top_tier(&model) {
                     top_weight += t.weight();
-                    top_cost += t.cost(&prices, &model).unwrap_or(0.0);
+                    top_cost += t.cost(&prices, &live, &model).unwrap_or(0.0);
                 }
-                let cost = t.cost(&prices, &model);
+                let cost = t.cost(&prices, &live, &model);
                 models.push((prov, model, t, cost));
             }
         }
@@ -803,7 +827,7 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     let metric = if all_priced && total.cost > 0.0 { "cost" } else { "weight" };
     let val = |t: &Tok, model: &str| -> f64 {
         if metric == "cost" {
-            t.cost(&prices, model).unwrap_or(0.0)
+            t.cost(&prices, &live, model).unwrap_or(0.0)
         } else {
             t.weight()
         }
@@ -833,7 +857,7 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
         if let Ok(rows) = rows {
             for (project, model, t) in rows.flatten() {
                 let e = projects.entry(project).or_default();
-                e.0.add(&t, &prices, &model);
+                e.0.add(&t, &prices, &live, &model);
                 e.1 += val(&t, &model);
             }
         }
@@ -886,7 +910,7 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
                     model: String::new(),
                     model_w: -1.0,
                 });
-                e.acc.add(&t, &prices, &model);
+                e.acc.add(&t, &prices, &live, &model);
                 e.value += val(&t, &model);
                 e.peak_ctx = e.peak_ctx.max(peak);
                 if first < e.first {
@@ -1003,12 +1027,13 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     let mut insights: Vec<Value> = vec![];
     let t = &total.tok;
     let tw = t.weight().max(1.0);
+    let metric_word = if metric == "cost" { "spend" } else { "weighted tokens" };
     if t.requests > 0 {
         let share = if metric == "cost" && total.cost > 0.0 { top_cost / total.cost } else { top_weight / tw };
         if share > 0.5 {
             insights.push(json!({
                 "id": "tiering", "level": "high",
-                "title": format!("{:.0}% of spend ran on top-tier models", share * 100.0),
+                "title": format!("{:.0}% of {} ran on top-tier models", share * 100.0, metric_word),
                 "detail": "Routine edits, searches and shell commands rarely need the largest model. Smart Tier starts new threads on the lightest model that fits the request and only steps up when the work calls for it.",
                 "action": "Use Smart Tier for new threads",
             }));
@@ -1016,7 +1041,7 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
         if session_count > 0 && marathon_n > 0 && all_value > 0.0 {
             insights.push(json!({
                 "id": "marathon", "level": if marathon_value / all_value > 0.4 { "high" } else { "medium" },
-                "title": format!("{} long sessions account for {:.0}% of spend", marathon_n, marathon_value / all_value * 100.0),
+                "title": format!("{} long sessions account for {:.0}% of {}", marathon_n, marathon_value / all_value * 100.0, metric_word),
                 "detail": format!("Each request re-sends the whole conversation. Even at a high cache-hit rate, a session past {} requests re-bills its context hundreds of times. Hand off to a fresh thread when the budget meter turns amber.", marathon_cut),
                 "action": "Hand off at the amber mark",
             }));
@@ -1053,7 +1078,7 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
         }
         if hit >= 0.8 && cache_break_sessions > 0 {
             let share_str = if all_value > 0.0 {
-                format!(" ({:.0}% of spend)", cache_break_value / all_value * 100.0)
+                format!(" ({:.0}% of {})", cache_break_value / all_value * 100.0, metric_word)
             } else {
                 String::new()
             };
@@ -1199,11 +1224,38 @@ mod tests {
 
     #[test]
     fn scratch_classifier_keeps_real_and_heavily_used_projects() {
-        assert!(!is_scratch_or_worktree_path(r"C:\Users\blood\Development\scout-ide", 54));
-        assert!(!is_scratch_or_worktree_path(r"C:\Users\blood\.gemini\antigravity\scratch\starfish", 92));
-        assert!(!is_scratch_or_worktree_path(r"C:\Users\blood\AppData\Local\Claude-Data\scratch-workspaces\abc\keystone", 7));
-        assert!(is_scratch_or_worktree_path(r"C:\Users\blood\AppData\Local\Claude-Data\scratch-2026-12-19-830518", 1));
-        assert!(is_scratch_or_worktree_path(r"C:\Users\blood\AppData\Local\Temp\claude\setup", 1));
-        assert!(is_scratch_or_worktree_path(r"C:\Users\blood\Development\scout-ide\.claude\worktrees\exciting-chatelet", 1));
+        assert!(!is_scratch_or_worktree_path(r"C:\Users\dev\Development\example-ide", 54));
+        assert!(!is_scratch_or_worktree_path(r"C:\Users\dev\.gemini\antigravity\scratch\example-app", 92));
+        assert!(!is_scratch_or_worktree_path(r"C:\Users\dev\AppData\Local\Claude-Data\scratch-workspaces\abc\keystone", 7));
+        assert!(is_scratch_or_worktree_path(r"C:\Users\dev\AppData\Local\Claude-Data\scratch-2026-12-19-830518", 1));
+        assert!(is_scratch_or_worktree_path(r"C:\Users\dev\AppData\Local\Temp\claude\setup", 1));
+        assert!(is_scratch_or_worktree_path(r"C:\Users\dev\Development\example-ide\.claude\worktrees\exciting-chatelet", 1));
+    }
+
+    #[test]
+    fn dotted_models_match_hyphenated_prices_and_live_fallback() {
+        let prices = default_prices();
+        let astra = Tok { inp: 26_700_000, cw: 11_900, cw1h: 0, cr: 1_840_000_000, out: 3_440_000, requests: 13_091 };
+        let c = astra.cost(&prices, &[], "gpt-6.3-astra").expect("gpt-6.3-astra should match gpt-6-3-astra");
+        assert!((c - 578.35).abs() < 0.05, "unexpected cost: {}", c);
+
+        let sonnet = Tok { inp: 1_000_000, cw: 0, cw1h: 0, cr: 0, out: 1_000_000, requests: 1 };
+        let sc = sonnet.cost(&prices, &[], "claude-sonnet-5.5").expect("claude-sonnet-5.5 should match sonnet-5-5");
+        assert!((sc - 12.0).abs() < 0.001, "unexpected sonnet cost: {}", sc);
+
+        let live = vec![crate::pricing::LiveModelEntry {
+            id: "openai/gpt-6.2-sol".into(),
+            name: "GPT-6.2 Sol".into(),
+            ctx: 200_000,
+            input_per_m: 1.5,
+            output_per_m: 6.0,
+            cache_read_per_m: 0.15,
+            cache_write_per_m: 0.0,
+            supports_image_out: false,
+            supports_tools: true,
+        }];
+        let lc = sonnet.cost(&prices, &live, "gpt-6.2-sol").expect("exact live slug fallback should match");
+        assert!((lc - 7.5).abs() < 0.001, "unexpected live cost: {}", lc);
+        assert!(sonnet.cost(&prices, &live, "codex-auto-review").is_none());
     }
 }

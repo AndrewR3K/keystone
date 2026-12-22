@@ -224,7 +224,7 @@ pub fn format_price_label(input: f64, output: f64) -> String {
 }
 
 /// Normalize a model slug so `claude-sonnet-4-6` and `anthropic/claude-sonnet-4.6` match reliably.
-fn norm_slug(raw: &str) -> String {
+pub(crate) fn norm_slug(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let tail = lower.rsplit('/').next().unwrap_or(&lower);
     let no_tag = tail.split(':').next().unwrap_or(tail);

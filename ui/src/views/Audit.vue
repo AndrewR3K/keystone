@@ -164,7 +164,7 @@ const levelClass: Record<string, string> = { high: 'bad', medium: 'warn', good: 
         <div>
           <h1>Spend audit</h1>
           <p>
-            Where your tokens went, read from the session logs Claude Code and Codex keep on this machine. Nothing is uploaded.
+            Where your tokens went, read from all Claude Code and Codex session logs on this machine (across accounts). Nothing is uploaded.
           </p>
         </div>
         <div class="filters">
