@@ -1399,6 +1399,11 @@ pub fn build_rules_prompt_with_options(
             cli_hint, cli_hint
         ));
     }
+    if seat_id != "ollama" {
+        rules.push(
+            "Keystone chat natively renders rich visuals inline when they clarify your answer: GFM Markdown (tables, `> [!NOTE]`/`[!TIP]`/`[!WARNING]` callouts, KaTeX `$...$`/`$$...$$`, `<details>`, `<kbd>`, `<progress>`), ```mermaid diagrams, ```chart JSON specs (`{\"type\":\"bar|stacked_bar|hbar|line|area|pie|donut|scatter\",\"title\":\"...\",\"labels\":[...],\"unit\":\"$\",\"series\":[{\"name\":\"...\",\"data\":[...]}]}`), ```svg vector graphics, and self-contained interactive ```html / ```widget cards (optional `title=\"...\"` on the fence; rendered in a theme-aware, auto-sizing offline sandbox with CSS vars `--bg`, `--surface`, `--sunken`, `--ink`, `--muted`, `--line`, `--accent`, `--good`, `--warn`, `--bad`). Use visuals only when genuinely helpful.".into(),
+        );
+    }
     if policy.skill_craft && seat_id != "ollama" {
         if let Some(ds_rel) = crate::design_system::find_design_doc(project_path) {
             rules.push(format!(

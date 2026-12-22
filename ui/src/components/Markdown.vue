@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import katex from 'katex'
@@ -9,6 +9,7 @@ import { inDesktopShell } from '../store'
 import { copyText, isDarkTheme } from '../ui'
 import { navigateBrowser } from '../browserBridge'
 import Icon from './Icon.vue'
+import ChartBlock from './ChartBlock.vue'
 
 const props = defineProps<{ text: string; projectId?: string }>()
 
@@ -30,16 +31,31 @@ function resolveMediaUrl(raw: string, projectId?: string): string {
 }
 
 interface Block {
-  kind: 'md' | 'html' | 'svg' | 'mermaid'
+  kind: 'md' | 'html' | 'svg' | 'mermaid' | 'chart'
   key: string
   content: string
+  title?: string
+  streaming?: boolean
 }
 
-// Split out fenced html/svg/mermaid blocks so they render as interactive preview cards
-// while surrounding markdown keeps full GFM rendering + inline media.
+function parseFenceTitle(meta: string): string {
+  const m = (meta || '').match(/\btitle\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))/i)
+  return (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim()
+}
+
+function normalizeFenceKind(raw: string): 'html' | 'svg' | 'mermaid' | 'chart' {
+  const l = raw.toLowerCase()
+  if (l === 'chart' || l === 'json-chart') return 'chart'
+  if (l === 'svg') return 'svg'
+  if (l === 'mermaid') return 'mermaid'
+  return 'html'
+}
+
+// Split out fenced html/widget/svg/mermaid/chart blocks so they render as rich interactive cards
+// (including streaming-safe unclosed trailing fences) while prose keeps full GFM + math + media.
 const blocks = computed<Block[]>(() => {
   const src = props.text || ''
-  const re = /```(html|svg|mermaid)\s*\r?\n([\s\S]*?)```/gi
+  const re = /```(html|htm|widget|svg|mermaid|json-chart|chart)(?:[ \t]+([^\r\n]*))?\r?\n([\s\S]*?)```/gi
   const out: Block[] = []
   let last = 0
   let idx = 0
@@ -48,12 +64,21 @@ const blocks = computed<Block[]>(() => {
     if (m.index > last) {
       out.push({ kind: 'md', key: `md-${idx++}`, content: src.slice(last, m.index) })
     }
-    const lang = m[1].toLowerCase() as 'html' | 'svg' | 'mermaid'
-    out.push({ kind: lang, key: `${lang}-${idx++}`, content: m[2] })
+    const kind = normalizeFenceKind(m[1])
+    out.push({ kind, key: `${kind}-${idx++}`, content: m[3], title: parseFenceTitle(m[2] || '') })
     last = re.lastIndex
   }
-  if (last < src.length || !out.length) {
-    out.push({ kind: 'md', key: `md-${idx++}`, content: src.slice(last) })
+  const tail = src.slice(last)
+  // Handle an unclosed rich fence cleanly while the agent is still streaming output.
+  const openRe = /```(html|htm|widget|svg|mermaid|json-chart|chart)(?:[ \t]+([^\r\n]*))?\r?\n([\s\S]*)$/i
+  const om = openRe.exec(tail)
+  if (om) {
+    const before = tail.slice(0, om.index)
+    if (before.trim()) out.push({ kind: 'md', key: `md-${idx++}`, content: before })
+    const kind = normalizeFenceKind(om[1])
+    out.push({ kind, key: `${kind}-${idx++}`, content: om[3], title: parseFenceTitle(om[2] || ''), streaming: true })
+  } else if (tail.length || !out.length) {
+    out.push({ kind: 'md', key: `md-${idx++}`, content: tail })
   }
   return out
 })
@@ -107,10 +132,20 @@ function renderMarkdown(rawMd: string): string {
   const raw = marked.parse(preprocessed, { async: false }) as string
   const withMath = raw.replace(/@@KSMATH(\d+)@@/g, (_, n) => mathSlots[Number(n)] || '')
   const clean = DOMPurify.sanitize(withMath, {
-    ADD_TAGS: ['video', 'audio', 'source', 'figure', 'figcaption', 'mark', 'details', 'summary', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'annotation'],
+    ADD_TAGS: [
+      'video', 'audio', 'source', 'figure', 'figcaption', 'mark', 'details', 'summary',
+      'kbd', 'abbr', 'sub', 'sup', 'progress', 'meter', 'dl', 'dt', 'dd',
+      'section', 'article', 'header', 'footer', 'small', 'time', 'samp', 'var', 'ins', 'del', 's', 'u',
+      'caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+      'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'annotation',
+    ],
     FORBID_TAGS: ['style', 'form', 'button', 'iframe', 'script', 'object', 'embed'],
-    FORBID_ATTR: ['onerror', 'onclick', 'onload'],
-    ADD_ATTR: ['target', 'controls', 'loading', 'preload', 'width', 'height', 'src', 'alt', 'class', 'open', 'aria-hidden', 'xmlns', 'encoding', 'type', 'checked', 'disabled'],
+    FORBID_ATTR: ['onerror', 'onclick', 'onload', 'onmouseover', 'style'],
+    ADD_ATTR: [
+      'target', 'controls', 'loading', 'preload', 'width', 'height', 'src', 'alt', 'class', 'open',
+      'aria-hidden', 'xmlns', 'encoding', 'type', 'checked', 'disabled',
+      'title', 'value', 'min', 'max', 'low', 'high', 'optimum', 'datetime', 'colspan', 'rowspan', 'align',
+    ],
   })
 
   // Validate every link and media URL after sanitization so local paths resolve safely and
@@ -152,16 +187,72 @@ function renderMarkdown(rawMd: string): string {
   return doc.body.innerHTML.replace(/<pre>/g, '<pre><button type="button" class="code-copy">Copy</button>')
 }
 
-// Per-block view state (preview vs code) and expanded height toggle
+// Per-block view state (preview vs code), expanded height toggle, and validated auto-height map.
 const modes = reactive<Record<string, 'preview' | 'code'>>({})
 const tall = reactive<Record<string, boolean>>({})
+const frameHeights = reactive<Record<string, number>>({})
+const frameEls = new Map<string, HTMLIFrameElement>()
+const frameNonce = Math.random().toString(36).slice(2, 10)
+const frameIdOf = (key: string) => `ks-${frameNonce}-${key}`
+
+function setFrameRef(key: string, el: unknown) {
+  if (el instanceof HTMLIFrameElement) frameEls.set(key, el)
+  else frameEls.delete(key)
+}
+
+function onFrameMsg(ev: MessageEvent) {
+  const d = ev.data
+  if (!d || d.type !== 'ks-resize' || typeof d.id !== 'string') return
+  const h = Number(d.height)
+  if (!Number.isFinite(h) || h < 20) return
+  for (const [key, el] of frameEls.entries()) {
+    if (frameIdOf(key) === d.id && ev.source === el.contentWindow) {
+      frameHeights[key] = Math.round(Math.max(80, Math.min(1400, h + 2)))
+      return
+    }
+  }
+}
+
 function modeOf(key: string) {
   return modes[key] || 'preview'
 }
-function svgToHtml(svg: string) {
-  const bg = isDarkTheme.value ? '#111316' : '#fcfbf8'
-  const fg = isDarkTheme.value ? '#e8eaed' : '#1c1f21'
-  return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;min-height:100vh;display:grid;place-items:center;background:${bg};color:${fg}}svg{max-width:100%;height:auto}</style></head><body>${svg}</body></html>`
+
+// Inject strict CSP (no external scripts/fetch exfiltration), Keystone theme tokens, and auto-resize observer.
+function buildSandboxedDoc(raw: string, key: string, kind: 'html' | 'svg'): string {
+  const dark = isDarkTheme.value
+  const bg = dark ? '#16181a' : '#fcfbf8'
+  const surf = dark ? '#1d2023' : '#ffffff'
+  const sunk = dark ? '#111315' : '#f2efe8'
+  const ink = dark ? '#ece9e0' : '#1c1f21'
+  const muted = dark ? '#a6a49c' : '#5f6468'
+  const line = dark ? '#2f3439' : '#ddd8cc'
+  const fid = JSON.stringify(frameIdOf(key))
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https:; img-src data: https:; font-src data: https:; connect-src 'none';">`
+  const baseStyle = `<style>:root{color-scheme:${dark ? 'dark' : 'light'};--bg:${bg};--surface:${surf};--sunken:${sunk};--ink:${ink};--muted:${muted};--line:${line};--accent:#ff671f;--good:#2ea043;--warn:#e3b341;--bad:#f85149}*{box-sizing:border-box}html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:13.5px/1.5 ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}${kind === 'svg' ? 'body{min-height:120px;padding:12px;display:grid;place-items:center}svg{max-width:100%;height:auto}' : 'body{padding:14px}'}</style>`
+  const resizeScript = `<script>(function(){var id=${fid};function send(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)parent.postMessage({type:'ks-resize',id:id,height:h},'*')}if(window.ResizeObserver){new ResizeObserver(send).observe(document.documentElement)}window.addEventListener('load',send);setTimeout(send,60);setTimeout(send,240);})()<` + `/script>`
+  const trimmed = (raw || '').trim()
+  if (kind === 'html' && /<html[\s>]/i.test(trimmed)) {
+    const withHead = /<head[\s>]/i.test(trimmed)
+      ? trimmed.replace(/<head[^>]*>/i, (m) => `${m}${csp}${baseStyle}`)
+      : trimmed.replace(/<html[^>]*>/i, (m) => `${m}<head>${csp}${baseStyle}</head>`)
+    return /<\/body>/i.test(withHead) ? withHead.replace(/<\/body>/i, `${resizeScript}</body>`) : withHead + resizeScript
+  }
+  return `<!doctype html><html><head><meta charset="utf-8">${csp}${baseStyle}</head><body>${raw}${resizeScript}</body></html>`
+}
+
+function downloadArtifact(b: Block) {
+  const ext = b.kind === 'svg' ? 'svg' : 'html'
+  const mime = b.kind === 'svg' ? 'image/svg+xml' : 'text/html'
+  const slug = (b.title || `keystone-${b.kind}`).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || `keystone-${b.kind}`
+  const blob = new Blob([b.content], { type: mime + ';charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${slug}.${ext}`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 // Lazy Mermaid rendering (only downloads chunk when a mermaid block appears)
@@ -171,7 +262,7 @@ let mermaidReady = false
 let mermaidSeq = 0
 
 async function renderMermaids() {
-  const targets = blocks.value.filter((b) => b.kind === 'mermaid')
+  const targets = blocks.value.filter((b) => b.kind === 'mermaid' && !b.streaming)
   if (!targets.length) return
   const dark = isDarkTheme.value
   try {
@@ -201,12 +292,17 @@ async function renderMermaids() {
 watch(
   () => [props.text, isDarkTheme.value],
   () => {
-    if (blocks.value.some((b) => b.kind === 'mermaid')) nextTick(renderMermaids)
+    if (blocks.value.some((b) => b.kind === 'mermaid' && !b.streaming)) nextTick(renderMermaids)
   },
   { immediate: true },
 )
 onMounted(() => {
-  if (!mermaidReady && blocks.value.some((b) => b.kind === 'mermaid')) renderMermaids()
+  window.addEventListener('message', onFrameMsg)
+  if (!mermaidReady && blocks.value.some((b) => b.kind === 'mermaid' && !b.streaming)) renderMermaids()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('message', onFrameMsg)
+  frameEls.clear()
 })
 
 // Native <dialog> lightbox (showModal + closedby="any" per Modern Web Guidance)
@@ -258,27 +354,38 @@ function onClick(e: MouseEvent) {
     <template v-for="b in blocks" :key="b.key">
       <div v-if="b.kind === 'md' && b.content.trim()" class="md" v-html="renderMarkdown(b.content)"></div>
 
+      <ChartBlock v-else-if="b.kind === 'chart'" :raw="b.content" :title="b.title" :streaming="b.streaming" />
+
       <div v-else-if="b.kind === 'html' || b.kind === 'svg'" class="art panel">
         <header class="art-bar small">
           <span class="chip accent">{{ b.kind.toUpperCase() }} preview</span>
+          <strong v-if="b.title" class="art-title truncate">{{ b.title }}</strong>
           <span class="grow"></span>
           <button class="btn sm quiet" :class="{ on: modeOf(b.key) === 'preview' }" @click="modes[b.key] = 'preview'">Preview</button>
           <button class="btn sm quiet" :class="{ on: modeOf(b.key) === 'code' }" @click="modes[b.key] = 'code'">Code</button>
-          <button v-if="modeOf(b.key) === 'preview'" v-tip="'Toggle tall preview'" class="icon-btn" aria-label="Toggle height" @click="tall[b.key] = !tall[b.key]">
+          <button v-if="modeOf(b.key) === 'preview' && !b.streaming" v-tip="'Toggle tall preview'" class="icon-btn" aria-label="Toggle height" @click="tall[b.key] = !tall[b.key]">
             <Icon name="maximize" :size="13" />
+          </button>
+          <button v-if="!b.streaming" v-tip="'Download .' + b.kind" class="icon-btn" :aria-label="'Download ' + b.kind" @click="downloadArtifact(b)">
+            <Icon name="download" :size="13" />
           </button>
           <button v-tip="'Copy source'" class="icon-btn" aria-label="Copy source" @click="copyText(b.content, 'Source copied')">
             <Icon name="copy" :size="13" />
           </button>
         </header>
+        <div v-if="b.streaming && modeOf(b.key) === 'preview'" class="art-stream small faint">
+          <span class="spin sm"></span> Building {{ b.kind.toUpperCase() }} preview…
+        </div>
         <iframe
-          v-if="modeOf(b.key) === 'preview'"
+          v-else-if="modeOf(b.key) === 'preview'"
+          :ref="(el) => setFrameRef(b.key, el)"
           sandbox="allow-scripts"
           referrerpolicy="no-referrer"
-          :srcdoc="b.kind === 'svg' ? svgToHtml(b.content) : b.content"
+          :srcdoc="buildSandboxedDoc(b.content, b.key, b.kind)"
           class="art-frame"
           :class="{ tall: tall[b.key] }"
-          :title="b.kind + ' preview'"
+          :style="!tall[b.key] && frameHeights[b.key] ? { height: frameHeights[b.key] + 'px' } : undefined"
+          :title="b.title || b.kind + ' preview'"
         ></iframe>
         <pre v-else class="art-code mono"><code>{{ b.content }}</code></pre>
       </div>
@@ -286,6 +393,7 @@ function onClick(e: MouseEvent) {
       <div v-else-if="b.kind === 'mermaid'" class="art panel">
         <header class="art-bar small">
           <span class="chip">Mermaid diagram</span>
+          <strong v-if="b.title" class="art-title truncate">{{ b.title }}</strong>
           <span class="grow"></span>
           <button class="btn sm quiet" :class="{ on: modeOf(b.key) === 'preview' }" @click="modes[b.key] = 'preview'">Diagram</button>
           <button class="btn sm quiet" :class="{ on: modeOf(b.key) === 'code' }" @click="modes[b.key] = 'code'">Source</button>
@@ -293,7 +401,10 @@ function onClick(e: MouseEvent) {
             <Icon name="copy" :size="13" />
           </button>
         </header>
-        <div v-if="modeOf(b.key) === 'preview'" class="art-mermaid">
+        <div v-if="b.streaming && modeOf(b.key) === 'preview'" class="art-stream small faint">
+          <span class="spin sm"></span> Building diagram…
+        </div>
+        <div v-else-if="modeOf(b.key) === 'preview'" class="art-mermaid">
           <div v-if="mermaidSvg[b.key]" class="mmd-svg" v-html="mermaidSvg[b.key]"></div>
           <p v-else-if="mermaidErr[b.key]" class="small muted">{{ mermaidErr[b.key] }}</p>
           <p v-else class="small faint">Rendering diagram…</p>
@@ -339,16 +450,27 @@ function onClick(e: MouseEvent) {
   background: var(--selected);
   color: var(--ink);
 }
+.art-title {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.art-stream {
+  padding: 18px 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface);
+}
 .art-frame {
   display: block;
   width: 100%;
-  height: 320px;
+  height: 280px;
   border: 0;
-  background: #ffffff;
+  background: var(--surface);
   transition: height var(--t-med) var(--ease-out);
 }
 .art-frame.tall {
-  height: 560px;
+  height: 620px;
 }
 .art-code {
   margin: 0;
@@ -493,5 +615,41 @@ function onClick(e: MouseEvent) {
 .md :deep(details > summary) {
   cursor: pointer;
   font-weight: 600;
+}
+.md :deep(kbd) {
+  display: inline-block;
+  padding: 1px 5px;
+  font: 600 11px/1.3 var(--mono, ui-monospace, monospace);
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--sunken);
+  color: var(--ink);
+}
+.md :deep(progress) {
+  width: 180px;
+  max-width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+  vertical-align: middle;
+}
+.md :deep(meter) {
+  width: 140px;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.md :deep(dl) {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 14px;
+  margin: 0.8em 0;
+}
+.md :deep(dt) {
+  font-weight: 600;
+  color: var(--ink);
+}
+.md :deep(dd) {
+  margin: 0;
+  color: var(--ink-2);
 }
 </style>
