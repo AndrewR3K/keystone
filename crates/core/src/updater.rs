@@ -193,6 +193,14 @@ pub fn normalize_repo(raw: &str) -> String {
     }
 }
 
+pub fn default_channel_for_version(version: &str) -> &'static str {
+    if parse_semver(version).map(|sv| !sv.pre.is_empty()).unwrap_or(false) {
+        "beta"
+    } else {
+        "stable"
+    }
+}
+
 pub fn normalize_channel(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "beta" | "prerelease" | "pre" | "canary" | "nightly" => "beta",
@@ -228,7 +236,10 @@ pub fn read_config(store: &Store) -> UpdateConfig {
         .trim()
         .to_string();
 
-    let channel = normalize_channel(&store.get_setting("update.channel").unwrap_or_default()).to_string();
+    let channel = match store.get_setting("update.channel") {
+        Some(ref raw) if !raw.trim().is_empty() => normalize_channel(raw).to_string(),
+        _ => default_channel_for_version(crate::VERSION).to_string(),
+    };
 
     let auto_check = match store.get_setting("update.auto_check").as_deref() {
         Some("false") | Some("0") => false,
@@ -868,12 +879,21 @@ fn fetch_latest_release_info(cfg: &UpdateConfig, token: &str) -> Result<ReleaseI
     }
 
     // 3. GitHub Releases API (supports beta prereleases, private repos with token, and asset fallback).
-    let api_url = if cfg.channel == "beta" {
-        format!("https://api.github.com/repos/{}/releases?per_page=15", cfg.repo)
+    let list_url = format!("https://api.github.com/repos/{}/releases?per_page=30", cfg.repo);
+    let raw_api = if cfg.channel == "beta" {
+        fetch_text(&list_url, token, "application/vnd.github+json")?
     } else {
-        format!("https://api.github.com/repos/{}/releases/latest", cfg.repo)
+        let latest_url = format!("https://api.github.com/repos/{}/releases/latest", cfg.repo);
+        match fetch_text(&latest_url, token, "application/vnd.github+json") {
+            Ok(txt) => txt,
+            Err(e) if e.contains("status code 404") => {
+                // GitHub returns 404 on `/releases/latest` when all published releases are prereleases.
+                // Re-check `/releases` so we report an honest message instead of falsely blaming repo privacy.
+                fetch_text(&list_url, token, "application/vnd.github+json")?
+            }
+            Err(e) => return Err(e),
+        }
     };
-    let raw_api = fetch_text(&api_url, token, "application/vnd.github+json")?;
     let parsed: Value = serde_json::from_str(&raw_api).map_err(|e| format!("Invalid GitHub Releases JSON: {}", e))?;
 
     let releases: Vec<Value> = if let Some(arr) = parsed.as_array() {
@@ -882,6 +902,17 @@ fn fetch_latest_release_info(cfg: &UpdateConfig, token: &str) -> Result<ReleaseI
         vec![parsed]
     };
     let Some(rel) = select_github_release(&releases, &cfg.channel) else {
+        let has_pre = releases.iter().any(|r| {
+            !r.get("draft").and_then(|x| x.as_bool()).unwrap_or(false)
+                && (r.get("prerelease").and_then(|x| x.as_bool()).unwrap_or(false)
+                    || parse_semver(&str_field(r, "tag_name")).map(|v| !v.pre.is_empty()).unwrap_or(false))
+        });
+        if cfg.channel == "stable" && has_pre {
+            return Err(format!(
+                "No stable release published yet in {} (only prereleases found — switch Channel to Beta in Settings → General → Updates).",
+                cfg.repo
+            ));
+        }
         return Err(format!("No published {} releases found in {}", cfg.channel, cfg.repo));
     };
 
@@ -1617,6 +1648,8 @@ mod tests {
         assert_eq!(normalize_channel("BETA"), "beta");
         assert_eq!(normalize_channel("prerelease"), "beta");
         assert_eq!(normalize_channel("stable"), "stable");
+        assert_eq!(default_channel_for_version("0.1.0-rc.9"), "beta");
+        assert_eq!(default_channel_for_version("0.1.0"), "stable");
     }
 
     #[test]
