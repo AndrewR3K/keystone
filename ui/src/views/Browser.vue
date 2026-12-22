@@ -24,6 +24,7 @@ import {
   runBrowserNavAction,
   selectBrowserTab,
   syncNativeBrowser,
+  toggleBrowserTabMute,
 } from '../browserBridge'
 import Icon from '../components/Icon.vue'
 import {
@@ -638,6 +639,23 @@ function closeDockedPane() {
   publishBrowserState()
 }
 
+function tabMenu(e: MouseEvent, t: { id: string; url: string; muted?: boolean }) {
+  const others = browserState.tabs.filter((x) => x.id !== t.id)
+  openMenu(e, [
+    {
+      label: t.muted ? 'Unmute tab' : 'Mute tab',
+      icon: t.muted ? 'volume' : 'volume-x',
+      run: () => void toggleBrowserTabMute(t.id),
+    },
+    t.url ? { label: 'Duplicate tab', icon: 'copy', run: () => addBrowserTab(t.url) } : null,
+    { sep: true },
+    { label: 'Close tab', icon: 'x', run: () => closeBrowserTab(t.id) },
+    others.length
+      ? { label: 'Close other tabs', icon: 'x', run: () => others.forEach((x) => closeBrowserTab(x.id)) }
+      : null,
+  ])
+}
+
 function bookmarkMenu(e: MouseEvent, b: Bookmark) {
   openMenu(e, [
     { label: 'Open in new tab', icon: 'plus', run: () => addBrowserTab(b.url) },
@@ -774,12 +792,24 @@ onBeforeUnmount(() => {
           v-for="t in browserState.tabs"
           :key="t.id"
           class="br-tab"
-          :class="{ on: t.id === browserState.activeId }"
+          :class="{ on: t.id === browserState.activeId, muted: !!t.muted }"
           @click="selectBrowserTab(t.id)"
+          @contextmenu.prevent="tabMenu($event, t)"
         >
           <Icon name="globe" :size="13" />
           <span class="truncate">{{ t.title || 'New tab' }}</span>
           <span v-if="(t.consoleErrors || 0) + (t.networkErrors || 0) > 0" class="tab-err-dot" :title="(t.consoleErrors || 0) + ' console, ' + (t.networkErrors || 0) + ' network errors'"></span>
+          <button
+            type="button"
+            class="icon-btn br-mute"
+            :class="{ on: !!t.muted }"
+            :aria-label="t.muted ? 'Unmute tab' : 'Mute tab'"
+            :aria-pressed="!!t.muted"
+            v-tip.bottom="t.muted ? 'Unmute tab' : 'Mute tab'"
+            @click.stop="toggleBrowserTabMute(t.id)"
+          >
+            <Icon :name="t.muted ? 'volume-x' : 'volume'" :size="12" />
+          </button>
           <button class="icon-btn br-x" aria-label="Close tab" @click.stop="closeBrowserTab(t.id)"><Icon name="x" :size="12" /></button>
         </div>
         <button v-tip="'New tab'" class="icon-btn" aria-label="New tab" @click="addBrowserTab('')"><Icon name="plus" :size="15" /></button>
@@ -1242,6 +1272,22 @@ onBeforeUnmount(() => {
 .br-x {
   width: 20px;
   height: 20px;
+}
+.br-mute {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  opacity: 0;
+  transition: opacity var(--t-fast) ease;
+}
+.br-tab:hover .br-mute,
+.br-tab.on .br-mute,
+.br-mute:focus-visible,
+.br-mute.on {
+  opacity: 1;
+}
+.br-mute.on {
+  color: var(--warn);
 }
 .br-nav {
   display: flex;

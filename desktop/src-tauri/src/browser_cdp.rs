@@ -85,6 +85,7 @@ struct TabTelemetry {
     dialogs: VecDeque<DialogEntry>,
     nav: NavStatus,
     emulation: Option<Value>,
+    muted: bool,
 }
 
 impl TabTelemetry {
@@ -118,6 +119,15 @@ impl BrowserRuntime {
 
     pub fn remove_tab(&self, id: &str) {
         self.lock().remove(id);
+    }
+
+    pub fn set_muted(&self, id: &str, muted: bool) {
+        let mut map = self.lock();
+        map.entry(id.to_string()).or_default().muted = muted;
+    }
+
+    pub fn is_muted(&self, id: &str) -> bool {
+        self.lock().get(id).map(|t| t.muted).unwrap_or(false)
     }
 
     pub fn begin_navigation(&self, id: &str, url: &str) -> u64 {
@@ -494,6 +504,118 @@ fn web_error_name(status: webview2_com::Microsoft::Web::WebView2::Win32::COREWEB
         COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED => "ERR_CERT_REVOKED".into(),
         COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR => "ERR_UNEXPECTED".into(),
         other => format!("WebErrorStatus({})", other.0),
+    }
+}
+
+/// Pure DOM media/WebAudio mute helper injected on non-Windows WebViews (zero IPC access).
+/// Windows WebView2 uses native engine-level `ICoreWebView2_8::SetIsMuted` instead.
+#[cfg(not(windows))]
+pub const MUTE_INIT_SCRIPT: &str = r#"(function(){
+  if (window.__ksMuteInit) return;
+  window.__ksMuteInit = true;
+  var muted = false;
+  var prevMuted = new WeakMap();
+  var audioCtxs = new Set();
+  var suspendedByMute = new WeakSet();
+  var origPlay = HTMLMediaElement.prototype.play;
+  var applyEl = function(el) {
+    if (!el || !(el instanceof HTMLMediaElement)) return;
+    if (muted) {
+      if (!prevMuted.has(el)) prevMuted.set(el, !!el.muted);
+      if (!el.muted) el.muted = true;
+    } else if (prevMuted.has(el)) {
+      el.muted = prevMuted.get(el);
+      prevMuted.delete(el);
+    }
+  };
+  var scan = function() {
+    var list = document.querySelectorAll ? document.querySelectorAll('audio,video') : [];
+    for (var i = 0; i < list.length; i++) applyEl(list[i]);
+  };
+  var wrapCtx = function(name) {
+    var Orig = window[name];
+    if (typeof Orig !== 'function') return;
+    function Wrapped() {
+      var args = Array.prototype.slice.call(arguments);
+      var ctx = new (Function.prototype.bind.apply(Orig, [null].concat(args)))();
+      try {
+        audioCtxs.add(ctx);
+        if (muted && ctx.state === 'running' && ctx.suspend) {
+          suspendedByMute.add(ctx);
+          ctx.suspend().catch(function(){});
+        }
+      } catch (e) {}
+      return ctx;
+    }
+    Wrapped.prototype = Orig.prototype;
+    try { Object.defineProperty(Wrapped, 'name', { value: name }); } catch (e) {}
+    window[name] = Wrapped;
+  };
+  wrapCtx('AudioContext');
+  wrapCtx('webkitAudioContext');
+  document.addEventListener('play', function(ev) {
+    if (muted) applyEl(ev.target);
+  }, true);
+  if (typeof origPlay === 'function') {
+    HTMLMediaElement.prototype.play = function() {
+      if (muted) applyEl(this);
+      return origPlay.apply(this, arguments);
+    };
+  }
+  window.__ksSetMuted = function(on) {
+    muted = !!on;
+    scan();
+    audioCtxs.forEach(function(ctx) {
+      try {
+        if (muted) {
+          if (ctx.state === 'running' && ctx.suspend) {
+            suspendedByMute.add(ctx);
+            ctx.suspend().catch(function(){});
+          }
+        } else if (suspendedByMute.has(ctx) && ctx.resume) {
+          suspendedByMute.delete(ctx);
+          ctx.resume().catch(function(){});
+        }
+      } catch (e) {}
+    });
+  };
+  var obs = new MutationObserver(function() { if (muted) scan(); });
+  var attach = function() {
+    if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true });
+    if (muted) scan();
+  };
+  if (document.documentElement) attach();
+  else document.addEventListener('DOMContentLoaded', attach, { once: true });
+})();"#;
+
+#[cfg(not(windows))]
+pub fn mute_eval_script(muted: bool) -> String {
+    format!("{}\nif (window.__ksSetMuted) window.__ksSetMuted({});", MUTE_INIT_SCRIPT, if muted { "true" } else { "false" })
+}
+
+/// Apply native engine-level mute on Windows WebView2 (`ICoreWebView2_8::SetIsMuted`),
+/// or DOM/WebAudio mute on macOS/Linux WebViews.
+pub fn set_tab_muted(wv: &Webview, muted: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        wv.with_webview(move |platform_wv| {
+            use webview2_com::Microsoft::Web::WebView2::Win32::*;
+            use windows_core::Interface;
+            let res = (|| {
+                let controller = platform_wv.controller();
+                let core = unsafe { controller.CoreWebView2() }.map_err(|e| e.to_string())?;
+                let core8: ICoreWebView2_8 = core.cast().map_err(|e| format!("WebView2 mute requires Runtime 90+: {}", e))?;
+                unsafe { core8.SetIsMuted(muted) }.map_err(|e| e.to_string())
+            })();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Could not access WebView2: {}", e))?;
+        return rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| Err("Timed out muting tab".into()));
+    }
+    #[cfg(not(windows))]
+    {
+        wv.eval(&mute_eval_script(muted)).map_err(|e| format!("Could not mute tab: {}", e))
     }
 }
 

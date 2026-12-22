@@ -19,6 +19,7 @@ export interface BrowserTab {
   networkErrors?: number
   emulation?: Record<string, any> | null
   openDialog?: { kind: string; message: string; default_prompt?: string } | null
+  muted?: boolean
 }
 
 export const tauriCore = () => (window as any).__TAURI__?.core
@@ -221,6 +222,21 @@ function applyMetaToTab(tab: BrowserTab, p: any) {
   if (typeof p.network_errors === 'number') tab.networkErrors = p.network_errors
   if ('emulation' in p) tab.emulation = p.emulation || null
   if ('open_dialog' in p) tab.openDialog = p.open_dialog || null
+}
+
+export async function setBrowserTabMute(id: string, muted: boolean) {
+  const tab = browserState.tabs.find((t) => t.id === id)
+  if (!tab) return
+  tab.muted = muted
+  if (hasNativeBrowser.value) {
+    await invokeBrowser('browser_set_muted', { id, muted }).catch(() => {})
+  }
+}
+
+export function toggleBrowserTabMute(id: string) {
+  const tab = browserState.tabs.find((t) => t.id === id)
+  if (!tab) return
+  return setBrowserTabMute(id, !tab.muted)
 }
 
 export async function selectBrowserTab(id: string) {

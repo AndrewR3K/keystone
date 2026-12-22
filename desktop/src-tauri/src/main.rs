@@ -295,7 +295,10 @@ async fn browser_open(
         // Start on about:blank so CDP Console/Network/NavigationCompleted hooks attach BEFORE the first navigation.
         let blank: tauri::Url = "about:blank".parse().unwrap();
         let builder = WebviewBuilder::new(&label, WebviewUrl::External(blank))
-            .data_directory(profile_dir)
+            .data_directory(profile_dir);
+        #[cfg(not(windows))]
+        let builder = builder.initialization_script(browser_cdp::MUTE_INIT_SCRIPT);
+        let builder = builder
             .on_navigation(move |u| {
                 if is_blocked_browser_url(u, ks_port_nav) {
                     return false;
@@ -313,6 +316,9 @@ async fn browser_open(
                     #[cfg(not(windows))]
                     if matches!(payload.event(), PageLoadEvent::Finished) {
                         let _ = wv_ref.eval(browser_cdp::NON_WIN_TELEMETRY_HOOK);
+                        if rt_load.is_muted(&id_load) {
+                            let _ = wv_ref.eval(&browser_cdp::mute_eval_script(true));
+                        }
                         rt_load.finish_navigation(
                             &app_load,
                             &id_load,
@@ -345,6 +351,9 @@ async fn browser_open(
 
         let wv = win.add_child(builder, pos, size).map_err(|e| format!("Could not open browser pane: {}", e))?;
         browser_cdp::attach_tab_cdp(&wv, app.clone(), rt.clone(), id.clone());
+        if rt.is_muted(&id) {
+            let _ = browser_cdp::set_tab_muted(&wv, true);
+        }
         // Give CDP domain enable messages a brief moment on the UI thread before starting navigation.
         let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(60))).await;
         let seq = rt.begin_navigation(&id, parsed.as_str());
@@ -773,6 +782,18 @@ async fn browser_dialog(app: AppHandle, id: String, accept: bool, prompt_text: O
     Ok(json!({ "ok": true, "accept": accept }))
 }
 
+/// Mute or unmute audio for a single browser tab webview (remembered across navigations).
+#[tauri::command]
+async fn browser_set_muted(app: AppHandle, id: String, muted: bool) -> Result<Value, String> {
+    let label = browser_label(&id)?;
+    let rt = app.state::<Arc<BrowserRuntime>>().inner().clone();
+    rt.set_muted(&id, muted);
+    if let Some(wv) = app.get_webview(&label) {
+        browser_cdp::set_tab_muted(&wv, muted)?;
+    }
+    Ok(json!({ "ok": true, "id": id, "muted": muted }))
+}
+
 /// Return current navigation status, HTTP code, error state, and live telemetry counts for a tab.
 #[tauri::command]
 async fn browser_nav_status(app: AppHandle, id: String) -> Result<Value, String> {
@@ -836,6 +857,7 @@ fn main() {
             browser_upload,
             browser_emulate,
             browser_dialog,
+            browser_set_muted,
             browser_nav_status,
             app_hide_to_tray,
             app_quit,
