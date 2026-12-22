@@ -81,8 +81,10 @@ export async function restoreTabs(projectId: string) {
 }
 
 async function fill(tab: Tab) {
-  const { monaco, languageFor } = await loadMonaco()
-  const r = await api.get('fs/read' + qs({ project: tab.projectId, path: tab.path }))
+  const [{ monaco, languageFor }, r] = await Promise.all([
+    loadMonaco(),
+    api.get('fs/read' + qs({ project: tab.projectId, path: tab.path })),
+  ])
   tab.kind = r.kind
   tab.mtime = r.mtime_ms
   tab.size = r.size

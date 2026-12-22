@@ -80,6 +80,7 @@ let differ: M.editor.IStandaloneDiffEditor | null = null
 let headModel: M.editor.ITextModel | null = null
 let shownKey = ''
 let applyTheme: ((dark: boolean) => void) | null = null
+let booting = false
 
 const status = reactive({ line: 1, col: 1, sel: 0, lang: '', eol: 'LF', indent: '' })
 const selBar = reactive({ open: false, startLine: 0, endLine: 0, text: '', x: 0, y: 0 })
@@ -607,22 +608,28 @@ function wire(e: M.editor.IStandaloneCodeEditor) {
 }
 
 async function boot() {
+  if (booting || editor) return
+  booting = true
   try {
-    const m = await loadMonaco()
-    monaco = m.monaco
-    applyTheme = m.applyEditorTheme
-    readDark()
+    if (!monaco) {
+      const m = await loadMonaco()
+      monaco = m.monaco
+      applyTheme = m.applyEditorTheme
+      readDark()
+      // The editor measures characters once; measure again when the web font has arrived.
+      document.fonts?.ready.then(() => monaco?.editor.remeasureFonts())
+    }
     await nextTick()
-    if (!host.value) return
+    if (!host.value || editor) return
     editor = monaco.editor.create(host.value, { ...EDITOR_OPTIONS, model: null })
     wire(editor)
-    // The editor measures characters once; measure again when the web font has arrived.
-    document.fonts?.ready.then(() => monaco?.editor.remeasureFonts())
     ready.value = true
     if (project.value) await restoreTabs(project.value.id)
     attach()
   } catch (e: any) {
     loadError.value = e?.message || String(e)
+  } finally {
+    booting = false
   }
 }
 
@@ -686,6 +693,24 @@ watch(
 watch(
   () => tab.value?.path,
   () => nextTick(() => strip.value?.querySelector('.tab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })),
+)
+watch(
+  host,
+  (el) => {
+    if (el) {
+      if (!editor) void boot()
+    } else if (editor || differ) {
+      headModel?.dispose()
+      headModel = null
+      differ?.dispose()
+      differ = null
+      editor?.dispose()
+      editor = null
+      shownKey = ''
+      ready.value = false
+    }
+  },
+  { flush: 'post' },
 )
 watch(
   () => project.value?.id,
