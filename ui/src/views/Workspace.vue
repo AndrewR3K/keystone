@@ -745,6 +745,10 @@ function apply(events: any[], fresh: boolean) {
         if (ev.kind === 'turn_end') {
           stopping.value = false
           livePhase.value = null
+          for (const it of items.value) {
+            if (it.kind === 'tool' && it.status === 'running') it.status = 'ok'
+            if (it.kind === 'thinking' && it.streaming) it.streaming = false
+          }
           collapseAutoOpenedThoughts()
           act('git:refresh')
           loadThreads()

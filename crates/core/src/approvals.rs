@@ -1569,7 +1569,8 @@ pub fn ask_user_blocking(
         status: "pending".into(),
     };
     let decision = eng.approvals.request_and_wait(eng, req, cancel_flag);
-    let formatted = format_user_answers(&questions, &decision);
+    let mut formatted = format_user_answers(&questions, &decision);
+    formatted["thread_id"] = json!(eff_tid);
 
     // Persist a clean Q&A recap event in the thread timeline (unless the entire turn was stopped).
     if !decision.action.eq_ignore_ascii_case("cancel") {

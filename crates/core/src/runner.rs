@@ -1056,6 +1056,8 @@ fn run_codex_app_server(
             };
             cmd.args(["-c", &format!("mcp_servers.keystone.command={}", cli_toml)]);
             cmd.args(["-c", mcp_args]);
+            cmd.args(["-c", "mcp_servers.keystone.startup_timeout_sec=30"]);
+            cmd.args(["-c", "mcp_servers.keystone.tool_timeout_sec=1860"]);
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
             let tid_toml = serde_json::to_string(&thread.id).unwrap_or_default();
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_THREAD_ID={}", tid_toml)]);
@@ -1791,6 +1793,8 @@ fn run_codex_exec(sink: &mut Sink, seat: &Seat, thread: &Thread, project: &Proje
             };
             cmd.args(["-c", &format!("mcp_servers.keystone.command={}", cli_toml)]);
             cmd.args(["-c", mcp_args]);
+            cmd.args(["-c", "mcp_servers.keystone.startup_timeout_sec=30"]);
+            cmd.args(["-c", "mcp_servers.keystone.tool_timeout_sec=1860"]);
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_API_URL={}", url_toml)]);
             let tid_toml = serde_json::to_string(&thread.id).unwrap_or_default();
             cmd.args(["-c", &format!("mcp_servers.keystone.env.KEYSTONE_THREAD_ID={}", tid_toml)]);

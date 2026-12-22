@@ -2228,7 +2228,21 @@ fn api(eng: &Arc<Engine>, method: &Method, path: &str, q: &Query, body: &Value, 
             let project_id = bs("project_id");
             let seat = if bs("seat").is_empty() { "agent".to_string() } else { bs("seat") };
             let title = bs("title");
-            from_res(approvals::ask_user_blocking(eng, &thread_id, &project_id, &seat, &title, body, None))
+            let res = approvals::ask_user_blocking(eng, &thread_id, &project_id, &seat, &title, body, None);
+            // Safety net: if the calling CLI timed out or finished its turn before the user answered,
+            // auto-continue the thread with their answers instead of dropping them on a closed socket.
+            if let Ok(ref formatted) = res {
+                let eff_tid = formatted.get("thread_id").and_then(|x| x.as_str()).unwrap_or(&thread_id);
+                let cancelled = formatted.get("cancelled").and_then(|x| x.as_bool()).unwrap_or(false);
+                let skipped = formatted.get("skipped").and_then(|x| x.as_bool()).unwrap_or(false);
+                if !cancelled && !skipped && !eff_tid.is_empty() && !eng.hub.is_running(eff_tid) {
+                    let summary = formatted.get("summary").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                    if !summary.is_empty() {
+                        let _ = runner::send(eng, eff_tid, &summary, false);
+                    }
+                }
+            }
+            from_res(res)
         }
         (Method::Post, ["approvals", "hook"]) => {
             let thread_id = bs("thread_id");
