@@ -155,7 +155,10 @@ impl Tok {
         let cw5 = (self.cw - self.cw1h).max(0) as f64;
         self.inp as f64 + cw5 * 1.25 + self.cw1h as f64 * 2.0 + self.cr as f64 * 0.1 + self.out as f64 * 5.0
     }
-    fn cost(&self, prices: &[Price], live: &[crate::pricing::LiveModelEntry], model: &str) -> Option<f64> {
+    fn cost(&self, prices: &[Price], live: &[crate::pricing::LiveModelEntry], provider: &str, model: &str) -> Option<f64> {
+        if provider == "ollama" {
+            return Some(0.0);
+        }
         let m = model.trim().to_lowercase();
         if m.is_empty() {
             return None;
@@ -204,9 +207,9 @@ struct Acc {
 }
 
 impl Acc {
-    fn add(&mut self, t: &Tok, prices: &[Price], live: &[crate::pricing::LiveModelEntry], model: &str) {
+    fn add(&mut self, t: &Tok, prices: &[Price], live: &[crate::pricing::LiveModelEntry], provider: &str, model: &str) {
         self.tok.add(t);
-        match t.cost(prices, live, model) {
+        match t.cost(prices, live, provider, model) {
             Some(c) => self.cost += c,
             None => self.unpriced_weight += t.weight(),
         }
@@ -264,7 +267,7 @@ struct UsageRow {
 #[derive(Default)]
 struct FileResult {
     path: String,
-    provider: &'static str,
+    provider: String,
     mtime: i64,
     size: u64,
     session: String,
@@ -335,7 +338,7 @@ struct CCache {
 }
 
 fn parse_claude(path: &Path, fallback_day: &str) -> FileResult {
-    let mut res = FileResult { provider: "claude", ..Default::default() };
+    let mut res = FileResult { provider: "claude".into(), ..Default::default() };
     let Ok(f) = std::fs::File::open(path) else { return res };
     let mut reader = BufReader::with_capacity(1 << 20, f);
     let mut line: Vec<u8> = Vec::with_capacity(1 << 16);
@@ -459,7 +462,7 @@ fn head_has(line: &[u8], needle: &[u8], within: usize) -> bool {
 }
 
 fn parse_codex(path: &Path, fallback_day: &str) -> FileResult {
-    let mut res = FileResult { provider: "codex", ..Default::default() };
+    let mut res = FileResult { provider: "codex".into(), ..Default::default() };
     let Ok(f) = std::fs::File::open(path) else { return res };
     let mut reader = BufReader::with_capacity(1 << 20, f);
     let mut line: Vec<u8> = Vec::with_capacity(1 << 16);
@@ -646,6 +649,107 @@ fn store_result(eng: &Engine, r: &FileResult) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Index persisted `turn_end` events from Keystone threads for providers without local JSONL logs
+/// (`antigravity`, `gemini`, `copilot`, `openrouter`, `ollama`). Skips `claude` and `codex` to avoid double-counting.
+fn sync_keystone_turns(eng: &Engine) -> Result<(), String> {
+    let mut known: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut rows_by_thread: HashMap<String, (String, String, i64, Vec<UsageRow>)> = HashMap::new();
+    {
+        let c = eng.store.conn();
+        if let Ok(mut st) = c.prepare("SELECT path, mtime, size FROM audit_files WHERE path LIKE 'keystone://thread/%'") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))) {
+                for (path, mtime, size) in rows.flatten() {
+                    known.insert(path, (mtime, size));
+                }
+            }
+        }
+        let mut st = c
+            .prepare(
+                "SELECT t.id, t.seat, COALESCE(p.path, ''), e.seq, e.ts, e.data \
+                 FROM events e \
+                 JOIN threads t ON t.id = e.thread_id \
+                 LEFT JOIN projects p ON p.id = t.project_id \
+                 WHERE e.kind = 'turn_end' \
+                 ORDER BY t.id, e.seq",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for (tid, tseat, proj, seq, ts, raw) in rows.flatten() {
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+            let seat = v
+                .get("seat")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(tseat.as_str())
+                .trim()
+                .to_ascii_lowercase();
+            if seat.is_empty() || seat == "claude" || seat == "codex" {
+                continue;
+            }
+            let u = &v["usage"];
+            let inp = u.get("input").and_then(|x| x.as_i64()).unwrap_or(0).max(0);
+            let cr = u.get("cache_read").and_then(|x| x.as_i64()).unwrap_or(0).max(0);
+            let cw = u.get("cache_write").and_then(|x| x.as_i64()).unwrap_or(0).max(0);
+            let out = u.get("output").and_then(|x| x.as_i64()).unwrap_or(0).max(0);
+            if inp + cr + cw + out <= 0 {
+                continue;
+            }
+            let model = v.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let ctx = v.get("ctx_tokens").and_then(|x| x.as_i64()).unwrap_or(inp + cr + cw + out);
+            let day = day_from_unix(ts / 1000);
+            let entry = rows_by_thread.entry(tid.clone()).or_insert_with(|| (seat.clone(), proj.clone(), 0, vec![]));
+            entry.0 = seat;
+            if entry.1.is_empty() && !proj.is_empty() {
+                entry.1 = proj;
+            }
+            entry.2 = entry.2.max(ts);
+            entry.3.push(UsageRow {
+                key: format!("k:{}:{}", tid, seq),
+                day,
+                model,
+                inp,
+                cw,
+                cw1h: 0,
+                cr,
+                out,
+                reason: 0,
+                ctx,
+                side: false,
+            });
+        }
+    }
+    for (tid, (seat, proj, max_ts, usage)) in rows_by_thread {
+        let vpath = format!("keystone://thread/{}", tid);
+        let size = usage.len() as i64;
+        if known.get(&vpath) == Some(&(max_ts, size)) {
+            continue;
+        }
+        let r = FileResult {
+            path: vpath,
+            provider: seat,
+            mtime: max_ts,
+            size: usage.len() as u64,
+            session: tid,
+            project: if proj.is_empty() { "General".into() } else { proj },
+            usage,
+            ..Default::default()
+        };
+        store_result(eng, &r).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Ingest new or changed log files. Returns false if a scan is already running.
 pub fn start_scan(eng: &Arc<Engine>) -> bool {
     if eng.audit.running.swap(true, Ordering::SeqCst) {
@@ -706,7 +810,7 @@ fn scan(eng: &Arc<Engine>) -> Result<(), String> {
         st.bytes_total = work.iter().map(|w| w.3).sum();
     }
     if work.is_empty() {
-        return Ok(());
+        return sync_keystone_turns(eng);
     }
     let queue = Arc::new(Mutex::new(work));
     let (tx, rx) = mpsc::channel::<FileResult>();
@@ -757,6 +861,11 @@ fn scan(eng: &Arc<Engine>) -> Result<(), String> {
     for h in handles {
         let _ = h.join();
     }
+    if let Err(e) = sync_keystone_turns(eng) {
+        if first_err.is_empty() {
+            first_err = e;
+        }
+    }
     if first_err.is_empty() {
         Ok(())
     } else {
@@ -787,12 +896,15 @@ fn top_tier(model: &str) -> bool {
     m.contains("opus") || m.contains("fable") || m.contains("mythos") || m.contains("astra")
 }
 
-/// Build the audit report for the last `days` days. `provider` is "all", "claude" or "codex".
+/// Build the audit report for the last `days` days. `provider` is "all" or any seat id.
 pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     let prices = load_prices(eng);
     let live = crate::pricing::load_live_catalog(&eng.store);
     let cutoff = days_ago(days.max(1) - 1);
-    let pf = if provider == "claude" || provider == "codex" { provider } else { "" };
+    let pf = match provider {
+        "claude" | "codex" | "antigravity" | "gemini" | "copilot" | "openrouter" | "ollama" => provider,
+        _ => "",
+    };
     let c = eng.store.conn();
     let filter = "day >= ?1 AND (?2 = '' OR provider = ?2)";
 
@@ -811,13 +923,13 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
         });
         if let Ok(rows) = rows {
             for (prov, model, t) in rows.flatten() {
-                total.add(&t, &prices, &live, &model);
-                by_provider.entry(prov.clone()).or_default().add(&t, &prices, &live, &model);
+                total.add(&t, &prices, &live, &prov, &model);
+                by_provider.entry(prov.clone()).or_default().add(&t, &prices, &live, &prov, &model);
                 if top_tier(&model) {
                     top_weight += t.weight();
-                    top_cost += t.cost(&prices, &live, &model).unwrap_or(0.0);
+                    top_cost += t.cost(&prices, &live, &prov, &model).unwrap_or(0.0);
                 }
-                let cost = t.cost(&prices, &live, &model);
+                let cost = t.cost(&prices, &live, &prov, &model);
                 models.push((prov, model, t, cost));
             }
         }
@@ -825,9 +937,9 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     models.sort_by(|a, b| b.2.weight().partial_cmp(&a.2.weight()).unwrap_or(std::cmp::Ordering::Equal));
     let all_priced = total.unpriced_weight < total.tok.weight() * 0.01 + 1.0;
     let metric = if all_priced && total.cost > 0.0 { "cost" } else { "weight" };
-    let val = |t: &Tok, model: &str| -> f64 {
+    let val = |t: &Tok, prov: &str, model: &str| -> f64 {
         if metric == "cost" {
-            t.cost(&prices, &live, model).unwrap_or(0.0)
+            t.cost(&prices, &live, prov, model).unwrap_or(0.0)
         } else {
             t.weight()
         }
@@ -838,11 +950,12 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     if let Ok(mut st) = c.prepare(&format!("SELECT day, provider, model, {} FROM audit_usage WHERE {} GROUP BY day, provider, model ORDER BY day", SUMS, filter)) {
         let rows = st.query_map(params![cutoff, pf], |r| {
             let prov: String = r.get(1)?;
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(2)?, tok_from(r, 3, prov == "claude")?))
+            let is_c = prov == "claude";
+            Ok((r.get::<_, String>(0)?, prov, r.get::<_, String>(2)?, tok_from(r, 3, is_c)?))
         });
         if let Ok(rows) = rows {
-            for (day, model, t) in rows.flatten() {
-                day_rows.push(json!({ "day": day, "model": model, "value": val(&t, &model), "total": t.total(), "requests": t.requests }));
+            for (day, prov, model, t) in rows.flatten() {
+                day_rows.push(json!({ "day": day, "model": model, "value": val(&t, &prov, &model), "total": t.total(), "requests": t.requests }));
             }
         }
     }
@@ -852,13 +965,14 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
     if let Ok(mut st) = c.prepare(&format!("SELECT project, provider, model, {} FROM audit_usage WHERE {} GROUP BY project, provider, model", SUMS, filter)) {
         let rows = st.query_map(params![cutoff, pf], |r| {
             let prov: String = r.get(1)?;
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(2)?, tok_from(r, 3, prov == "claude")?))
+            let is_c = prov == "claude";
+            Ok((r.get::<_, String>(0)?, prov, r.get::<_, String>(2)?, tok_from(r, 3, is_c)?))
         });
         if let Ok(rows) = rows {
-            for (project, model, t) in rows.flatten() {
+            for (project, prov, model, t) in rows.flatten() {
                 let e = projects.entry(project).or_default();
-                e.0.add(&t, &prices, &live, &model);
-                e.1 += val(&t, &model);
+                e.0.add(&t, &prices, &live, &prov, &model);
+                e.1 += val(&t, &prov, &model);
             }
         }
     }
@@ -910,8 +1024,8 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
                     model: String::new(),
                     model_w: -1.0,
                 });
-                e.acc.add(&t, &prices, &live, &model);
-                e.value += val(&t, &model);
+                e.acc.add(&t, &prices, &live, &prov, &model);
+                e.value += val(&t, &prov, &model);
                 e.peak_ctx = e.peak_ctx.max(peak);
                 if first < e.first {
                     e.first = first;
@@ -1161,7 +1275,7 @@ pub fn report(eng: &Engine, days: i64, provider: &str) -> Value {
             j["provider"] = json!(prov);
             j["model"] = json!(model);
             j["cost"] = json!(cost);
-            j["value"] = json!(val(t, model));
+            j["value"] = json!(val(t, prov, model));
             j["top_tier"] = json!(top_tier(model));
             j
         }).collect::<Vec<_>>(),
@@ -1236,11 +1350,11 @@ mod tests {
     fn dotted_models_match_hyphenated_prices_and_live_fallback() {
         let prices = default_prices();
         let astra = Tok { inp: 26_700_000, cw: 11_900, cw1h: 0, cr: 1_840_000_000, out: 3_440_000, requests: 13_091 };
-        let c = astra.cost(&prices, &[], "gpt-6.3-astra").expect("gpt-6.3-astra should match gpt-6-3-astra");
+        let c = astra.cost(&prices, &[], "codex", "gpt-6.3-astra").expect("gpt-6.3-astra should match gpt-6-3-astra");
         assert!((c - 578.35).abs() < 0.05, "unexpected cost: {}", c);
 
         let sonnet = Tok { inp: 1_000_000, cw: 0, cw1h: 0, cr: 0, out: 1_000_000, requests: 1 };
-        let sc = sonnet.cost(&prices, &[], "claude-sonnet-5.5").expect("claude-sonnet-5.5 should match sonnet-5-5");
+        let sc = sonnet.cost(&prices, &[], "copilot", "claude-sonnet-5.5").expect("claude-sonnet-5.5 should match sonnet-5-5");
         assert!((sc - 12.0).abs() < 0.001, "unexpected sonnet cost: {}", sc);
 
         let live = vec![crate::pricing::LiveModelEntry {
@@ -1254,8 +1368,9 @@ mod tests {
             supports_image_out: false,
             supports_tools: true,
         }];
-        let lc = sonnet.cost(&prices, &live, "gpt-6.2-sol").expect("exact live slug fallback should match");
+        let lc = sonnet.cost(&prices, &live, "openrouter", "gpt-6.2-sol").expect("exact live slug fallback should match");
         assert!((lc - 7.5).abs() < 0.001, "unexpected live cost: {}", lc);
-        assert!(sonnet.cost(&prices, &live, "codex-auto-review").is_none());
+        assert_eq!(sonnet.cost(&prices, &live, "ollama", "qwen3:8b"), Some(0.0));
+        assert!(sonnet.cost(&prices, &live, "codex", "codex-auto-review").is_none());
     }
 }

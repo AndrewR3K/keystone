@@ -248,10 +248,20 @@ onBeforeUnmount(() => {
 
             <template v-if="g.needsCheck">
               <div class="lp-check-row">
-                <span class="faint tiny">{{ g.seatId === 'gemini' ? 'Quota buckets load on first check.' : '5-hour & weekly windows load on first turn or check.' }}</span>
+                <span class="faint tiny">{{
+                  g.seatId === 'gemini' || g.seatId === 'antigravity'
+                    ? 'Quota buckets load on first check.'
+                    : g.seatId === 'copilot'
+                      ? 'Loads on Refresh (via gh api).'
+                      : g.seatId === 'openrouter'
+                        ? 'Click Check now to load credits.'
+                        : g.seatId === 'codex'
+                          ? 'Loads from Codex sessions on first turn.'
+                          : '5-hour & weekly windows load on first turn or check.'
+                }}</span>
                 <button type="button" class="btn sm" :disabled="refreshing" @click="fetchLimits(g.seatId === 'claude')">
-                  <span v-if="probingClaude" class="spin sm"></span>
-                  <span>{{ probingClaude ? 'Checking' : 'Check now' }}</span>
+                  <span v-if="g.seatId === 'claude' ? probingClaude : refreshing" class="spin sm"></span>
+                  <span>{{ (g.seatId === 'claude' ? probingClaude : refreshing) ? 'Checking' : 'Check now' }}</span>
                 </button>
               </div>
             </template>

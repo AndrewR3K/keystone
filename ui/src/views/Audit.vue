@@ -100,6 +100,31 @@ function copyMenu(e: MouseEvent, items: [string, string][]) {
   )
 }
 
+const PROVIDER_LABEL: Record<string, string> = {
+  all: 'All seats',
+  claude: 'Claude Code',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  gemini: 'Gemini',
+  copilot: 'Copilot',
+  openrouter: 'OpenRouter',
+  ollama: 'Ollama',
+}
+const seatTabs = computed(() => {
+  const order = ['claude', 'codex', 'antigravity', 'gemini', 'copilot', 'openrouter', 'ollama']
+  const configured = state.seats
+    .filter((s) => s.kind !== 'tool' && !s.hidden && (s.installed || s.auth?.state === 'ok'))
+    .map((s) => s.id)
+  const seenInData = (rep.value?.providers || []).map((p: any) => String(p.provider || ''))
+  const ids = new Set<string>(['claude', 'codex', ...configured, ...seenInData].filter(Boolean))
+  const sorted = [...ids].sort((a, b) => {
+    const ia = order.indexOf(a)
+    const ib = order.indexOf(b)
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b)
+  })
+  return ['all', ...sorted].map((id) => ({ id, label: PROVIDER_LABEL[id] || id }))
+})
+
 const isCost = computed(() => rep.value?.metric === 'cost')
 const fmt = (v: number) => (isCost.value ? money(v) : tokens(v))
 const hasCost = computed(() => (rep.value?.totals?.cost || 0) > 0)
@@ -164,13 +189,13 @@ const levelClass: Record<string, string> = { high: 'bad', medium: 'warn', good: 
         <div>
           <h1>Spend audit</h1>
           <p>
-            Where your tokens went, read from all Claude Code and Codex session logs on this machine (across accounts). Nothing is uploaded.
+            Where your tokens went across all accounts — from Claude Code &amp; Codex logs plus Keystone turns for every other configured provider. Nothing is uploaded.
           </p>
         </div>
         <div class="filters">
           <div class="seg" role="group" aria-label="Seat">
-            <button v-for="p in ['all', 'claude', 'codex']" :key="p" :aria-pressed="provider === p" @click="provider = p">
-              {{ p === 'all' ? 'All seats' : p === 'claude' ? 'Claude Code' : 'Codex' }}
+            <button v-for="t in seatTabs" :key="t.id" :aria-pressed="provider === t.id" @click="provider = t.id">
+              {{ t.label }}
             </button>
           </div>
           <div class="seg" role="group" aria-label="Period">
@@ -201,7 +226,7 @@ const levelClass: Record<string, string> = { high: 'bad', medium: 'warn', good: 
 
       <div v-else-if="!rep.totals.requests" class="panel empty">
         <h3>No agent activity in this period</h3>
-        <p>Keystone looks in <code>~/.claude/projects</code> and <code>~/.codex/sessions</code>. Try a longer period, or rescan after your next session.</p>
+        <p>Keystone reads local logs for Claude Code (<code>~/.claude/projects</code>) and Codex (<code>~/.codex/sessions</code>), plus turns run inside Keystone for Antigravity, Gemini, Copilot, OpenRouter, and Ollama.</p>
         <div class="empty-act">
           <button v-if="days < 90" class="btn" @click="days = 90">Look at 90 days</button>
           <button class="btn" :disabled="scanning" @click="scan(true)"><Icon name="refresh" /> Rescan</button>
@@ -404,7 +429,7 @@ const levelClass: Record<string, string> = { high: 'bad', medium: 'warn', good: 
         </section>
 
         <p class="small faint foot">
-          Indexed {{ rep.files }} log files. Requests are counted once per API message, so resumed and forked sessions aren't double counted.
+          Indexed {{ rep.files }} log sources (Claude Code &amp; Codex logs plus Keystone thread history for other providers). Requests are deduplicated per API message where logs provide IDs.
           <a href="#settings/models" @click.prevent="openSettings('models')">Edit model prices</a>
         </p>
       </div>
@@ -418,6 +443,10 @@ const levelClass: Record<string, string> = { high: 'bad', medium: 'warn', good: 
   gap: 8px;
   flex-wrap: wrap;
   align-items: center;
+}
+.filters .seg {
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 .scanbar {
   padding: 10px 14px;

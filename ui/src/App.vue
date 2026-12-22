@@ -17,6 +17,7 @@ import TopBar from './components/TopBar.vue'
 import RightPanel from './components/RightPanel.vue'
 import MenuHost from './components/MenuHost.vue'
 import ToastHost from './components/ToastHost.vue'
+import UpdateToast from './components/UpdateToast.vue'
 import ConfirmHost from './components/ConfirmHost.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ShortcutsSheet from './components/ShortcutsSheet.vue'
@@ -138,6 +139,7 @@ function dropBootMark() {
     window.setTimeout(() => el.remove(), 260)
   }, wait)
 }
+let updateCheckTimer = 0
 async function start() {
   await boot()
   if (state.voice) {
@@ -146,8 +148,10 @@ async function start() {
   }
   if (state.ready) {
     startBrowserBridge()
-    // Sync background auto-check status shortly after boot so TopBar shows any discovered release.
+    // Sync background auto-check status shortly after boot and periodically while open in tray.
     window.setTimeout(() => void refreshUpdates(), 18_000)
+    window.clearInterval(updateCheckTimer)
+    updateCheckTimer = window.setInterval(() => void refreshUpdates(), 15 * 60_000)
   }
   dropBootMark()
 }
@@ -295,6 +299,7 @@ onMounted(() => {
   start()
 })
 onBeforeUnmount(() => {
+  window.clearInterval(updateCheckTimer)
   window.removeEventListener('hashchange', syncFromHash)
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('contextmenu', onContext)
@@ -409,6 +414,7 @@ onBeforeUnmount(() => {
     <ConfirmHost />
     <MenuHost />
     <ToastHost />
+    <UpdateToast />
   </div>
 </template>
 

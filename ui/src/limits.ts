@@ -102,8 +102,8 @@ export function limitGroupFor(seatId: string): SeatLimitGroup | null {
     const info = rec?.info
     const plan = formatClaudePlan(rec?.plan)
     if (!info || typeof info !== 'object') {
-      if (seat?.installed && !seat.hidden && seat.auth?.state === 'ok' && plan) {
-        return { seatId, name, plan, at: 0, windows: [], overage: null, alert: '', needsCheck: true }
+      if (seat?.installed && !seat.hidden && seat.auth?.state === 'ok') {
+        return { seatId, name, plan: plan || 'Claude', at: 0, windows: [], overage: null, alert: '', needsCheck: true }
       }
       return null
     }
@@ -158,7 +158,12 @@ export function limitGroupFor(seatId: string): SeatLimitGroup | null {
 
   if (seatId === 'codex') {
     const info = rec?.info
-    if (!info || typeof info !== 'object') return null
+    if (!info || typeof info !== 'object') {
+      if (seat?.installed && !seat.hidden && seat.auth?.state === 'ok') {
+        return { seatId, name, plan: 'Codex', at: 0, windows: [], overage: null, alert: '', needsCheck: true }
+      }
+      return null
+    }
     const windows: LimitWindow[] = []
     for (const key of ['primary', 'secondary'] as const) {
       const w = info[key]
@@ -212,7 +217,12 @@ export function limitGroupFor(seatId: string): SeatLimitGroup | null {
 
   if (seatId === 'copilot') {
     const info = rec?.info
-    if (!info || typeof info !== 'object') return null
+    if (!info || typeof info !== 'object') {
+      if (seat?.installed && !seat.hidden && seat.auth?.state === 'ok') {
+        return { seatId, name, plan: 'Copilot', at: 0, windows: [], overage: null, alert: '', needsCheck: true }
+      }
+      return null
+    }
     const prem = info.premium
     if (!prem || typeof prem !== 'object') return null
     const windows: LimitWindow[] = []
@@ -376,7 +386,12 @@ export function limitGroupFor(seatId: string): SeatLimitGroup | null {
 
   if (seatId === 'openrouter') {
     const info = rec?.info
-    if (!info || typeof info !== 'object') return null
+    if (!info || typeof info !== 'object') {
+      if (seat?.installed && !seat.hidden && seat.auth?.state === 'ok') {
+        return { seatId, name, plan: 'API key', at: 0, windows: [], overage: null, alert: '', needsCheck: true }
+      }
+      return null
+    }
     const windows: LimitWindow[] = []
     const fmtUsd = (n: number) => `$${n < 0.1 && n > 0 ? n.toFixed(3) : n.toFixed(2)}`
     const lim = typeof info.limit_usd === 'number' && info.limit_usd > 0 ? info.limit_usd : null
@@ -436,6 +451,19 @@ export function limitGroupFor(seatId: string): SeatLimitGroup | null {
     }
   }
 
+  if (seatId === 'ollama') {
+    if (!seat?.installed || seat.hidden) return null
+    return {
+      seatId,
+      name: seat.name || 'Ollama',
+      plan: 'Local',
+      at: 0,
+      windows: [{ label: 'Usage', shortLabel: 'Local', used: null, detail: 'Free · runs locally', resets: 0, severity: '' }],
+      overage: null,
+      alert: '',
+    }
+  }
+
   return null
 }
 
@@ -444,7 +472,7 @@ export function windowsForSeatId(seatId: string): LimitWindow[] {
 }
 
 export function allLimitGroups(): SeatLimitGroup[] {
-  const order = ['claude', 'codex', 'antigravity', 'gemini', 'copilot', 'openrouter']
+  const order = ['claude', 'codex', 'antigravity', 'gemini', 'copilot', 'openrouter', 'ollama']
   const seen = new Set<string>()
   const out: SeatLimitGroup[] = []
   for (const id of [...order, ...Object.keys(state.limits || {})]) {

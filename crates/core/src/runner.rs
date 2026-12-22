@@ -5178,6 +5178,7 @@ fn send_inner(
         }
         let mut end = json!({
             "ok": out.ok,
+            "seat": t.seat,
             "usage": { "input": out.usage.input, "cache_read": out.usage.cache_read, "cache_write": out.usage.cache_write, "output": out.usage.output },
             "ctx_tokens": t.ctx_tokens,
             "ctx_window": t.ctx_window,
